@@ -39,3 +39,36 @@ class FakePage:
 @pytest.fixture
 def fake_page() -> FakePage:
     return FakePage()
+
+
+class FakeTransport:
+    """Deterministic, redacted transport used by scanner tests."""
+
+    def __init__(self) -> None:
+        self._responses: list[dict] = []
+        self._repeated_cursor: str | None = None
+        self.requests: list[dict] = []
+
+    def queue_fixture(self, name: str) -> None:
+        self._responses.append(load_json_fixture(name))
+
+    def queue_response(self, response: dict) -> None:
+        self._responses.append(response)
+
+    def repeat_cursor(self, cursor: str) -> None:
+        self._repeated_cursor = cursor
+
+    async def post_list_by_filter(self, body: dict, *, company_id: str) -> dict:
+        self.requests.append(body)
+        if self._repeated_cursor is not None:
+            return {
+                "total_items": 1,
+                "cursor": self._repeated_cursor,
+                "products": [{"item_id": "item-loop", "part_errors": {"errors": []}}],
+            }
+        return self._responses.pop(0)
+
+
+@pytest.fixture
+def fake_transport() -> FakeTransport:
+    return FakeTransport()
