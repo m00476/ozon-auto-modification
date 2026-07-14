@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
+from ozon_repair.browser.shop_context import CompanyMismatch
 from ozon_repair.domain.models import ProductError
 from ozon_repair.ozon.transport import OzonResponse, OzonTransport
 
@@ -31,6 +32,7 @@ class ProductScanner:
                 return
 
             for product in products:
+                self._verify_product_company(product, company_id)
                 for error in self._parse_product(product):
                     yield error
 
@@ -50,6 +52,12 @@ class ProductScanner:
             "cursor": cursor,
             "with": list(self._AGGREGATE_PARTS),
         }
+
+    @staticmethod
+    def _verify_product_company(product: Mapping[str, Any], company_id: str) -> None:
+        observed = product.get("company_id")
+        if str(observed) != company_id:
+            raise CompanyMismatch("Ozon scan product company does not match selected shop")
 
     @staticmethod
     def _payload(response: OzonResponse | Mapping[str, Any]) -> Mapping[str, Any]:

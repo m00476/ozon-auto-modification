@@ -1,6 +1,6 @@
 import pytest
 
-from ozon_repair.ozon.scanner import CursorLoopError, ProductScanner
+from ozon_repair.ozon.scanner import CompanyMismatch, CursorLoopError, ProductScanner
 from ozon_repair.ozon.transport import AuthenticationRequired, PageFetchTransport
 
 
@@ -45,6 +45,27 @@ async def test_scanner_preserves_each_error_for_one_product(fake_transport) -> N
     errors = [item async for item in ProductScanner(fake_transport).scan(company_id="shop-1")]
 
     assert [error.attribute_name for error in errors] == ["名称", "图像"]
+
+
+@pytest.mark.asyncio
+async def test_scanner_stops_when_response_product_belongs_to_another_company(
+    fake_transport,
+) -> None:
+    fake_transport.queue_response(
+        {
+            "cursor": "",
+            "products": [
+                {
+                    "company_id": "other-shop",
+                    "item_id": "item-1",
+                    "part_errors": {"errors": []},
+                }
+            ],
+        }
+    )
+
+    with pytest.raises(CompanyMismatch):
+        _ = [item async for item in ProductScanner(fake_transport).scan(company_id="shop-1")]
 
 
 class _StatusPage:

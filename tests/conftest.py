@@ -64,7 +64,13 @@ class FakeTransport:
             return {
                 "total_items": 1,
                 "cursor": self._repeated_cursor,
-                "products": [{"item_id": "item-loop", "part_errors": {"errors": []}}],
+                "products": [
+                    {
+                        "company_id": company_id,
+                        "item_id": "item-loop",
+                        "part_errors": {"errors": []},
+                    }
+                ],
             }
         return self._responses.pop(0)
 
