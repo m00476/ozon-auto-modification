@@ -380,7 +380,10 @@ class FakeNameInput:
 
     async def evaluate(self, expression: str) -> bool:
         assert "validity.valid" in expression
-        return self._page.title_is_valid
+        return (
+            self._page.title_is_valid
+            and self._page.current_name not in self._page.invalid_values
+        )
 
     async def fill(self, value: str) -> None:
         self._page.current_name = value
@@ -414,6 +417,7 @@ class FakeEditPage:
         self.current_name = "Original"
         self.maxlength: str | None = "120"
         self.title_is_valid = True
+        self.invalid_values: set[str] = set()
         self.missing_name = False
         self.missing_submit = False
         self.update_response: object = [{"item_id": "item-1"}]

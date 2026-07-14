@@ -75,8 +75,11 @@ class RepairWorker:
         if current_name != expected_old_name:
             raise ConcurrentEdit("product name changed before browser submission")
 
-        await self._validate_candidate(name_input, new_name)
+        await self._validate_static_candidate(name_input, new_name)
         await name_input.fill(new_name)
+        if not await name_input.evaluate("(element) => element.validity.valid"):
+            await name_input.fill(current_name)
+            raise InvalidTitle("title is invalid on the live edit page")
         submit_button = await self._submit_button()
 
         async with self._page.expect_response(self._is_update_response) as update_event:
@@ -118,14 +121,12 @@ class RepairWorker:
             await self._capture_page_diagnostic("submit_action_missing")
             raise PageChanged("review submission action is unavailable") from error
 
-    async def _validate_candidate(self, name_input: Any, new_name: str) -> None:
+    async def _validate_static_candidate(self, name_input: Any, new_name: str) -> None:
         maxlength = await name_input.get_attribute("maxlength")
         if not new_name.strip():
             raise InvalidTitle("title is empty")
         if maxlength is not None and len(new_name) > int(maxlength):
             raise InvalidTitle("title exceeds page maxlength")
-        if not await name_input.evaluate("(element) => element.validity.valid"):
-            raise InvalidTitle("title input is invalid on the live edit page")
 
     async def _capture_page_diagnostic(self, reason: str) -> None:
         if self._screenshots is not None:

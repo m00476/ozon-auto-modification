@@ -53,6 +53,18 @@ async def test_worker_rejects_title_that_exceeds_live_maxlength(worker_deps) -> 
 
 
 @pytest.mark.asyncio
+async def test_worker_checks_validity_after_filling_and_restores_old_title(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.invalid_values.add("Новый заголовок")
+
+    with pytest.raises(InvalidTitle, match="live edit page"):
+        await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert worker_deps.page.submit_clicks == 0
+    assert worker_deps.page.current_name == "Original"
+    assert worker_deps.page.name_fills == ["Новый заголовок", "Original"]
+
+
+@pytest.mark.asyncio
 async def test_missing_name_field_captures_screenshot_and_dom(worker_deps) -> None:  # type: ignore[no-untyped-def]
     worker_deps.page.missing_name = True
 
