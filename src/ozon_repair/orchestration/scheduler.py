@@ -7,7 +7,9 @@ from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-Runner = Callable[[str], Awaitable[None]]
+from ozon_repair.domain.models import ScanTarget
+
+Runner = Callable[[str, ScanTarget | None], Awaitable[object]]
 
 
 def should_offer_makeup_run(
@@ -25,11 +27,11 @@ class RunScheduler:
         self._active_task: asyncio.Task[None] | None = None
         self._scheduler = AsyncIOScheduler(timezone=ZoneInfo(timezone))
 
-    async def run_manual(self) -> None:
-        await self._run("manual")
+    async def run_manual(self, target: ScanTarget) -> object:
+        return await self._run("manual", target)
 
     async def run_scheduled(self) -> None:
-        await self._run("scheduled")
+        await self._run("scheduled", None)
 
     def schedule_daily(self, schedule_time: str) -> None:
         hour, minute = (int(part) for part in schedule_time.split(":", maxsplit=1))
@@ -67,12 +69,12 @@ class RunScheduler:
     def jobs(self):  # type: ignore[no-untyped-def]
         return self._scheduler.get_jobs()
 
-    async def _run(self, mode: str) -> None:
+    async def _run(self, mode: str, target: ScanTarget | None) -> object:
         async with self._lock:
             task = asyncio.current_task()
             self._active_task = task
             try:
-                await self._runner(mode)
+                return await self._runner(mode, target)
             finally:
                 if self._active_task is task:
                     self._active_task = None

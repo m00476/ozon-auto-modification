@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from ozon_repair.browser.sessions import BrowserSessionManager
 from ozon_repair.config import AppSettings
 from ozon_repair.db import create_connection_factory, migrate
+from ozon_repair.domain.models import ScanTarget
 from ozon_repair.orchestration.scheduler import RunScheduler
 from ozon_repair.repositories.accounts import AccountRepository
 from ozon_repair.security.redaction import RedactingFilter, Redactor
@@ -33,6 +34,7 @@ from ozon_repair.web.services import (
     LoginService,
     QueryService,
     ScanControlService,
+    ScanTargetRejected,
 )
 
 
@@ -49,6 +51,8 @@ class ShopCreate(BaseModel):
 
 class ControlRequest(BaseModel):
     mode: str = "scan"
+    account_id: int | None = Field(default=None, ge=1)
+    shop_id: int | None = Field(default=None, ge=1)
 
 
 @dataclass(frozen=True)
@@ -68,7 +72,7 @@ def build_production_dependencies(settings: AppSettings) -> AppDependencies:
     return AppDependencies(
         accounts,
         LocalLoginService(AccountRepository(factory)),
-        LocalScanControlService(),
+        LocalScanControlService(repository=AccountRepository(factory), factory=factory),
         LocalQueryService(factory, settings.schedule_time),
     )
 
@@ -92,7 +96,7 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     logger = logging.getLogger("ozon_repair.web")
     logger.addFilter(RedactingFilter(redactor))
 
-    async def scheduled_run(mode: str) -> None:
+    async def scheduled_run(mode: str, target: ScanTarget | None) -> object:
         run_id = (
             dependencies.query.begin_run(mode)
             if isinstance(dependencies.query, LocalQueryService)
@@ -102,7 +106,9 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             if callable(dependencies.control):
                 await dependencies.control("scan")
                 return
-            await dependencies.control.scan()  # type: ignore[union-attr]
+            if target is None:
+                raise ContractProfileUnavailable("account and shop selection is required")
+            return await dependencies.control.scan(target)  # type: ignore[union-attr]
         except ContractProfileUnavailable as exc:
             if isinstance(dependencies.query, LocalQueryService):
                 dependencies.query.finish_run(run_id, "failed", str(redactor.redact(str(exc))))  # type: ignore[arg-type]
@@ -133,6 +139,8 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             )
             if isinstance(dependencies.login, LocalLoginService):
                 dependencies.login.sessions = sessions
+            if isinstance(dependencies.control, LocalScanControlService):
+                dependencies.control.sessions = sessions
         scheduler.start()
         app.state.scheduler = scheduler
         try:
@@ -171,6 +179,7 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
 
     @app.exception_handler(ContractProfileUnavailable)
     @app.exception_handler(FormalModeDisabled)
+    @app.exception_handler(ScanTargetRejected)
     async def safe_runtime_error(_: Request, exc: RuntimeError):
         logger.error("runtime error: %s", exc)
         return JSONResponse({"error": redactor.redact(str(exc))}, status_code=409)
@@ -228,9 +237,11 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         }
         if action not in methods:
             raise HTTPException(404, "unknown control action")
-        if action in {"scan", "simulate"}:
-            await scheduler.run_manual()
-            return {"state": "completed"}
+        if action == "scan":
+            if payload.account_id is None or payload.shop_id is None:
+                raise HTTPException(422, "account_id and shop_id are required")
+            target = ScanTarget(payload.account_id, payload.shop_id)
+            return await scheduler.run_manual(target)  # type: ignore[arg-type]
         result = await methods[action]()
         if action == "stop" and isinstance(dependencies.query, LocalQueryService):
             await scheduler.cancel_active()

@@ -54,7 +54,7 @@ def test_scan_control_calls_injected_service(tmp_path) -> None:  # type: ignore[
     response = client.post(
         "/api/control/scan",
         headers={"X-CSRF-Token": app.state.csrf_token},
-        json={"mode": "scan"},
+        json={"mode": "scan", "account_id": 1, "shop_id": 1},
     )
 
     assert response.status_code == 200
@@ -96,7 +96,7 @@ def test_default_production_scan_refuses_without_contract_profile(tmp_path) -> N
     response = client.post(
         "/api/control/scan",
         headers={"X-CSRF-Token": app.state.csrf_token},
-        json={"mode": "scan"},
+        json={"mode": "scan", "account_id": 1, "shop_id": 1},
     )
 
     assert response.status_code == 409
@@ -123,18 +123,18 @@ def test_scan_error_is_json_for_browser_display(tmp_path) -> None:  # type: igno
     response = client.post(
         "/api/control/scan",
         headers={"X-CSRF-Token": app.state.csrf_token},
-        json={"mode": "scan"},
+        json={"mode": "scan", "account_id": 1, "shop_id": 1},
     )
 
     assert response.status_code == 409
-    assert response.json() == {"error": "Ozon contract profile not configured"}
+    assert response.json() == {"error": "Ozon browser session is not configured"}
 
 
 class FailingControl:
     def __init__(self, message: str) -> None:
         self.message = message
 
-    async def scan(self) -> dict[str, str]:
+    async def scan(self, target) -> dict[str, str]:  # type: ignore[no-untyped-def]
         raise RuntimeError(self.message)
 
     async def simulate(self) -> dict[str, str]:
@@ -183,7 +183,7 @@ def test_sensitive_failure_is_redacted_from_log_api_and_history(
         response = client.post(
             "/api/control/scan",
             headers={"X-CSRF-Token": app.state.csrf_token},
-            json={"mode": "scan"},
+            json={"mode": "scan", "account_id": 1, "shop_id": 1},
         )
 
     history = client.get("/api/history")
@@ -201,7 +201,7 @@ class FormalActionSpy:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    async def scan(self) -> dict[str, str]:
+    async def scan(self, target) -> dict[str, str]:  # type: ignore[no-untyped-def]
         self.calls.append("scan")
         return {"state": "scan"}
 

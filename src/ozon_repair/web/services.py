@@ -8,10 +8,19 @@ from datetime import UTC, datetime
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
-from ozon_repair.browser.login import detect_login_state
+from ozon_repair.browser.company_observer import ListRequestCompanyObserver
+from ozon_repair.browser.login import LoginState, detect_login_state
 from ozon_repair.browser.sessions import BrowserSessionManager
+from ozon_repair.browser.shop_context import verify_company
+from ozon_repair.domain.models import ScanTarget
+from ozon_repair.orchestration.runner import ScanRunner
 from ozon_repair.orchestration.scheduler import should_offer_makeup_run
+from ozon_repair.ozon.classifier import TitleErrorClassifier
+from ozon_repair.ozon.scanner import ProductScanner
+from ozon_repair.ozon.transport import PageFetchTransport
 from ozon_repair.repositories.accounts import AccountRepository
+from ozon_repair.repositories.errors import ProductErrorRepository
+from ozon_repair.repositories.tasks import TaskRepository
 
 SELLER_LOGIN_PAGE = "https://seller.ozon.ru/app/products/?filter=validation_state_fail"
 
@@ -22,6 +31,14 @@ class ContractProfileUnavailable(RuntimeError):
 
 class FormalModeDisabled(RuntimeError):
     """Formal repair/submission is intentionally unavailable in this phase."""
+
+
+class ScanTargetRejected(RuntimeError):
+    """The selected scan pair cannot be used for a supervised scan."""
+
+
+class LoginRequiredForScan(RuntimeError):
+    """The employee must complete login in the managed Chrome window."""
 
 
 class AccountService(Protocol):
@@ -39,7 +56,7 @@ class LoginService(Protocol):
 
 
 class ScanControlService(Protocol):
-    async def scan(self) -> dict[str, str]: ...
+    async def scan(self, target: ScanTarget | None = None) -> dict[str, str]: ...
     async def simulate(self) -> dict[str, str]: ...
     async def pause(self) -> dict[str, str]: ...
     async def resume(self) -> dict[str, str]: ...
@@ -130,9 +147,43 @@ class LocalScanControlService:
     """Production local service: it never substitutes an unconfigured scan."""
 
     state: str = "idle"
+    repository: AccountRepository | None = None
+    factory: Callable[[], sqlite3.Connection] | None = None
+    sessions: BrowserSessionManager | None = None
+    observer: object | None = None
 
-    async def scan(self) -> dict[str, str]:
-        raise ContractProfileUnavailable("Ozon contract profile not configured")
+    async def scan(self, target: ScanTarget | None = None) -> dict[str, str]:
+        if target is None:
+            raise ScanTargetRejected("account and shop selection is required")
+        if self.repository is None or self.factory is None or self.sessions is None:
+            raise ScanTargetRejected("Ozon browser session is not configured")
+        account = self.repository.get_account(target.account_id)
+        shop = self.repository.get_shop(target.shop_id)
+        if not account.enabled or not shop.enabled or shop.account_id != account.id:
+            raise ScanTargetRejected("selected account and shop are not an enabled pair")
+        context = await self.sessions.get_or_activate(account_id=account.id)
+        page = context.pages[0] if context.pages else await context.new_page()
+        if await detect_login_state(page) is not LoginState.AUTHENTICATED:
+            raise LoginRequiredForScan("Ozon login requires employee verification")
+        observer = self.observer or ListRequestCompanyObserver()
+        observed = await observer.observe(page)  # type: ignore[attr-defined]
+        verify_company(expected=shop.company_id, observed=observed)
+        runner = ScanRunner(
+            scanner=ProductScanner(PageFetchTransport(page), max_pages=1),
+            classifier=TitleErrorClassifier(),
+            snapshot_repository=ProductErrorRepository(self.factory),
+            task_repository=TaskRepository(self.factory),
+            shop_company_ids={shop.id: shop.company_id},
+        )
+        summary = await runner.scan_shop(shop_id=shop.id)
+        return {
+            "state": "completed",
+            "account_code": account.account_code,
+            "shop": shop.display_name,
+            "products_seen": str(summary.products_seen),
+            "errors_seen": str(summary.errors_seen),
+            "tasks_created": str(summary.tasks_created),
+        }
 
     async def simulate(self) -> dict[str, str]:
         raise ContractProfileUnavailable("Ozon contract profile not configured")

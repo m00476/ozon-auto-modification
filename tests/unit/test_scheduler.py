@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from ozon_repair.domain.models import ScanTarget
 from ozon_repair.orchestration.scheduler import RunScheduler, should_offer_makeup_run
 
 
@@ -18,16 +19,19 @@ async def test_manual_and_scheduled_runs_share_one_lock() -> None:
     active = 0
     maximum = 0
 
-    async def runner(mode: str) -> None:
+    async def runner(mode: str, target: ScanTarget | None) -> dict[str, object]:
         nonlocal active, maximum
         active += 1
         maximum = max(maximum, active)
         calls.append(mode)
         await asyncio.sleep(0)
         active -= 1
+        return {"state": "completed"}
 
     scheduler = RunScheduler(runner=runner, timezone="Asia/Shanghai")
-    await asyncio.gather(scheduler.run_manual(), scheduler.run_scheduled())
+    await asyncio.gather(
+        scheduler.run_manual(ScanTarget(account_id=1, shop_id=1)), scheduler.run_scheduled()
+    )
 
     assert calls == ["manual", "scheduled"]
     assert maximum == 1
@@ -39,11 +43,12 @@ async def test_cancel_active_stops_runner_before_later_work() -> None:
     release = asyncio.Event()
     reached_later_work = False
 
-    async def runner(_: str) -> None:
+    async def runner(_: str, __: ScanTarget | None) -> dict[str, object]:
         nonlocal reached_later_work
         started.set()
         await release.wait()
         reached_later_work = True
+        return {"state": "completed"}
 
     scheduler = RunScheduler(runner=runner, timezone="Asia/Shanghai")
     task = asyncio.create_task(scheduler.run_scheduled())
@@ -56,8 +61,8 @@ async def test_cancel_active_stops_runner_before_later_work() -> None:
 
 
 def test_registers_one_daily_job() -> None:
-    async def runner(_: str) -> None:
-        return None
+    async def runner(_: str, __: ScanTarget | None) -> dict[str, object]:
+        return {"state": "completed"}
 
     scheduler = RunScheduler(runner=runner, timezone="Asia/Shanghai")
     scheduler.schedule_daily("08:30")
@@ -65,3 +70,4 @@ def test_registers_one_daily_job() -> None:
     jobs = scheduler.jobs
     assert len(jobs) == 1
     assert jobs[0].trigger.fields[5].expressions[0].first == 8
+    scheduler.shutdown()
