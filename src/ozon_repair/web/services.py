@@ -6,7 +6,11 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Protocol
+from zoneinfo import ZoneInfo
 
+from ozon_repair.browser.login import detect_login_state
+from ozon_repair.browser.sessions import BrowserSessionManager
+from ozon_repair.orchestration.scheduler import should_offer_makeup_run
 from ozon_repair.repositories.accounts import AccountRepository
 
 
@@ -45,6 +49,7 @@ class QueryService(Protocol):
     def stats(self) -> dict[str, object]: ...
     def history(self) -> list[dict[str, object]]: ...
     def makeup(self) -> dict[str, object]: ...
+    def task_history(self) -> list[dict[str, object]]: ...
 
 
 def _mask_email(value: str) -> str:
@@ -90,12 +95,26 @@ class LocalAccountService:
         return [shop.__dict__ for shop in self.repository.list_shops_for_account(account_id)]
 
 
+@dataclass
 class LocalLoginService:
+    repository: AccountRepository
+    sessions: BrowserSessionManager | None = None
+
+    async def _state(self, account_id: int, status: str) -> dict[str, str]:
+        self.repository.get_account(account_id)
+        if self.sessions is None:
+            return {"account_id": str(account_id), "status": status}
+        context = await self.sessions.activate(account_id=account_id)
+        pages = getattr(context, "pages", [])
+        if not pages:
+            return {"account_id": str(account_id), "status": "browser_opened"}
+        return {"account_id": str(account_id), "status": str(await detect_login_state(pages[0]))}
+
     async def initialize(self, account_id: int) -> dict[str, str]:
-        return {"account_id": str(account_id), "status": "waiting_for_browser_login"}
+        return await self._state(account_id, "waiting_for_browser_login")
 
     async def reverify(self, account_id: int) -> dict[str, str]:
-        return {"account_id": str(account_id), "status": "waiting_for_browser_verification"}
+        return await self._state(account_id, "waiting_for_browser_verification")
 
 
 @dataclass
@@ -129,6 +148,9 @@ class LocalScanControlService:
 @dataclass
 class LocalQueryService:
     factory: Callable[[], sqlite3.Connection]
+    schedule_time: str = "08:00"
+    timezone: str = "Asia/Shanghai"
+    clock: Callable[[], datetime] | None = None
 
     def stats(self) -> dict[str, object]:
         with closing(self.factory()) as connection:
@@ -143,12 +165,30 @@ class LocalQueryService:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def task_history(self) -> list[dict[str, object]]:
+        with closing(self.factory()) as connection:
+            rows = connection.execute(
+                "SELECT id, shop_id, item_id, status, updated_at, last_error_message "
+                "FROM repair_tasks ORDER BY updated_at DESC LIMIT 50"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def makeup(self) -> dict[str, object]:
         with closing(self.factory()) as connection:
             row = connection.execute(
                 "SELECT max(ended_at) FROM runs WHERE result='succeeded'"
             ).fetchone()
-        return {"needed": row[0] is None, "last_successful_run_at": row[0]}
+        last_success = row[0]
+        last_date = (
+            datetime.fromisoformat(last_success).date().isoformat() if last_success else None
+        )
+        now = self.clock() if self.clock else datetime.now(ZoneInfo(self.timezone))
+        return {
+            "needed": should_offer_makeup_run(
+                now=now, schedule_time=self.schedule_time, last_success_date=last_date
+            ),
+            "last_successful_run_at": last_success,
+        }
 
     def record(self, mode: str, result: str) -> None:
         now = datetime.now(UTC).isoformat()

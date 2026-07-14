@@ -2,13 +2,13 @@
 
 import argparse
 import secrets
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -57,11 +57,14 @@ class AppDependencies:
 
 def build_production_dependencies(settings: AppSettings) -> AppDependencies:
     factory = create_connection_factory(settings.data_dir / "repair.sqlite3")
-    with factory() as connection:
+    with closing(factory()) as connection, connection:
         migrate(connection)
     accounts = LocalAccountService(AccountRepository(factory))
     return AppDependencies(
-        accounts, LocalLoginService(), LocalScanControlService(), LocalQueryService(factory)
+        accounts,
+        LocalLoginService(AccountRepository(factory)),
+        LocalScanControlService(),
+        LocalQueryService(factory, settings.schedule_time),
     )
 
 
@@ -82,10 +85,14 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
 
     async def scheduled_run(mode: str) -> None:
         try:
+            if callable(dependencies.control):
+                await dependencies.control("scan")
+                return
             await dependencies.control.scan()  # type: ignore[union-attr]
         except ContractProfileUnavailable:
             if isinstance(dependencies.query, LocalQueryService):
                 dependencies.query.record(mode, "unavailable")
+            raise
 
     scheduler = RunScheduler(runner=scheduled_run, timezone="Asia/Shanghai")
     scheduler.schedule_daily(settings.schedule_time)
@@ -109,13 +116,21 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     async def csrf_protection(request: Request, call_next):
         if request.url.path.startswith("/api/") and request.method not in {"GET", "HEAD"}:
             if request.headers.get("X-CSRF-Token") != app.state.csrf_token:
-                return HTMLResponse("csrf validation failed", status_code=403)
+                return JSONResponse({"error": "csrf validation failed"}, status_code=403)
         return await call_next(request)
+
+    @app.exception_handler(HTTPException)
+    async def safe_http_error(_: Request, exc: HTTPException):
+        return JSONResponse({"error": redact(str(exc.detail))}, status_code=exc.status_code)
+
+    @app.exception_handler(KeyError)
+    async def missing_record(_: Request, exc: KeyError):
+        return JSONResponse({"error": redact(f"record not found: {exc.args[0]}")}, status_code=404)
 
     @app.exception_handler(ContractProfileUnavailable)
     @app.exception_handler(FormalModeDisabled)
     async def safe_runtime_error(_: Request, exc: RuntimeError):
-        return HTMLResponse(redact(str(exc)), status_code=409)
+        return JSONResponse({"error": redact(str(exc))}, status_code=409)
 
     @app.get("/", response_class=HTMLResponse)
     async def dashboard(request: Request):
@@ -165,6 +180,9 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         }
         if action not in methods:
             raise HTTPException(404, "unknown control action")
+        if action in {"scan", "simulate"}:
+            await scheduler.run_manual()
+            return {"state": "completed"}
         return await methods[action]()
 
     @app.get("/api/stats")
@@ -178,6 +196,10 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     @app.get("/api/history")
     async def history():
         return [redact(row) for row in dependencies.query.history()]  # type: ignore[union-attr]
+
+    @app.get("/api/tasks/history")
+    async def task_history():
+        return [redact(row) for row in dependencies.query.task_history()]  # type: ignore[union-attr]
 
     return app
 

@@ -98,3 +98,30 @@ def test_default_production_scan_refuses_without_contract_profile(tmp_path) -> N
 
     assert response.status_code == 409
     assert "not configured" in response.text
+
+
+def test_missing_account_login_is_json_not_success(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    app = create_app(AppSettings(data_dir=tmp_path))
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/accounts/999/login/initialize",
+        headers={"X-CSRF-Token": app.state.csrf_token},
+    )
+
+    assert response.status_code == 404
+    assert response.json() == {"error": "record not found: 999"}
+
+
+def test_scan_error_is_json_for_browser_display(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    app = create_app(AppSettings(data_dir=tmp_path))
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/control/scan",
+        headers={"X-CSRF-Token": app.state.csrf_token},
+        json={"mode": "scan"},
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {"error": "Ozon contract profile not configured"}
