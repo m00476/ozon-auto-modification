@@ -1,0 +1,14 @@
+{
+  "total_items": 1,
+  "cursor": "",
+  "products": [{
+    "company_id": "shop-1",
+    "item_id": "item-mixed",
+    "part_item": {"offer_id": "offer-mixed", "name": "Безопасное имя"},
+    "part_category": {"texts": {"category_name": "测试类目"}},
+    "part_errors": {"errors": [
+      {"code": "DESCRIPTION_DECLINE", "attribute_id": 4180, "attribute_name": "名称", "description": "Название слишком длинное"},
+      {"code": "DESCRIPTION_DECLINE", "attribute_name": "图像", "description": "图片不符合要求，但名称已显示"}
+    ]}
+  }]
+}

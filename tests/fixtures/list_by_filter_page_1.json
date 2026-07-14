@@ -1,0 +1,11 @@
+{
+  "total_items": 2,
+  "cursor": "next-page",
+  "products": [{
+    "company_id": "shop-1",
+    "item_id": "item-1",
+    "part_item": {"offer_id": "offer-1", "name": "Текущее название"},
+    "part_category": {"texts": {"category_name": "粉末喷涂设备"}},
+    "part_errors": {"errors": [{"code": "DESCRIPTION_DECLINE", "attribute_id": 4180, "attribute_name": "名称", "description": "Название содержит лишнюю пунктуацию"}]}
+  }]
+}
