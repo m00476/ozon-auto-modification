@@ -84,3 +84,17 @@ def test_account_code_cannot_escape_profiles(tmp_path) -> None:  # type: ignore[
     )
 
     assert response.status_code == 422
+
+
+def test_default_production_scan_refuses_without_contract_profile(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    app = create_app(AppSettings(data_dir=tmp_path))
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/control/scan",
+        headers={"X-CSRF-Token": app.state.csrf_token},
+        json={"mode": "scan"},
+    )
+
+    assert response.status_code == 409
+    assert "not configured" in response.text

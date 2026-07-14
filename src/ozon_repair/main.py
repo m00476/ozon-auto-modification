@@ -29,13 +29,17 @@ class ControlRequest(BaseModel):
 ControlService = Callable[[str], Awaitable[None]]
 
 
-async def _no_op_control(_: str) -> None:
-    return None
+class ContractProfileUnavailable(RuntimeError):
+    """A real scan cannot run without an explicitly configured contract profile."""
+
+
+async def _unavailable_control(_: str) -> None:
+    raise ContractProfileUnavailable("Ozon contract profile not configured")
 
 
 @dataclass(frozen=True)
 class AppDependencies:
-    control: ControlService = _no_op_control
+    control: ControlService = _unavailable_control
 
 
 def create_app(settings: AppSettings, dependencies: AppDependencies | None = None) -> FastAPI:
@@ -103,7 +107,10 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             "initialize-login",
         }:
             raise HTTPException(status_code=404, detail="unknown local control")
-        await dependencies.control(action)
+        try:
+            await dependencies.control(action)
+        except ContractProfileUnavailable as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         app.state.control_state = action
         return {"state": action, "mode": payload.mode}
 
