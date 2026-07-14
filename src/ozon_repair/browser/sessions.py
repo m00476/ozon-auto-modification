@@ -30,6 +30,12 @@ class BrowserSessionManager:
             raise ValueError("account_id must be positive")
         return self._profiles_dir / f"account-{account_id}"
 
+    def get_context(self, *, account_id: int) -> Any | None:
+        return self._contexts.get(account_id)
+
+    async def get_or_activate(self, *, account_id: int) -> Any:
+        return self.get_context(account_id=account_id) or await self.activate(account_id=account_id)
+
     async def activate(self, *, account_id: int) -> Any:
         is_active = account_id in self._contexts or account_id in self._activating
         if is_active or account_id in self._closing:

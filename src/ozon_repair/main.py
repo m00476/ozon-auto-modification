@@ -212,8 +212,7 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             return {"state": "completed"}
         result = await methods[action]()
         if action == "stop" and isinstance(dependencies.query, LocalQueryService):
-            run_id = dependencies.query.begin_run("manual")
-            dependencies.query.finish_run(run_id, "stopped")
+            dependencies.query.stop_active_run()
         return result
 
     @app.get("/api/stats")

@@ -13,6 +13,8 @@ from ozon_repair.browser.sessions import BrowserSessionManager
 from ozon_repair.orchestration.scheduler import should_offer_makeup_run
 from ozon_repair.repositories.accounts import AccountRepository
 
+SELLER_LOGIN_PAGE = "https://seller.ozon.ru/app/products/?filter=validation_state_fail"
+
 
 class ContractProfileUnavailable(RuntimeError):
     """The local client has no approved Ozon contract profile."""
@@ -100,21 +102,27 @@ class LocalLoginService:
     repository: AccountRepository
     sessions: BrowserSessionManager | None = None
 
-    async def _state(self, account_id: int, status: str) -> dict[str, str]:
+    async def _state(self, account_id: int, status: str, navigate: bool) -> dict[str, str]:
         self.repository.get_account(account_id)
         if self.sessions is None:
             return {"account_id": str(account_id), "status": status}
-        context = await self.sessions.activate(account_id=account_id)
+        context = await self.sessions.get_or_activate(account_id=account_id)
         pages = getattr(context, "pages", [])
         if not pages:
+            page = await context.new_page()
+        else:
+            page = pages[0]
+        if navigate:
+            await page.goto(SELLER_LOGIN_PAGE)
+        if not getattr(page, "url", ""):
             return {"account_id": str(account_id), "status": "browser_opened"}
-        return {"account_id": str(account_id), "status": str(await detect_login_state(pages[0]))}
+        return {"account_id": str(account_id), "status": str(await detect_login_state(page))}
 
     async def initialize(self, account_id: int) -> dict[str, str]:
-        return await self._state(account_id, "waiting_for_browser_login")
+        return await self._state(account_id, "waiting_for_browser_login", True)
 
     async def reverify(self, account_id: int) -> dict[str, str]:
-        return await self._state(account_id, "waiting_for_browser_verification")
+        return await self._state(account_id, "waiting_for_browser_verification", False)
 
 
 @dataclass
@@ -180,7 +188,9 @@ class LocalQueryService:
             ).fetchone()
         last_success = row[0]
         last_date = (
-            datetime.fromisoformat(last_success).date().isoformat() if last_success else None
+            datetime.fromisoformat(last_success).astimezone(ZoneInfo(self.timezone)).date().isoformat()
+            if last_success
+            else None
         )
         now = self.clock() if self.clock else datetime.now(ZoneInfo(self.timezone))
         return {
@@ -201,6 +211,16 @@ class LocalQueryService:
         now = datetime.now(UTC).isoformat()
         with closing(self.factory()) as connection, connection:
             connection.execute(
-                "UPDATE runs SET ended_at=?, result=?, circuit_reason=? WHERE id=?",
+                "UPDATE runs SET ended_at=?, result=?, circuit_reason=? "
+                "WHERE id=? AND result IS NULL",
                 (now, result, error, run_id),
             )
+
+    def stop_active_run(self) -> bool:
+        now = datetime.now(UTC).isoformat()
+        with closing(self.factory()) as connection, connection:
+            return connection.execute(
+                "UPDATE runs SET ended_at=?, result='stopped' WHERE id=("
+                "SELECT id FROM runs WHERE result IS NULL ORDER BY id DESC LIMIT 1)",
+                (now,),
+            ).rowcount == 1
