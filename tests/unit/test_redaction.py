@@ -1,4 +1,6 @@
-from ozon_repair.security.redaction import redact
+import logging
+
+from ozon_repair.security.redaction import RedactingFilter, Redactor, redact
 
 
 def test_redacts_authentication_email_and_known_secrets() -> None:
@@ -20,3 +22,18 @@ def test_redacts_authentication_email_and_known_secrets() -> None:
     ):
         assert secret not in cleaned
     assert "[REDACTED]" in cleaned
+
+
+def test_log_filter_redacts_known_secret(caplog) -> None:  # type: ignore[no-untyped-def]
+    logger = logging.getLogger("test.redaction")
+    logger.addFilter(RedactingFilter(Redactor(["fake-secret"])))
+
+    with caplog.at_level(logging.ERROR, logger="test.redaction"):
+        logger.error(
+            "Cookie: sid=abc Authorization: Bearer token operator@example.test fake-secret"
+        )
+
+    assert "abc" not in caplog.text
+    assert "token" not in caplog.text
+    assert "operator" not in caplog.text
+    assert "fake-secret" not in caplog.text

@@ -1,6 +1,8 @@
 """Loopback-only scan client entrypoint and dependency-injected web app."""
 
 import argparse
+import asyncio
+import logging
 import secrets
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
@@ -19,7 +21,7 @@ from ozon_repair.config import AppSettings
 from ozon_repair.db import create_connection_factory, migrate
 from ozon_repair.orchestration.scheduler import RunScheduler
 from ozon_repair.repositories.accounts import AccountRepository
-from ozon_repair.security.redaction import redact
+from ozon_repair.security.redaction import RedactingFilter, Redactor
 from ozon_repair.web.services import (
     AccountService,
     ContractProfileUnavailable,
@@ -55,6 +57,7 @@ class AppDependencies:
     login: LoginService | None = None
     control: ScanControlService | object | None = None
     query: QueryService | None = None
+    known_secrets: tuple[str, ...] = ()
 
 
 def build_production_dependencies(settings: AppSettings) -> AppDependencies:
@@ -83,7 +86,12 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             dependencies.login or production.login,
             dependencies.control or production.control,
             dependencies.query or production.query,
+            dependencies.known_secrets,
         )
+    redactor = Redactor(dependencies.known_secrets)
+    logger = logging.getLogger("ozon_repair.web")
+    logger.addFilter(RedactingFilter(redactor))
+    active_task: asyncio.Task[None] | None = None
 
     async def scheduled_run(mode: str) -> None:
         run_id = (
@@ -98,11 +106,11 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             await dependencies.control.scan()  # type: ignore[union-attr]
         except ContractProfileUnavailable as exc:
             if isinstance(dependencies.query, LocalQueryService):
-                dependencies.query.finish_run(run_id, "failed", str(redact(str(exc))))  # type: ignore[arg-type]
+                dependencies.query.finish_run(run_id, "failed", str(redactor.redact(str(exc))))  # type: ignore[arg-type]
             raise
         except Exception as exc:
             if isinstance(dependencies.query, LocalQueryService):
-                dependencies.query.finish_run(run_id, "failed", str(redact(str(exc))))  # type: ignore[arg-type]
+                dependencies.query.finish_run(run_id, "failed", str(redactor.redact(str(exc))))  # type: ignore[arg-type]
             raise
         else:
             if isinstance(dependencies.query, LocalQueryService):
@@ -148,16 +156,21 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
 
     @app.exception_handler(HTTPException)
     async def safe_http_error(_: Request, exc: HTTPException):
-        return JSONResponse({"error": redact(str(exc.detail))}, status_code=exc.status_code)
+        return JSONResponse(
+            {"error": redactor.redact(str(exc.detail))}, status_code=exc.status_code
+        )
 
     @app.exception_handler(KeyError)
     async def missing_record(_: Request, exc: KeyError):
-        return JSONResponse({"error": redact(f"record not found: {exc.args[0]}")}, status_code=404)
+        return JSONResponse(
+            {"error": redactor.redact(f"record not found: {exc.args[0]}")}, status_code=404
+        )
 
     @app.exception_handler(ContractProfileUnavailable)
     @app.exception_handler(FormalModeDisabled)
     async def safe_runtime_error(_: Request, exc: RuntimeError):
-        return JSONResponse({"error": redact(str(exc))}, status_code=409)
+        logger.error("runtime error: %s", exc)
+        return JSONResponse({"error": redactor.redact(str(exc))}, status_code=409)
 
     @app.get("/", response_class=HTMLResponse)
     async def dashboard(request: Request):
@@ -193,6 +206,7 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
 
     @app.post("/api/control/{action}")
     async def control(action: str, payload: ControlRequest, x_csrf_token: str = Header(default="")):
+        nonlocal active_task
         if payload.mode == "formal" or action in {"start", "formal", "repair", "submit"}:
             raise HTTPException(403, "formal repair and submission are disabled")
         if callable(dependencies.control):  # legacy test fake only; production has explicit service
@@ -208,10 +222,20 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         if action not in methods:
             raise HTTPException(404, "unknown control action")
         if action in {"scan", "simulate"}:
-            await scheduler.run_manual()
+            active_task = asyncio.create_task(scheduler.run_manual())
+            try:
+                await active_task
+            finally:
+                active_task = None
             return {"state": "completed"}
         result = await methods[action]()
         if action == "stop" and isinstance(dependencies.query, LocalQueryService):
+            if active_task is not None and not active_task.done():
+                active_task.cancel()
+                try:
+                    await active_task
+                except asyncio.CancelledError:
+                    pass
             dependencies.query.stop_active_run()
         return result
 
@@ -225,11 +249,11 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
 
     @app.get("/api/history")
     async def history():
-        return [redact(row) for row in dependencies.query.history()]  # type: ignore[union-attr]
+        return [redactor.redact(row) for row in dependencies.query.history()]  # type: ignore[union-attr]
 
     @app.get("/api/tasks/history")
     async def task_history():
-        return [redact(row) for row in dependencies.query.task_history()]  # type: ignore[union-attr]
+        return [redactor.redact(row) for row in dependencies.query.task_history()]  # type: ignore[union-attr]
 
     return app
 
