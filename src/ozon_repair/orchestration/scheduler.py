@@ -1,0 +1,52 @@
+"""Daily scan-only scheduling with one shared run lock."""
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+Runner = Callable[[str], Awaitable[None]]
+
+
+def should_offer_makeup_run(
+    *, now: datetime, schedule_time: str, last_success_date: str | None
+) -> bool:
+    hour, minute = (int(part) for part in schedule_time.split(":", maxsplit=1))
+    scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    return now >= scheduled and last_success_date != now.date().isoformat()
+
+
+class RunScheduler:
+    def __init__(self, *, runner: Runner, timezone: str) -> None:
+        self._runner = runner
+        self._lock = asyncio.Lock()
+        self._scheduler = AsyncIOScheduler(timezone=ZoneInfo(timezone))
+
+    async def run_manual(self) -> None:
+        await self._run("manual")
+
+    async def run_scheduled(self) -> None:
+        await self._run("scheduled")
+
+    def schedule_daily(self, schedule_time: str) -> None:
+        hour, minute = (int(part) for part in schedule_time.split(":", maxsplit=1))
+        self._scheduler.add_job(
+            self.run_scheduled,
+            trigger="cron",
+            hour=hour,
+            minute=minute,
+            id="daily-scan-only",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+
+    @property
+    def jobs(self):  # type: ignore[no-untyped-def]
+        return self._scheduler.get_jobs()
+
+    async def _run(self, mode: str) -> None:
+        async with self._lock:
+            await self._runner(mode)
