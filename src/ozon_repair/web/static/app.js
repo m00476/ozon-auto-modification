@@ -4,4 +4,4 @@ document.querySelector('#account-form').onsubmit=e=>{e.preventDefault();api('/ap
 document.querySelector('#shop-form').onsubmit=e=>{e.preventDefault();api('/api/shops','POST',Object.fromEntries(new FormData(e.target)))};
 document.querySelectorAll('[data-control]').forEach(b=>b.onclick=()=>api('/api/control/'+b.dataset.control,'POST',{}));
 document.querySelectorAll('[data-login]').forEach(b=>b.onclick=()=>{const id=prompt('账号 ID');if(id) api('/api/accounts/'+id+'/login/'+b.dataset.login,'POST',{})});
-document.querySelector('#refresh').onclick=async()=>{const [stats,makeup,history]=await Promise.all([api('/api/stats'),api('/api/makeup'),api('/api/history')]);out.textContent=JSON.stringify({stats,makeup,history},null,2)};
+document.querySelector('#refresh').onclick=async()=>{const accounts=await api('/api/accounts');const shops=await Promise.all(accounts.map(a=>api('/api/accounts/'+a.id+'/shops')));const [stats,makeup,history,tasks]=await Promise.all([api('/api/stats'),api('/api/makeup'),api('/api/history'),api('/api/tasks/history')]);out.textContent=JSON.stringify({accounts,shops,stats,makeup,history,tasks},null,2)};

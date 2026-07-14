@@ -65,3 +65,8 @@ class BrowserSessionManager:
         finally:
             self._contexts.pop(account_id, None)
             self._closing.discard(account_id)
+
+    async def close_all(self) -> None:
+        """Close every local browser context during application shutdown."""
+        for account_id in list(self._contexts):
+            await self.close(account_id=account_id)

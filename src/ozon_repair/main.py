@@ -11,8 +11,10 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from playwright.async_api import async_playwright
 from pydantic import BaseModel, Field
 
+from ozon_repair.browser.sessions import BrowserSessionManager
 from ozon_repair.config import AppSettings
 from ozon_repair.db import create_connection_factory, migrate
 from ozon_repair.orchestration.scheduler import RunScheduler
@@ -84,27 +86,52 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         )
 
     async def scheduled_run(mode: str) -> None:
+        run_id = (
+            dependencies.query.begin_run(mode)
+            if isinstance(dependencies.query, LocalQueryService)
+            else None
+        )
         try:
             if callable(dependencies.control):
                 await dependencies.control("scan")
                 return
             await dependencies.control.scan()  # type: ignore[union-attr]
-        except ContractProfileUnavailable:
+        except ContractProfileUnavailable as exc:
             if isinstance(dependencies.query, LocalQueryService):
-                dependencies.query.record(mode, "unavailable")
+                dependencies.query.finish_run(run_id, "failed", str(redact(str(exc))))  # type: ignore[arg-type]
             raise
+        except Exception as exc:
+            if isinstance(dependencies.query, LocalQueryService):
+                dependencies.query.finish_run(run_id, "failed", str(redact(str(exc))))  # type: ignore[arg-type]
+            raise
+        else:
+            if isinstance(dependencies.query, LocalQueryService):
+                dependencies.query.finish_run(run_id, "succeeded")  # type: ignore[arg-type]
 
     scheduler = RunScheduler(runner=scheduled_run, timezone="Asia/Shanghai")
     scheduler.schedule_daily(settings.schedule_time)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        playwright = None
+        sessions = None
+        if dependencies is production:
+            playwright = await async_playwright().start()
+            sessions = BrowserSessionManager(
+                chromium=playwright.chromium, profiles_dir=settings.data_dir / "profiles"
+            )
+            if isinstance(dependencies.login, LocalLoginService):
+                dependencies.login.sessions = sessions
         scheduler.start()
         app.state.scheduler = scheduler
         try:
             yield
         finally:
             scheduler.shutdown()
+            if sessions is not None:
+                await sessions.close_all()
+            if playwright is not None:
+                await playwright.stop()
 
     app = FastAPI(lifespan=lifespan)
     app.state.csrf_token = secrets.token_urlsafe(32)
@@ -183,7 +210,11 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         if action in {"scan", "simulate"}:
             await scheduler.run_manual()
             return {"state": "completed"}
-        return await methods[action]()
+        result = await methods[action]()
+        if action == "stop" and isinstance(dependencies.query, LocalQueryService):
+            run_id = dependencies.query.begin_run("manual")
+            dependencies.query.finish_run(run_id, "stopped")
+        return result
 
     @app.get("/api/stats")
     async def stats():

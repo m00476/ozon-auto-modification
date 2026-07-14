@@ -1,8 +1,11 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from ozon_repair.db import create_connection_factory, migrate
-from ozon_repair.web.services import LocalQueryService
+from ozon_repair.repositories.accounts import AccountRepository
+from ozon_repair.web.services import LocalLoginService, LocalQueryService
 
 
 def test_makeup_is_needed_after_today_schedule_when_only_yesterday_succeeded(tmp_path) -> None:
@@ -26,3 +29,33 @@ def test_makeup_is_needed_after_today_schedule_when_only_yesterday_succeeded(tmp
     )
 
     assert service.makeup()["needed"] is True
+
+
+class FakeContext:
+    pages = []
+
+
+class FakeBrowserSessionManager:
+    def __init__(self) -> None:
+        self.account_ids: list[int] = []
+
+    async def activate(self, *, account_id: int) -> FakeContext:
+        self.account_ids.append(account_id)
+        return FakeContext()
+
+
+@pytest.mark.asyncio
+async def test_login_service_uses_fake_browser_session_for_existing_account(tmp_path) -> None:
+    factory = create_connection_factory(tmp_path / "repair.sqlite3")
+    with factory() as connection:
+        migrate(connection)
+    repository = AccountRepository(factory)
+    account = repository.create_account(
+        account_code="operator", email_hint="a@example.test", user_data_dir="p"
+    )
+    sessions = FakeBrowserSessionManager()
+
+    result = await LocalLoginService(repository, sessions).initialize(account.id)  # type: ignore[arg-type]
+
+    assert result["status"] == "browser_opened"
+    assert sessions.account_ids == [account.id]

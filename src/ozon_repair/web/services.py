@@ -190,10 +190,17 @@ class LocalQueryService:
             "last_successful_run_at": last_success,
         }
 
-    def record(self, mode: str, result: str) -> None:
+    def begin_run(self, mode: str) -> int:
+        now = datetime.now(UTC).isoformat()
+        with closing(self.factory()) as connection, connection:
+            return connection.execute(
+                "INSERT INTO runs(mode, started_at) VALUES (?, ?)", (mode, now)
+            ).lastrowid
+
+    def finish_run(self, run_id: int, result: str, error: str | None = None) -> None:
         now = datetime.now(UTC).isoformat()
         with closing(self.factory()) as connection, connection:
             connection.execute(
-                "INSERT INTO runs(mode, started_at, ended_at, result) VALUES (?, ?, ?, ?)",
-                (mode, now, now, result),
+                "UPDATE runs SET ended_at=?, result=?, circuit_reason=? WHERE id=?",
+                (now, result, error, run_id),
             )
