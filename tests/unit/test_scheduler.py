@@ -33,6 +33,28 @@ async def test_manual_and_scheduled_runs_share_one_lock() -> None:
     assert maximum == 1
 
 
+@pytest.mark.asyncio
+async def test_cancel_active_stops_runner_before_later_work() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    reached_later_work = False
+
+    async def runner(_: str) -> None:
+        nonlocal reached_later_work
+        started.set()
+        await release.wait()
+        reached_later_work = True
+
+    scheduler = RunScheduler(runner=runner, timezone="Asia/Shanghai")
+    task = asyncio.create_task(scheduler.run_scheduled())
+    await started.wait()
+
+    assert await scheduler.cancel_active() is True
+    assert task.cancelled()
+    assert reached_later_work is False
+    assert await scheduler.cancel_active() is False
+
+
 def test_registers_one_daily_job() -> None:
     async def runner(_: str) -> None:
         return None

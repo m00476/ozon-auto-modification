@@ -169,7 +169,8 @@ class LocalQueryService:
     def history(self) -> list[dict[str, object]]:
         with closing(self.factory()) as connection:
             rows = connection.execute(
-                "SELECT id, mode, started_at, ended_at, result FROM runs ORDER BY id DESC LIMIT 50"
+                "SELECT id, mode, started_at, ended_at, result, circuit_reason "
+                "FROM runs ORDER BY id DESC LIMIT 50"
             ).fetchall()
         return [dict(row) for row in rows]
 

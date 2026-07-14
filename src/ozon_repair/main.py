@@ -91,7 +91,6 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     redactor = Redactor(dependencies.known_secrets)
     logger = logging.getLogger("ozon_repair.web")
     logger.addFilter(RedactingFilter(redactor))
-    active_task: asyncio.Task[None] | None = None
 
     async def scheduled_run(mode: str) -> None:
         run_id = (
@@ -107,6 +106,10 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         except ContractProfileUnavailable as exc:
             if isinstance(dependencies.query, LocalQueryService):
                 dependencies.query.finish_run(run_id, "failed", str(redactor.redact(str(exc))))  # type: ignore[arg-type]
+            raise
+        except asyncio.CancelledError:
+            if isinstance(dependencies.query, LocalQueryService):
+                dependencies.query.finish_run(run_id, "stopped")  # type: ignore[arg-type]
             raise
         except Exception as exc:
             if isinstance(dependencies.query, LocalQueryService):
@@ -172,6 +175,11 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         logger.error("runtime error: %s", exc)
         return JSONResponse({"error": redactor.redact(str(exc))}, status_code=409)
 
+    @app.exception_handler(Exception)
+    async def safe_unexpected_error(_: Request, exc: Exception):
+        logger.error("unexpected runtime error: %s", exc)
+        return JSONResponse({"error": redactor.redact(str(exc))}, status_code=500)
+
     @app.get("/", response_class=HTMLResponse)
     async def dashboard(request: Request):
         return templates.TemplateResponse(
@@ -206,7 +214,6 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
 
     @app.post("/api/control/{action}")
     async def control(action: str, payload: ControlRequest, x_csrf_token: str = Header(default="")):
-        nonlocal active_task
         if payload.mode == "formal" or action in {"start", "formal", "repair", "submit"}:
             raise HTTPException(403, "formal repair and submission are disabled")
         if callable(dependencies.control):  # legacy test fake only; production has explicit service
@@ -222,20 +229,11 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         if action not in methods:
             raise HTTPException(404, "unknown control action")
         if action in {"scan", "simulate"}:
-            active_task = asyncio.create_task(scheduler.run_manual())
-            try:
-                await active_task
-            finally:
-                active_task = None
+            await scheduler.run_manual()
             return {"state": "completed"}
         result = await methods[action]()
         if action == "stop" and isinstance(dependencies.query, LocalQueryService):
-            if active_task is not None and not active_task.done():
-                active_task.cancel()
-                try:
-                    await active_task
-                except asyncio.CancelledError:
-                    pass
+            await scheduler.cancel_active()
             dependencies.query.stop_active_run()
         return result
 

@@ -22,6 +22,7 @@ class RunScheduler:
     def __init__(self, *, runner: Runner, timezone: str) -> None:
         self._runner = runner
         self._lock = asyncio.Lock()
+        self._active_task: asyncio.Task[None] | None = None
         self._scheduler = AsyncIOScheduler(timezone=ZoneInfo(timezone))
 
     async def run_manual(self) -> None:
@@ -51,10 +52,27 @@ class RunScheduler:
         if self._scheduler.running:
             self._scheduler.shutdown(wait=False)
 
+    async def cancel_active(self) -> bool:
+        task = self._active_task
+        if task is None or task.done() or task is asyncio.current_task():
+            return False
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return True
+
     @property
     def jobs(self):  # type: ignore[no-untyped-def]
         return self._scheduler.get_jobs()
 
     async def _run(self, mode: str) -> None:
         async with self._lock:
-            await self._runner(mode)
+            task = asyncio.current_task()
+            self._active_task = task
+            try:
+                await self._runner(mode)
+            finally:
+                if self._active_task is task:
+                    self._active_task = None

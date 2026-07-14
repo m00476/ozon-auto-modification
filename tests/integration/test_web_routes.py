@@ -1,3 +1,6 @@
+import json
+import logging
+
 from fastapi.testclient import TestClient
 
 from ozon_repair.config import AppSettings
@@ -125,3 +128,120 @@ def test_scan_error_is_json_for_browser_display(tmp_path) -> None:  # type: igno
 
     assert response.status_code == 409
     assert response.json() == {"error": "Ozon contract profile not configured"}
+
+
+class FailingControl:
+    def __init__(self, message: str) -> None:
+        self.message = message
+
+    async def scan(self) -> dict[str, str]:
+        raise RuntimeError(self.message)
+
+    async def simulate(self) -> dict[str, str]:
+        raise RuntimeError(self.message)
+
+    async def pause(self) -> dict[str, str]:
+        return {"state": "paused"}
+
+    async def resume(self) -> dict[str, str]:
+        return {"state": "idle"}
+
+    async def stop(self) -> dict[str, str]:
+        return {"state": "stopped"}
+
+    async def formal(self) -> dict[str, str]:
+        raise AssertionError("formal service must not be called")
+
+
+def test_sensitive_failure_is_redacted_from_log_api_and_history(
+    tmp_path, caplog
+) -> None:  # type: ignore[no-untyped-def]
+    sensitive_values = (
+        "sid-value",
+        "bearer-value",
+        "ozon-token-value",
+        "operator-name",
+        "vault-secret-value",
+    )
+    message = (
+        "Cookie: sid=sid-value\n"
+        "Authorization: Bearer bearer-value\n"
+        "__Secure-access-token=ozon-token-value\n"
+        "operator-name@example.test\n"
+        "vault-secret-value"
+    )
+    app = create_app(
+        AppSettings(data_dir=tmp_path),
+        AppDependencies(
+            control=FailingControl(message),
+            known_secrets=("vault-secret-value",),
+        ),
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+
+    with caplog.at_level(logging.ERROR, logger="ozon_repair.web"):
+        response = client.post(
+            "/api/control/scan",
+            headers={"X-CSRF-Token": app.state.csrf_token},
+            json={"mode": "scan"},
+        )
+
+    history = client.get("/api/history")
+    outputs = (caplog.text, response.text, json.dumps(history.json()))
+
+    assert response.status_code == 500
+    assert history.status_code == 200
+    for output in outputs:
+        assert "[REDACTED]" in output
+        for sensitive in sensitive_values:
+            assert sensitive not in output
+
+
+class FormalActionSpy:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def scan(self) -> dict[str, str]:
+        self.calls.append("scan")
+        return {"state": "scan"}
+
+    async def simulate(self) -> dict[str, str]:
+        self.calls.append("simulate")
+        return {"state": "simulate"}
+
+    async def pause(self) -> dict[str, str]:
+        self.calls.append("pause")
+        return {"state": "pause"}
+
+    async def resume(self) -> dict[str, str]:
+        self.calls.append("resume")
+        return {"state": "resume"}
+
+    async def stop(self) -> dict[str, str]:
+        self.calls.append("stop")
+        return {"state": "stop"}
+
+    async def formal(self) -> dict[str, str]:
+        self.calls.append("formal")
+        return {"state": "formal"}
+
+
+def test_formal_repair_and_submit_never_dispatch_to_services(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    spy = FormalActionSpy()
+    app = create_app(
+        AppSettings(data_dir=tmp_path),
+        AppDependencies(control=spy),
+    )
+    client = TestClient(app)
+    headers = {"X-CSRF-Token": app.state.csrf_token}
+
+    requests = (
+        ("/api/control/formal", {"mode": "scan"}),
+        ("/api/control/repair", {"mode": "scan"}),
+        ("/api/control/submit", {"mode": "scan"}),
+        ("/api/control/scan", {"mode": "formal"}),
+    )
+    for path, payload in requests:
+        assert client.post(path, headers=headers, json=payload).status_code == 403
+
+    assert spy.calls == []
