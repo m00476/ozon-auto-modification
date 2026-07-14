@@ -51,6 +51,14 @@ class Shop:
 
 
 @dataclass(frozen=True)
+class ScanTarget:
+    """One explicitly selected local account and shop for a supervised scan."""
+
+    account_id: int
+    shop_id: int
+
+
+@dataclass(frozen=True)
 class ProductError:
     shop_id: int
     item_id: str

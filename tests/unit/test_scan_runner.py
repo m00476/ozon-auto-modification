@@ -9,6 +9,7 @@ async def test_scan_runner_creates_only_supported_repair_tasks(deps) -> None:
     summary = await ScanRunner(**vars(deps)).scan_shop(shop_id=1)
 
     assert summary.errors_seen == 3
+    assert summary.products_seen == 3
     assert summary.tasks_created == 1
     assert deps.task_repository.manual_count == 2
     assert deps.snapshot_repository.snapshot_count == 3
@@ -21,6 +22,7 @@ async def test_scan_runner_snapshots_every_error_but_creates_one_task_per_produc
     summary = await ScanRunner(**vars(deps)).scan_shop(shop_id=1)
 
     assert summary.errors_seen == 4
+    assert summary.products_seen == 3
     assert summary.tasks_created == 1
     assert deps.snapshot_repository.snapshot_count == 4
 

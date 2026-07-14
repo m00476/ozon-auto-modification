@@ -22,6 +22,7 @@ class ErrorSnapshotRepository(Protocol):
 
 @dataclass(frozen=True)
 class ScanSummary:
+    products_seen: int
     errors_seen: int
     tasks_created: int
 
@@ -46,8 +47,10 @@ class ScanRunner:
         company_id = self._shop_company_ids[shop_id]
         errors_seen = 0
         tasks_created = 0
+        product_ids: set[str] = set()
         async for error in self._scanner.scan(company_id=company_id):
             errors_seen += 1
+            product_ids.add(error.item_id)
             snapshot = ProductError(
                 shop_id=shop_id,
                 item_id=error.item_id,
@@ -66,7 +69,9 @@ class ScanRunner:
             creates_repair = decision.supported and bool(snapshot.chinese_category.strip())
             if task is not None and task.created and creates_repair:
                 tasks_created += 1
-        return ScanSummary(errors_seen=errors_seen, tasks_created=tasks_created)
+        return ScanSummary(
+            products_seen=len(product_ids), errors_seen=errors_seen, tasks_created=tasks_created
+        )
 
     def _classify(self, error: ProductError) -> ClassificationDecision:
         return self._classifier.classify(
