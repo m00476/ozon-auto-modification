@@ -1,10 +1,15 @@
 import json
 import logging
 
+import pytest
 from fastapi.testclient import TestClient
 
+from ozon_repair.browser.company_observer import CompanyObservationFailed
+from ozon_repair.browser.shop_context import CompanyMismatch
 from ozon_repair.config import AppSettings
 from ozon_repair.main import AppDependencies, create_app, run
+from ozon_repair.ozon.transport import RateLimited, ServerUnavailable
+from ozon_repair.web.services import LoginRequiredForScan
 
 
 def test_dashboard_is_local_redacted_and_mutations_require_csrf(tmp_path) -> None:  # type: ignore[no-untyped-def]
@@ -245,3 +250,41 @@ def test_formal_repair_and_submit_never_dispatch_to_services(tmp_path) -> None: 
         assert client.post(path, headers=headers, json=payload).status_code == 403
 
     assert spy.calls == []
+
+
+class RaisingScanControl(FormalActionSpy):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+    async def scan(self, target) -> dict[str, str]:  # type: ignore[no-untyped-def]
+        self.calls.append("scan")
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (LoginRequiredForScan("verification required"), 409),
+        (CompanyObservationFailed("company request missing"), 409),
+        (CompanyMismatch("company mismatch"), 409),
+        (RateLimited("slow down"), 429),
+        (ServerUnavailable("server unavailable"), 503),
+        (TimeoutError("scan timeout"), 504),
+    ],
+)
+def test_scan_failures_have_safe_json_statuses(tmp_path, error, status) -> None:  # type: ignore[no-untyped-def]
+    control = RaisingScanControl(error)
+    app = create_app(AppSettings(data_dir=tmp_path), AppDependencies(control=control))
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.post(
+        "/api/control/scan",
+        headers={"X-CSRF-Token": app.state.csrf_token},
+        json={"mode": "scan", "account_id": 1, "shop_id": 1},
+    )
+
+    assert response.status_code == status
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json() == {"error": str(error)}
+    assert control.calls == ["scan"]

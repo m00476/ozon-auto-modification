@@ -16,11 +16,14 @@ from fastapi.templating import Jinja2Templates
 from playwright.async_api import async_playwright
 from pydantic import BaseModel, Field
 
+from ozon_repair.browser.company_observer import CompanyObservationFailed
 from ozon_repair.browser.sessions import BrowserSessionManager
+from ozon_repair.browser.shop_context import CompanyMismatch
 from ozon_repair.config import AppSettings
 from ozon_repair.db import create_connection_factory, migrate
 from ozon_repair.domain.models import ScanTarget
 from ozon_repair.orchestration.scheduler import RunScheduler
+from ozon_repair.ozon.transport import RateLimited, ServerUnavailable
 from ozon_repair.repositories.accounts import AccountRepository
 from ozon_repair.security.redaction import RedactingFilter, Redactor
 from ozon_repair.web.services import (
@@ -31,6 +34,7 @@ from ozon_repair.web.services import (
     LocalLoginService,
     LocalQueryService,
     LocalScanControlService,
+    LoginRequiredForScan,
     LoginService,
     QueryService,
     ScanControlService,
@@ -180,9 +184,27 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     @app.exception_handler(ContractProfileUnavailable)
     @app.exception_handler(FormalModeDisabled)
     @app.exception_handler(ScanTargetRejected)
+    @app.exception_handler(LoginRequiredForScan)
+    @app.exception_handler(CompanyObservationFailed)
+    @app.exception_handler(CompanyMismatch)
     async def safe_runtime_error(_: Request, exc: RuntimeError):
         logger.error("runtime error: %s", exc)
         return JSONResponse({"error": redactor.redact(str(exc))}, status_code=409)
+
+    @app.exception_handler(RateLimited)
+    async def safe_rate_limit_error(_: Request, exc: RateLimited):
+        logger.error("runtime error: %s", exc)
+        return JSONResponse({"error": redactor.redact(str(exc))}, status_code=429)
+
+    @app.exception_handler(ServerUnavailable)
+    async def safe_server_error(_: Request, exc: ServerUnavailable):
+        logger.error("runtime error: %s", exc)
+        return JSONResponse({"error": redactor.redact(str(exc))}, status_code=503)
+
+    @app.exception_handler(TimeoutError)
+    async def safe_timeout_error(_: Request, exc: TimeoutError):
+        logger.error("runtime error: %s", exc)
+        return JSONResponse({"error": redactor.redact(str(exc))}, status_code=504)
 
     @app.exception_handler(Exception)
     async def safe_unexpected_error(_: Request, exc: Exception):

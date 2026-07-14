@@ -1,7 +1,8 @@
 """Explicit, local-only application services used by the console."""
 
+import asyncio
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -13,11 +14,16 @@ from ozon_repair.browser.login import LoginState, detect_login_state
 from ozon_repair.browser.sessions import BrowserSessionManager
 from ozon_repair.browser.shop_context import verify_company
 from ozon_repair.domain.models import ScanTarget
-from ozon_repair.orchestration.runner import ScanRunner
+from ozon_repair.orchestration.runner import ScanRunner, ScanSummary
 from ozon_repair.orchestration.scheduler import should_offer_makeup_run
 from ozon_repair.ozon.classifier import TitleErrorClassifier
 from ozon_repair.ozon.scanner import ProductScanner
-from ozon_repair.ozon.transport import PageFetchTransport
+from ozon_repair.ozon.transport import (
+    AuthenticationRequired,
+    PageFetchTransport,
+    RateLimited,
+    ServerUnavailable,
+)
 from ozon_repair.repositories.accounts import AccountRepository
 from ozon_repair.repositories.errors import ProductErrorRepository
 from ozon_repair.repositories.tasks import TaskRepository
@@ -56,7 +62,7 @@ class LoginService(Protocol):
 
 
 class ScanControlService(Protocol):
-    async def scan(self, target: ScanTarget | None = None) -> dict[str, str]: ...
+    async def scan(self, target: ScanTarget | None = None) -> dict[str, object]: ...
     async def simulate(self) -> dict[str, str]: ...
     async def pause(self) -> dict[str, str]: ...
     async def resume(self) -> dict[str, str]: ...
@@ -151,8 +157,9 @@ class LocalScanControlService:
     factory: Callable[[], sqlite3.Connection] | None = None
     sessions: BrowserSessionManager | None = None
     observer: object | None = None
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 
-    async def scan(self, target: ScanTarget | None = None) -> dict[str, str]:
+    async def scan(self, target: ScanTarget | None = None) -> dict[str, object]:
         if target is None:
             raise ScanTargetRejected("account and shop selection is required")
         if self.repository is None or self.factory is None or self.sessions is None:
@@ -168,22 +175,42 @@ class LocalScanControlService:
         observer = self.observer or ListRequestCompanyObserver()
         observed = await observer.observe(page)  # type: ignore[attr-defined]
         verify_company(expected=shop.company_id, observed=observed)
-        runner = ScanRunner(
-            scanner=ProductScanner(PageFetchTransport(page), max_pages=1),
-            classifier=TitleErrorClassifier(),
-            snapshot_repository=ProductErrorRepository(self.factory),
-            task_repository=TaskRepository(self.factory),
-            shop_company_ids={shop.id: shop.company_id},
+        summary = await self._scan_with_retry(
+            page=page, shop_id=shop.id, company_id=shop.company_id
         )
-        summary = await runner.scan_shop(shop_id=shop.id)
         return {
             "state": "completed",
             "account_code": account.account_code,
             "shop": shop.display_name,
-            "products_seen": str(summary.products_seen),
-            "errors_seen": str(summary.errors_seen),
-            "tasks_created": str(summary.tasks_created),
+            "products_seen": summary.products_seen,
+            "errors_seen": summary.errors_seen,
+            "tasks_created": summary.tasks_created,
         }
+
+    async def _scan_with_retry(
+        self, *, page: object, shop_id: int, company_id: str
+    ) -> ScanSummary:
+        for attempt in range(2):
+            try:
+                runner = ScanRunner(
+                    scanner=ProductScanner(PageFetchTransport(page), max_pages=1),
+                    classifier=TitleErrorClassifier(),
+                    snapshot_repository=ProductErrorRepository(self.factory),  # type: ignore[arg-type]
+                    task_repository=TaskRepository(self.factory),  # type: ignore[arg-type]
+                    shop_company_ids={shop_id: company_id},
+                )
+                return await runner.scan_shop(shop_id=shop_id)
+            except AuthenticationRequired as exc:
+                raise LoginRequiredForScan(
+                    "Ozon login requires employee verification"
+                ) from exc
+            except RateLimited:
+                raise
+            except (ServerUnavailable, TimeoutError):
+                if attempt == 1:
+                    raise
+                await self.sleep(1.0)
+        raise AssertionError("unreachable scan retry state")
 
     async def simulate(self) -> dict[str, str]:
         raise ContractProfileUnavailable("Ozon contract profile not configured")
