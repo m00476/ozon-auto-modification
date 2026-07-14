@@ -1,6 +1,23 @@
 """SQLite schema migration and connection configuration."""
 
 import sqlite3
+from collections.abc import Callable
+from pathlib import Path
+
+
+def create_connection_factory(
+    database_path: Path, *, timeout: float = 30.0
+) -> Callable[[], sqlite3.Connection]:
+    """Create configured SQLite connections for all file-backed repositories."""
+
+    def connect() -> sqlite3.Connection:
+        connection = sqlite3.connect(database_path, timeout=timeout)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA journal_mode=WAL")
+        return connection
+
+    return connect
 
 
 def migrate(connection: sqlite3.Connection) -> None:
