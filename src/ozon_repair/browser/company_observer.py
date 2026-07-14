@@ -18,7 +18,13 @@ class ListRequestCompanyObserver:
 
     async def observe(self, page: Any) -> str:
         def matches(request: Any) -> bool:
-            return request.method == "POST" and urlparse(str(request.url)).path == _LIST_PATH
+            parsed = urlparse(str(request.url))
+            return (
+                request.method == "POST"
+                and parsed.scheme == "https"
+                and parsed.hostname == "seller.ozon.ru"
+                and parsed.path == _LIST_PATH
+            )
 
         try:
             async with page.expect_request(matches, timeout=self.timeout_ms) as pending:

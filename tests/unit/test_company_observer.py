@@ -79,3 +79,31 @@ async def test_observer_fails_closed_when_company_is_missing() -> None:
 
     with pytest.raises(CompanyObservationFailed, match="company"):
         await ListRequestCompanyObserver(timeout_ms=500).observe(page)
+
+
+@pytest.mark.asyncio
+async def test_observer_rejects_same_path_from_non_seller_origin() -> None:
+    page = FakeObserverPage(
+        FakeRequest(
+            method="POST",
+            url="https://example.invalid/api/v1/products/list-by-filter",
+            post_data_json={"company_id": "3258007"},
+        )
+    )
+
+    with pytest.raises(CompanyObservationFailed, match="observed"):
+        await ListRequestCompanyObserver(timeout_ms=500).observe(page)
+
+
+@pytest.mark.asyncio
+async def test_observer_rejects_non_object_request_json() -> None:
+    page = FakeObserverPage(
+        FakeRequest(
+            method="POST",
+            url="https://seller.ozon.ru/api/v1/products/list-by-filter",
+            post_data_json=["not", "an", "object"],
+        )
+    )
+
+    with pytest.raises(CompanyObservationFailed, match="company"):
+        await ListRequestCompanyObserver(timeout_ms=500).observe(page)
