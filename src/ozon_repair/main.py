@@ -10,7 +10,7 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ozon_repair.config import AppSettings
 from ozon_repair.db import create_connection_factory, migrate
@@ -18,7 +18,7 @@ from ozon_repair.repositories.accounts import AccountRepository
 
 
 class AccountCreate(BaseModel):
-    account_code: str
+    account_code: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     email_hint: str
 
 

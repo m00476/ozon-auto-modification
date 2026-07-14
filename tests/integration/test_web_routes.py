@@ -71,3 +71,16 @@ def test_run_binds_uvicorn_to_loopback(monkeypatch, tmp_path) -> None:  # type: 
 
     assert captured["host"] == "127.0.0.1"
     assert captured["port"] == 8765
+
+
+def test_account_code_cannot_escape_profiles(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    app = create_app(AppSettings(data_dir=tmp_path))
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/accounts",
+        headers={"X-CSRF-Token": app.state.csrf_token},
+        json={"account_code": "../escape", "email_hint": "safe***@example.test"},
+    )
+
+    assert response.status_code == 422
