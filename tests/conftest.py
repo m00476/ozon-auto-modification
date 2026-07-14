@@ -1,7 +1,8 @@
 import json
 import sqlite3
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -201,4 +202,129 @@ def deps() -> ScanDeps:
         snapshot_repository=SnapshotRepositorySpy(connection),
         task_repository=TaskRepositorySpy(connection),
         shop_company_ids={1: "company-1"},
+    )
+
+
+@dataclass(frozen=True)
+class FakeTranslationRecord:
+    normalized_chinese: str
+    russian_text: str
+    provider: str
+    approval_state: str
+    vocabulary_version: str | None
+    created_at: datetime
+
+
+@dataclass
+class MemoryTranslationRepository:
+    records: list[FakeTranslationRecord] = field(default_factory=list)
+    unique_terms_seen: int = 0
+
+    def get_vocabulary(self, normalized_chinese: str) -> FakeTranslationRecord | None:
+        return next(
+            (
+                record
+                for record in self.records
+                if record.normalized_chinese == normalized_chinese
+                and record.provider == "vocabulary"
+                and record.approval_state == "approved"
+            ),
+            None,
+        )
+
+    def get_cache(self, normalized_chinese: str) -> FakeTranslationRecord | None:
+        return next(
+            (
+                record
+                for record in self.records
+                if record.normalized_chinese == normalized_chinese
+                and record.approval_state not in {"rejected", "disabled"}
+            ),
+            None,
+        )
+
+    def approve(self, chinese: str, russian: str, *, vocabulary_version: str) -> None:
+        self.cache(
+            chinese,
+            russian,
+            provider="vocabulary",
+            approval_state="approved",
+            vocabulary_version=vocabulary_version,
+        )
+
+    def cache(
+        self,
+        chinese: str,
+        russian: str,
+        *,
+        provider: str,
+        approval_state: str,
+        vocabulary_version: str | None,
+    ) -> None:
+        import re
+        import unicodedata
+
+        normalized = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", chinese)).strip()
+        self.records.append(
+            FakeTranslationRecord(
+                normalized,
+                russian,
+                provider,
+                approval_state,
+                vocabulary_version,
+                datetime.now(UTC),
+            )
+        )
+
+    def store(self, record: FakeTranslationRecord) -> None:
+        self.records.append(record)
+        self.unique_terms_seen += 1
+
+    def count_unique(self) -> int:
+        return self.unique_terms_seen
+
+    def count_created_on(self, day: str) -> int:
+        return sum(record.created_at.date().isoformat() == day for record in self.records)
+
+
+@dataclass
+class FakeTranslationProvider:
+    name: str
+    return_value: str = "Оборудование"
+    error: Exception | None = None
+    calls: int = 0
+
+    async def translate(self, text: str, source_lang: str, target_lang: str) -> str:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.return_value
+
+
+@dataclass
+class TranslationDeps:
+    repository: MemoryTranslationRepository
+    primary: FakeTranslationProvider
+    backup: FakeTranslationProvider
+
+    def _values(self) -> dict[str, object]:
+        return {
+            "repository": self.repository,
+            "primary": self.primary,
+            "backup": self.backup,
+        }
+
+    def keys(self):  # type: ignore[no-untyped-def]
+        return self._values().keys()
+
+    def __getitem__(self, key: str) -> object:
+        return self._values()[key]
+
+
+@pytest.fixture
+def translation_deps() -> TranslationDeps:
+    return TranslationDeps(
+        repository=MemoryTranslationRepository(),
+        primary=FakeTranslationProvider("deepl"),
+        backup=FakeTranslationProvider("google"),
     )

@@ -2,8 +2,105 @@
 
 import sqlite3
 from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+
+@dataclass(frozen=True)
+class StoredTranslation:
+    normalized_chinese: str
+    russian_text: str
+    provider: str
+    approval_state: str
+    vocabulary_version: str | None
+    created_at: datetime
 
 
 class TranslationRepository:
     def __init__(self, connection_factory: Callable[[], sqlite3.Connection]) -> None:
         self._connection_factory = connection_factory
+
+    def get_vocabulary(self, normalized_chinese: str) -> StoredTranslation | None:
+        return self._get_one(
+            normalized_chinese,
+            "source = 'vocabulary' AND approval_state = 'approved'",
+        )
+
+    def get_cache(self, normalized_chinese: str) -> StoredTranslation | None:
+        return self._get_one(
+            normalized_chinese,
+            "approval_state NOT IN ('rejected', 'disabled')",
+        )
+
+    def store(self, record: StoredTranslation) -> None:
+        connection = self._connection_factory()
+        connection.execute(
+            """INSERT INTO translations
+            (normalized_chinese, russian_text, source, approval_state,
+             vocabulary_version, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(normalized_chinese) DO NOTHING""",
+            (
+                record.normalized_chinese,
+                record.russian_text,
+                record.provider,
+                record.approval_state,
+                record.vocabulary_version,
+                record.created_at.isoformat(),
+            ),
+        )
+        connection.commit()
+
+    def approve(self, chinese: str, russian: str, *, vocabulary_version: str) -> None:
+        connection = self._connection_factory()
+        connection.execute(
+            """INSERT INTO translations
+            (normalized_chinese, russian_text, source, approval_state,
+             vocabulary_version, created_at, approved_at)
+            VALUES (?, ?, 'vocabulary', 'approved', ?, ?, ?)
+            ON CONFLICT(normalized_chinese) DO UPDATE SET
+                russian_text = excluded.russian_text,
+                source = excluded.source,
+                approval_state = excluded.approval_state,
+                vocabulary_version = excluded.vocabulary_version,
+                approved_at = excluded.approved_at""",
+            (
+                chinese,
+                russian,
+                vocabulary_version,
+                datetime.now(UTC).isoformat(),
+                datetime.now(UTC).isoformat(),
+            ),
+        )
+        connection.commit()
+
+    def count_unique(self) -> int:
+        connection = self._connection_factory()
+        return int(connection.execute("SELECT count(*) FROM translations").fetchone()[0])
+
+    def count_created_on(self, day: str) -> int:
+        connection = self._connection_factory()
+        return int(
+            connection.execute(
+                "SELECT count(*) FROM translations WHERE substr(created_at, 1, 10) = ?", (day,)
+            ).fetchone()[0]
+        )
+
+    def _get_one(self, normalized_chinese: str, condition: str) -> StoredTranslation | None:
+        connection = self._connection_factory()
+        row = connection.execute(
+            f"""SELECT normalized_chinese, russian_text, source, approval_state, vocabulary_version,
+                       created_at
+                FROM translations WHERE normalized_chinese = ? AND {condition}""",
+            (normalized_chinese,),
+        ).fetchone()
+        if row is None:
+            return None
+        return StoredTranslation(
+            normalized_chinese=row[0],
+            russian_text=row[1],
+            provider=row[2],
+            approval_state=row[3],
+            vocabulary_version=row[4],
+            created_at=datetime.fromisoformat(row[5]),
+        )
