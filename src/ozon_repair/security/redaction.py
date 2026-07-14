@@ -13,9 +13,13 @@ _PATTERNS = (
 _EMAIL = re.compile(r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 
 
-def redact(value: str, *, known_secrets: Iterable[str] = ()) -> str:
+def redact(value: object, *, known_secrets: Iterable[str] = ()) -> object:
     """Return a safe representation without credentials or email local parts."""
-    cleaned = value
+    if isinstance(value, dict):
+        return {key: redact(item, known_secrets=known_secrets) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact(item, known_secrets=known_secrets) for item in value]
+    cleaned = str(value)
     for secret in known_secrets:
         if secret:
             cleaned = cleaned.replace(secret, _REDACTED)

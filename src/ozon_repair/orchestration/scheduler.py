@@ -43,6 +43,14 @@ class RunScheduler:
             coalesce=True,
         )
 
+    def start(self) -> None:
+        if not self._scheduler.running:
+            self._scheduler.start()
+
+    def shutdown(self) -> None:
+        if self._scheduler.running:
+            self._scheduler.shutdown(wait=False)
+
     @property
     def jobs(self):  # type: ignore[no-untyped-def]
         return self._scheduler.get_jobs()

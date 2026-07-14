@@ -2,6 +2,7 @@
 
 import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from datetime import UTC, datetime
 
 from ozon_repair.domain.models import Account, AccountStatus, Shop
@@ -13,8 +14,7 @@ class AccountRepository:
 
     def create_account(self, *, account_code: str, email_hint: str, user_data_dir: str) -> Account:
         created_at = datetime.now(UTC)
-        connection = self._connection_factory()
-        with connection:
+        with closing(self._connection_factory()) as connection, connection:
             cursor = connection.execute(
                 """INSERT INTO accounts
                 (account_code, email_hint, user_data_dir, status, created_at)
@@ -38,12 +38,12 @@ class AccountRepository:
         )
 
     def get_account(self, account_id: int) -> Account:
-        connection = self._connection_factory()
-        row = connection.execute(
+        with closing(self._connection_factory()) as connection:
+            row = connection.execute(
             "SELECT id, account_code, email_hint, user_data_dir, status, enabled, created_at "
             "FROM accounts WHERE id=?",
             (account_id,),
-        ).fetchone()
+            ).fetchone()
         if row is None:
             raise KeyError(account_id)
         return Account(
@@ -57,8 +57,7 @@ class AccountRepository:
         )
 
     def set_account_status(self, account_id: int, status: AccountStatus) -> Account:
-        connection = self._connection_factory()
-        with connection:
+        with closing(self._connection_factory()) as connection, connection:
             if (
                 connection.execute(
                     "UPDATE accounts SET status=? WHERE id=?", (status, account_id)
@@ -69,8 +68,7 @@ class AccountRepository:
         return self.get_account(account_id)
 
     def set_account_enabled(self, account_id: int, enabled: bool) -> Account:
-        connection = self._connection_factory()
-        with connection:
+        with closing(self._connection_factory()) as connection, connection:
             if (
                 connection.execute(
                     "UPDATE accounts SET enabled=? WHERE id=?", (enabled, account_id)
@@ -81,8 +79,7 @@ class AccountRepository:
         return self.get_account(account_id)
 
     def create_shop(self, account_id: int, company_id: str, display_name: str) -> Shop:
-        connection = self._connection_factory()
-        with connection:
+        with closing(self._connection_factory()) as connection, connection:
             cursor = connection.execute(
                 "INSERT INTO shops(account_id, company_id, display_name) VALUES (?, ?, ?)",
                 (account_id, company_id, display_name),
@@ -90,11 +87,11 @@ class AccountRepository:
         return Shop(cursor.lastrowid, account_id, company_id, display_name, True)
 
     def get_shop(self, shop_id: int) -> Shop:
-        connection = self._connection_factory()
-        row = connection.execute(
+        with closing(self._connection_factory()) as connection:
+            row = connection.execute(
             "SELECT id, account_id, company_id, display_name, enabled FROM shops WHERE id=?",
             (shop_id,),
-        ).fetchone()
+            ).fetchone()
         if row is None:
             raise KeyError(shop_id)
         return Shop(
@@ -106,8 +103,7 @@ class AccountRepository:
         )
 
     def set_shop_enabled(self, shop_id: int, enabled: bool) -> Shop:
-        connection = self._connection_factory()
-        with connection:
+        with closing(self._connection_factory()) as connection, connection:
             if (
                 connection.execute(
                     "UPDATE shops SET enabled=? WHERE id=?", (enabled, shop_id)
@@ -118,12 +114,12 @@ class AccountRepository:
         return self.get_shop(shop_id)
 
     def list_shops_for_account(self, account_id: int) -> list[Shop]:
-        connection = self._connection_factory()
-        rows = connection.execute(
+        with closing(self._connection_factory()) as connection:
+            rows = connection.execute(
             "SELECT id, account_id, company_id, display_name, enabled FROM shops "
             "WHERE account_id=? ORDER BY id",
             (account_id,),
-        ).fetchall()
+            ).fetchall()
         return [
             Shop(
                 id=row[0],
@@ -134,3 +130,9 @@ class AccountRepository:
             )
             for row in rows
         ]
+
+    def list_accounts(self) -> list[sqlite3.Row]:
+        with closing(self._connection_factory()) as connection:
+            return connection.execute(
+                "SELECT id, account_code, email_hint, status FROM accounts ORDER BY id"
+            ).fetchall()

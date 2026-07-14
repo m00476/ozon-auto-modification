@@ -1,20 +1,35 @@
-"""Loopback-only scan-client application factory."""
+"""Loopback-only scan client entrypoint and dependency-injected web app."""
 
 import argparse
 import secrets
-from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 from ozon_repair.config import AppSettings
 from ozon_repair.db import create_connection_factory, migrate
+from ozon_repair.orchestration.scheduler import RunScheduler
 from ozon_repair.repositories.accounts import AccountRepository
+from ozon_repair.security.redaction import redact
+from ozon_repair.web.services import (
+    AccountService,
+    ContractProfileUnavailable,
+    FormalModeDisabled,
+    LocalAccountService,
+    LocalLoginService,
+    LocalQueryService,
+    LocalScanControlService,
+    LoginService,
+    QueryService,
+    ScanControlService,
+)
 
 
 class AccountCreate(BaseModel):
@@ -22,106 +37,157 @@ class AccountCreate(BaseModel):
     email_hint: str
 
 
+class ShopCreate(BaseModel):
+    account_id: int
+    company_id: str = Field(min_length=1, max_length=64)
+    display_name: str = Field(min_length=1, max_length=128)
+
+
 class ControlRequest(BaseModel):
     mode: str = "scan"
 
 
-ControlService = Callable[[str], Awaitable[None]]
-
-
-class ContractProfileUnavailable(RuntimeError):
-    """A real scan cannot run without an explicitly configured contract profile."""
-
-
-async def _unavailable_control(_: str) -> None:
-    raise ContractProfileUnavailable("Ozon contract profile not configured")
-
-
 @dataclass(frozen=True)
 class AppDependencies:
-    control: ControlService = _unavailable_control
+    accounts: AccountService | None = None
+    login: LoginService | None = None
+    control: ScanControlService | object | None = None
+    query: QueryService | None = None
+
+
+def build_production_dependencies(settings: AppSettings) -> AppDependencies:
+    factory = create_connection_factory(settings.data_dir / "repair.sqlite3")
+    with factory() as connection:
+        migrate(connection)
+    accounts = LocalAccountService(AccountRepository(factory))
+    return AppDependencies(
+        accounts, LocalLoginService(), LocalScanControlService(), LocalQueryService(factory)
+    )
 
 
 def create_app(settings: AppSettings, dependencies: AppDependencies | None = None) -> FastAPI:
     if settings.host != "127.0.0.1":
-        raise ValueError("scan client must bind to 127.0.0.1")
+        raise ValueError("web console must bind to 127.0.0.1")
     settings.data_dir.mkdir(parents=True, exist_ok=True)
-    connection_factory = create_connection_factory(settings.data_dir / "repair.sqlite3")
-    with connection_factory() as connection:
-        migrate(connection)
-    repository = AccountRepository(connection_factory)
-    dependencies = dependencies or AppDependencies()
-    app = FastAPI()
-    app.state.csrf_token = secrets.token_urlsafe(32)
-    app.state.control_state = "idle"
+    production = build_production_dependencies(settings)
+    if dependencies is None:
+        dependencies = production
+    else:
+        dependencies = AppDependencies(
+            dependencies.accounts or production.accounts,
+            dependencies.login or production.login,
+            dependencies.control or production.control,
+            dependencies.query or production.query,
+        )
 
-    def require_csrf(token: str | None) -> None:
-        if not token or not secrets.compare_digest(token, app.state.csrf_token):
-            raise HTTPException(status_code=403, detail="invalid local CSRF token")
+    async def scheduled_run(mode: str) -> None:
+        try:
+            await dependencies.control.scan()  # type: ignore[union-attr]
+        except ContractProfileUnavailable:
+            if isinstance(dependencies.query, LocalQueryService):
+                dependencies.query.record(mode, "unavailable")
+
+    scheduler = RunScheduler(runner=scheduled_run, timezone="Asia/Shanghai")
+    scheduler.schedule_daily(settings.schedule_time)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        scheduler.start()
+        app.state.scheduler = scheduler
+        try:
+            yield
+        finally:
+            scheduler.shutdown()
+
+    app = FastAPI(lifespan=lifespan)
+    app.state.csrf_token = secrets.token_urlsafe(32)
+    root = Path(__file__).parent / "web"
+    templates = Jinja2Templates(directory=str(root / "templates"))
+    app.mount("/static", StaticFiles(directory=str(root / "static")), name="static")
 
     @app.middleware("http")
-    async def csrf_before_body_validation(request, call_next):  # type: ignore[no-untyped-def]
-        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path.startswith(
-            "/api/"
-        ):
-            if not secrets.compare_digest(
-                request.headers.get("X-CSRF-Token", ""), app.state.csrf_token
-            ):
-                return HTMLResponse(status_code=403, content="invalid local CSRF token")
+    async def csrf_protection(request: Request, call_next):
+        if request.url.path.startswith("/api/") and request.method not in {"GET", "HEAD"}:
+            if request.headers.get("X-CSRF-Token") != app.state.csrf_token:
+                return HTMLResponse("csrf validation failed", status_code=403)
         return await call_next(request)
 
+    @app.exception_handler(ContractProfileUnavailable)
+    @app.exception_handler(FormalModeDisabled)
+    async def safe_runtime_error(_: Request, exc: RuntimeError):
+        return HTMLResponse(redact(str(exc)), status_code=409)
+
     @app.get("/", response_class=HTMLResponse)
-    async def dashboard() -> str:
-        return """<!doctype html><title>Ozon Scan Client</title>
-        <main><p>127.0.0.1 scan-only console</p><p>等待验证码 / 扫描 / 模拟</p></main>"""
+    async def dashboard(request: Request):
+        return templates.TemplateResponse(
+            request, "index.html", {"csrf_token": app.state.csrf_token}
+        )
+
+    @app.get("/api/accounts")
+    async def accounts():
+        return dependencies.accounts.list_accounts()  # type: ignore[union-attr]
 
     @app.post("/api/accounts", status_code=201)
-    async def create_account(
-        payload: AccountCreate, x_csrf_token: str | None = Header(None)
-    ) -> dict[str, Any]:
-        require_csrf(x_csrf_token)
-        account = repository.create_account(
-            account_code=payload.account_code,
-            email_hint=payload.email_hint,
-            user_data_dir=str(Path("profiles") / payload.account_code),
+    async def create_account(payload: AccountCreate, x_csrf_token: str = Header(default="")):
+        return dependencies.accounts.create_account(payload.account_code, payload.email_hint)  # type: ignore[union-attr]
+
+    @app.get("/api/accounts/{account_id}/shops")
+    async def shops(account_id: int):
+        return dependencies.accounts.list_shops(account_id)  # type: ignore[union-attr]
+
+    @app.post("/api/shops", status_code=201)
+    async def create_shop(payload: ShopCreate, x_csrf_token: str = Header(default="")):
+        return dependencies.accounts.create_shop(  # type: ignore[union-attr]
+            payload.account_id, payload.company_id, payload.display_name
         )
-        return {"id": account.id, "account_code": account.account_code, "status": account.status}
+
+    @app.post("/api/accounts/{account_id}/login/{action}")
+    async def login(account_id: int, action: str, x_csrf_token: str = Header(default="")):
+        if action == "initialize":
+            return await dependencies.login.initialize(account_id)  # type: ignore[union-attr]
+        if action == "reverify":
+            return await dependencies.login.reverify(account_id)  # type: ignore[union-attr]
+        raise HTTPException(404, "unknown login action")
 
     @app.post("/api/control/{action}")
-    async def control(
-        action: str, payload: ControlRequest, x_csrf_token: str | None = Header(None)
-    ) -> dict[str, str]:
-        require_csrf(x_csrf_token)
-        if payload.mode == "formal":
-            raise HTTPException(
-                status_code=403, detail="formal submission is disabled in scan-only phase"
-            )
-        if action not in {
-            "scan",
-            "simulate",
-            "pause",
-            "resume",
-            "stop",
-            "start",
-            "reverify",
-            "initialize-login",
-        }:
-            raise HTTPException(status_code=404, detail="unknown local control")
-        try:
+    async def control(action: str, payload: ControlRequest, x_csrf_token: str = Header(default="")):
+        if payload.mode == "formal" or action in {"start", "formal", "repair", "submit"}:
+            raise HTTPException(403, "formal repair and submission are disabled")
+        if callable(dependencies.control):  # legacy test fake only; production has explicit service
             await dependencies.control(action)
-        except ContractProfileUnavailable as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        app.state.control_state = action
-        return {"state": action, "mode": payload.mode}
+            return {"state": action}
+        methods = {  # type: ignore[union-attr]
+            "scan": dependencies.control.scan,
+            "simulate": dependencies.control.simulate,
+            "pause": dependencies.control.pause,
+            "resume": dependencies.control.resume,
+            "stop": dependencies.control.stop,
+        }
+        if action not in methods:
+            raise HTTPException(404, "unknown control action")
+        return await methods[action]()
+
+    @app.get("/api/stats")
+    async def stats():
+        return dependencies.query.stats()  # type: ignore[union-attr]
+
+    @app.get("/api/makeup")
+    async def makeup():
+        return dependencies.query.makeup()  # type: ignore[union-attr]
+
+    @app.get("/api/history")
+    async def history():
+        return [redact(row) for row in dependencies.query.history()]  # type: ignore[union-attr]
 
     return app
 
 
 def run(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Ozon scan-only local client")
-    parser.add_argument("--data-dir", type=Path, required=True)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data-dir", required=True, type=Path)
     args = parser.parse_args(argv)
-    uvicorn.run(create_app(AppSettings(data_dir=args.data_dir)), host="127.0.0.1", port=8765)
+    settings = AppSettings(data_dir=args.data_dir)
+    uvicorn.run(create_app(settings), host="127.0.0.1", port=8765)
 
 
 if __name__ == "__main__":

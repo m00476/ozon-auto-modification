@@ -1,0 +1,159 @@
+"""Explicit, local-only application services used by the console."""
+
+import sqlite3
+from collections.abc import Callable
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Protocol
+
+from ozon_repair.repositories.accounts import AccountRepository
+
+
+class ContractProfileUnavailable(RuntimeError):
+    """The local client has no approved Ozon contract profile."""
+
+
+class FormalModeDisabled(RuntimeError):
+    """Formal repair/submission is intentionally unavailable in this phase."""
+
+
+class AccountService(Protocol):
+    def create_account(self, account_code: str, email_hint: str) -> dict[str, object]: ...
+    def list_accounts(self) -> list[dict[str, object]]: ...
+    def create_shop(
+        self, account_id: int, company_id: str, display_name: str
+    ) -> dict[str, object]: ...
+    def list_shops(self, account_id: int) -> list[dict[str, object]]: ...
+
+
+class LoginService(Protocol):
+    async def initialize(self, account_id: int) -> dict[str, str]: ...
+    async def reverify(self, account_id: int) -> dict[str, str]: ...
+
+
+class ScanControlService(Protocol):
+    async def scan(self) -> dict[str, str]: ...
+    async def simulate(self) -> dict[str, str]: ...
+    async def pause(self) -> dict[str, str]: ...
+    async def resume(self) -> dict[str, str]: ...
+    async def stop(self) -> dict[str, str]: ...
+    async def formal(self) -> dict[str, str]: ...
+
+
+class QueryService(Protocol):
+    def stats(self) -> dict[str, object]: ...
+    def history(self) -> list[dict[str, object]]: ...
+    def makeup(self) -> dict[str, object]: ...
+
+
+def _mask_email(value: str) -> str:
+    if "@" not in value:
+        return "[REDACTED]"
+    return "[REDACTED]@" + value.rsplit("@", 1)[1]
+
+
+@dataclass
+class LocalAccountService:
+    repository: AccountRepository
+
+    def create_account(self, account_code: str, email_hint: str) -> dict[str, object]:
+        account = self.repository.create_account(
+            account_code=account_code,
+            email_hint=email_hint,
+            user_data_dir=f"profiles/{account_code}",
+        )
+        return {"id": account.id, "account_code": account.account_code, "status": account.status}
+
+    def list_accounts(self) -> list[dict[str, object]]:
+        return [
+            {
+                "id": row["id"],
+                "account_code": row["account_code"],
+                "status": row["status"],
+                "email": _mask_email(row["email_hint"]),
+            }
+            for row in self.repository.list_accounts()
+        ]
+
+    def create_shop(self, account_id: int, company_id: str, display_name: str) -> dict[str, object]:
+        shop = self.repository.create_shop(account_id, company_id, display_name)
+        return {
+            "id": shop.id,
+            "account_id": shop.account_id,
+            "company_id": shop.company_id,
+            "display_name": shop.display_name,
+            "enabled": shop.enabled,
+        }
+
+    def list_shops(self, account_id: int) -> list[dict[str, object]]:
+        return [shop.__dict__ for shop in self.repository.list_shops_for_account(account_id)]
+
+
+class LocalLoginService:
+    async def initialize(self, account_id: int) -> dict[str, str]:
+        return {"account_id": str(account_id), "status": "waiting_for_browser_login"}
+
+    async def reverify(self, account_id: int) -> dict[str, str]:
+        return {"account_id": str(account_id), "status": "waiting_for_browser_verification"}
+
+
+@dataclass
+class LocalScanControlService:
+    """Production local service: it never substitutes an unconfigured scan."""
+
+    state: str = "idle"
+
+    async def scan(self) -> dict[str, str]:
+        raise ContractProfileUnavailable("Ozon contract profile not configured")
+
+    async def simulate(self) -> dict[str, str]:
+        raise ContractProfileUnavailable("Ozon contract profile not configured")
+
+    async def pause(self) -> dict[str, str]:
+        self.state = "paused"
+        return {"state": self.state}
+
+    async def resume(self) -> dict[str, str]:
+        self.state = "idle"
+        return {"state": self.state}
+
+    async def stop(self) -> dict[str, str]:
+        self.state = "stopped"
+        return {"state": self.state}
+
+    async def formal(self) -> dict[str, str]:
+        raise FormalModeDisabled("formal repair and submission are disabled")
+
+
+@dataclass
+class LocalQueryService:
+    factory: Callable[[], sqlite3.Connection]
+
+    def stats(self) -> dict[str, object]:
+        with closing(self.factory()) as connection:
+            accounts = connection.execute("SELECT count(*) FROM accounts").fetchone()[0]
+            shops = connection.execute("SELECT count(*) FROM shops").fetchone()[0]
+        return {"accounts": accounts, "shops": shops, "mode": "scan-only"}
+
+    def history(self) -> list[dict[str, object]]:
+        with closing(self.factory()) as connection:
+            rows = connection.execute(
+                "SELECT id, mode, started_at, ended_at, result FROM runs ORDER BY id DESC LIMIT 50"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def makeup(self) -> dict[str, object]:
+        with closing(self.factory()) as connection:
+            row = connection.execute(
+                "SELECT max(ended_at) FROM runs WHERE result='succeeded'"
+            ).fetchone()
+        return {"needed": row[0] is None, "last_successful_run_at": row[0]}
+
+    def record(self, mode: str, result: str) -> None:
+        now = datetime.now(UTC).isoformat()
+        with closing(self.factory()) as connection, connection:
+            connection.execute(
+                "INSERT INTO runs(mode, started_at, ended_at, result) VALUES (?, ?, ?, ?)",
+                (mode, now, now, result),
+            )
