@@ -1,0 +1,152 @@
+"""Safe, name-only product edits through the Seller browser UI."""
+
+import inspect
+import re
+from collections.abc import Awaitable, Callable
+from enum import StrEnum
+from typing import Any
+
+
+class ConcurrentEdit(RuntimeError):
+    """The title changed after the task was scanned and must be re-evaluated."""
+
+
+class InvalidTitle(ValueError):
+    """The proposed title violates the edit page's live constraints."""
+
+
+class PageChanged(RuntimeError):
+    """A required semantic edit control is not available on the page."""
+
+
+class SubmissionResult(StrEnum):
+    """Submission acknowledgement, deliberately distinct from review success."""
+
+    ACCEPTED = "accepted"
+    FAILED_UPDATE_ACK = "failed_update_ack"
+    FAILED_DRAFT_ACK = "failed_draft_ack"
+
+
+CompanyVerifier = Callable[[str], None | Awaitable[None]]
+
+
+class RepairWorker:
+    """Replace only a verified product name and wait for both UI acknowledgements."""
+
+    def __init__(
+        self,
+        *,
+        page: Any,
+        verify_company: CompanyVerifier,
+        screenshots: Any | None = None,
+        diagnostics: Any | None = None,
+        seller_base_url: str = "https://seller.ozon.ru",
+    ) -> None:
+        self._page = page
+        self._verify_company = verify_company
+        self._screenshots = screenshots
+        self._diagnostics = diagnostics
+        self._seller_base_url = seller_base_url.rstrip("/")
+
+    async def submit_validated_fixture(self) -> SubmissionResult:
+        """Submit the deterministic redacted fixture used by worker tests."""
+        return await self.submit(
+            item_id="item-1",
+            expected_old_name="Original",
+            new_name="Новый заголовок",
+            company_id="company-1",
+        )
+
+    async def submit(
+        self,
+        *,
+        item_id: str,
+        expected_old_name: str,
+        new_name: str,
+        company_id: str,
+    ) -> SubmissionResult:
+        await self._verify_target_company(company_id)
+        await self._page.goto(
+            f"{self._seller_base_url}/app/products/{item_id}/edit/general-info",
+            wait_until="domcontentloaded",
+        )
+        name_input = await self._name_input()
+        current_name = await name_input.input_value()
+        if current_name != expected_old_name:
+            raise ConcurrentEdit("product name changed before browser submission")
+
+        await self._validate_candidate(name_input, new_name)
+        await name_input.fill(new_name)
+        submit_button = await self._submit_button()
+
+        async with self._page.expect_response(self._is_update_response) as update_event:
+            async with self._page.expect_response(self._is_draft_response) as draft_event:
+                await submit_button.click()
+        update_response = await update_event.value
+        draft_response = await draft_event.value
+
+        if not update_response.ok or not self._contains_item_id(
+            await update_response.json(), item_id
+        ):
+            return SubmissionResult.FAILED_UPDATE_ACK
+        if not draft_response.ok or await draft_response.json() != {}:
+            return SubmissionResult.FAILED_DRAFT_ACK
+        return SubmissionResult.ACCEPTED
+
+    async def _verify_target_company(self, company_id: str) -> None:
+        result = self._verify_company(company_id)
+        if inspect.isawaitable(result):
+            await result
+
+    async def _name_input(self) -> Any:
+        try:
+            locator = self._page.get_by_label("名称", exact=True)
+            await locator.wait_for(state="visible")
+            return locator
+        except Exception as error:
+            await self._capture_page_diagnostic("name_input_missing")
+            raise PageChanged("product name input is unavailable") from error
+
+    async def _submit_button(self) -> Any:
+        try:
+            locator = self._page.get_by_role(
+                "button", name=re.compile("发送进行审核")
+            )
+            await locator.wait_for(state="visible")
+            return locator
+        except Exception as error:
+            await self._capture_page_diagnostic("submit_action_missing")
+            raise PageChanged("review submission action is unavailable") from error
+
+    async def _validate_candidate(self, name_input: Any, new_name: str) -> None:
+        maxlength = await name_input.get_attribute("maxlength")
+        if not new_name.strip():
+            raise InvalidTitle("title is empty")
+        if maxlength is not None and len(new_name) > int(maxlength):
+            raise InvalidTitle("title exceeds page maxlength")
+        if not await name_input.evaluate("(element) => element.validity.valid"):
+            raise InvalidTitle("title input is invalid on the live edit page")
+
+    async def _capture_page_diagnostic(self, reason: str) -> None:
+        if self._screenshots is not None:
+            await self._screenshots.capture(self._page, reason)
+        if self._diagnostics is not None:
+            await self._diagnostics.record(self._page, reason)
+
+    @staticmethod
+    def _is_update_response(response: Any) -> bool:
+        return "/api/v1/item/update" in response.url
+
+    @staticmethod
+    def _is_draft_response(response: Any) -> bool:
+        return "/api/draft_storage/complete" in response.url
+
+    @classmethod
+    def _contains_item_id(cls, payload: object, item_id: str) -> bool:
+        if isinstance(payload, dict):
+            return payload.get("item_id") == item_id or any(
+                cls._contains_item_id(value, item_id) for value in payload.values()
+            )
+        if isinstance(payload, list):
+            return any(cls._contains_item_id(value, item_id) for value in payload)
+        return False

@@ -1,6 +1,6 @@
 import json
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -327,4 +327,185 @@ def translation_deps() -> TranslationDeps:
         repository=MemoryTranslationRepository(),
         primary=FakeTranslationProvider("deepl"),
         backup=FakeTranslationProvider("google"),
+    )
+
+
+class FakeResponse:
+    def __init__(self, url: str, payload: object, *, ok: bool = True) -> None:
+        self.url = url
+        self._payload = payload
+        self.ok = ok
+
+    async def json(self) -> object:
+        return self._payload
+
+
+class FakeResponseExpectation:
+    def __init__(self, page: "FakeEditPage", predicate) -> None:  # type: ignore[no-untyped-def]
+        import asyncio
+
+        self._page = page
+        self._predicate = predicate
+        self._future: asyncio.Future[FakeResponse] = asyncio.get_running_loop().create_future()
+
+    async def __aenter__(self) -> "FakeResponseExpectation":
+        self._page.expectations.append(self)
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback) -> None:  # type: ignore[no-untyped-def]
+        return None
+
+    @property
+    def value(self):  # type: ignore[no-untyped-def]
+        return self._future
+
+    def accept(self, response: FakeResponse) -> None:
+        if self._predicate(response) and not self._future.done():
+            self._future.set_result(response)
+
+
+class FakeNameInput:
+    def __init__(self, page: "FakeEditPage") -> None:
+        self._page = page
+
+    async def wait_for(self, *, state: str) -> None:
+        if state != "visible":
+            raise AssertionError("worker must wait for a visible name field")
+
+    async def input_value(self) -> str:
+        return self._page.current_name
+
+    async def get_attribute(self, name: str) -> str | None:
+        return self._page.maxlength if name == "maxlength" else None
+
+    async def evaluate(self, expression: str) -> bool:
+        assert "validity.valid" in expression
+        return self._page.title_is_valid
+
+    async def fill(self, value: str) -> None:
+        self._page.current_name = value
+        self._page.name_fills.append(value)
+
+
+class FakeSubmitButton:
+    def __init__(self, page: "FakeEditPage") -> None:
+        self._page = page
+
+    async def wait_for(self, *, state: str) -> None:
+        if state != "visible":
+            raise AssertionError("worker must wait for visible submit action")
+
+    async def click(self) -> None:
+        self._page.waiters_ready_before_click = len(self._page.expectations) == 2
+        self._page.submit_clicks += 1
+        self._page.emit(
+            FakeResponse("https://seller.test/api/v1/item/update", self._page.update_response)
+        )
+        self._page.emit(
+            FakeResponse(
+                "https://seller.test/api/draft_storage/complete",
+                self._page.complete_response,
+            )
+        )
+
+
+class FakeEditPage:
+    def __init__(self) -> None:
+        self.current_name = "Original"
+        self.maxlength: str | None = "120"
+        self.title_is_valid = True
+        self.missing_name = False
+        self.missing_submit = False
+        self.update_response: object = [{"item_id": "item-1"}]
+        self.complete_response: object = {}
+        self.expectations: list[FakeResponseExpectation] = []
+        self.name_fills: list[str] = []
+        self.submit_clicks = 0
+        self.waiters_ready_before_click = False
+        self.visited_paths: list[str] = []
+        self.untouched_fields = {
+            "price": "100",
+            "dimensions": "10x20x30",
+            "images": "image-1,image-2",
+            "attributes": "colour=blue",
+        }
+
+    async def goto(self, path: str, *, wait_until: str) -> None:
+        assert wait_until == "domcontentloaded"
+        self.visited_paths.append(path)
+
+    def get_by_label(self, label: str, *, exact: bool = False) -> FakeNameInput:
+        assert label == "名称" and exact is True
+        if self.missing_name:
+            raise RuntimeError("name input unavailable")
+        return FakeNameInput(self)
+
+    def get_by_role(self, role: str, *, name) -> FakeSubmitButton:  # type: ignore[no-untyped-def]
+        assert role == "button"
+        assert name.search("发送进行审核")
+        if self.missing_submit:
+            raise RuntimeError("submit action unavailable")
+        return FakeSubmitButton(self)
+
+    def expect_response(self, predicate) -> FakeResponseExpectation:  # type: ignore[no-untyped-def]
+        return FakeResponseExpectation(self, predicate)
+
+    def emit(self, response: FakeResponse) -> None:
+        for expectation in self.expectations:
+            expectation.accept(response)
+
+    async def content(self) -> str:
+        return "<main>diagnostic-only</main>"
+
+
+@dataclass
+class FakeScreenshotRecorder:
+    captures: list[str] = field(default_factory=list)
+
+    async def capture(self, page: FakeEditPage, reason: str) -> None:
+        self.captures.append(reason)
+
+
+@dataclass
+class FakeDomDiagnostic:
+    entries: list[tuple[str, str]] = field(default_factory=list)
+
+    async def record(self, page: FakeEditPage, reason: str) -> None:
+        self.entries.append((reason, await page.content()))
+
+
+@dataclass
+class WorkerDeps(Mapping[str, object]):
+    page: FakeEditPage
+    screenshots: FakeScreenshotRecorder
+    diagnostics: FakeDomDiagnostic
+    verified_company_ids: list[str] = field(default_factory=list)
+
+    async def verify_company(self, company_id: str) -> None:
+        self.verified_company_ids.append(company_id)
+
+    def _values(self) -> dict[str, object]:
+        return {
+            "page": self.page,
+            "verify_company": self.verify_company,
+            "screenshots": self.screenshots,
+            "diagnostics": self.diagnostics,
+        }
+
+    def __getitem__(self, key: str) -> object:
+        return self._values()[key]
+
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        return iter(self._values())
+
+    def __len__(self) -> int:
+        return len(self._values())
+
+
+@pytest.fixture
+def worker_deps() -> WorkerDeps:
+    return WorkerDeps(
+        page=FakeEditPage(),
+        screenshots=FakeScreenshotRecorder(),
+        diagnostics=FakeDomDiagnostic(),
     )

@@ -1,0 +1,65 @@
+import pytest
+
+from ozon_repair.repair.worker import (
+    ConcurrentEdit,
+    InvalidTitle,
+    PageChanged,
+    RepairWorker,
+    SubmissionResult,
+)
+
+
+@pytest.mark.asyncio
+async def test_worker_refuses_changed_title(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.current_name = "Employee changed this"
+
+    with pytest.raises(ConcurrentEdit):
+        await RepairWorker(**worker_deps).submit(
+            item_id="item-1",
+            expected_old_name="Original",
+            new_name="Новый заголовок",
+            company_id="company-1",
+        )
+
+    assert worker_deps.verified_company_ids == ["company-1"]
+    assert worker_deps.page.name_fills == []
+
+
+@pytest.mark.asyncio
+async def test_worker_requires_item_id_in_update_response(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.update_response = [{"item_id": "different-item"}]
+
+    result = await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert result is SubmissionResult.FAILED_UPDATE_ACK
+    assert worker_deps.page.waiters_ready_before_click is True
+    assert worker_deps.page.untouched_fields == {
+        "price": "100",
+        "dimensions": "10x20x30",
+        "images": "image-1,image-2",
+        "attributes": "colour=blue",
+    }
+
+
+@pytest.mark.asyncio
+async def test_worker_rejects_title_that_exceeds_live_maxlength(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.maxlength = "5"
+
+    with pytest.raises(InvalidTitle):
+        await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert worker_deps.page.submit_clicks == 0
+    assert worker_deps.page.name_fills == []
+
+
+@pytest.mark.asyncio
+async def test_missing_name_field_captures_screenshot_and_dom(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.missing_name = True
+
+    with pytest.raises(PageChanged):
+        await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert worker_deps.screenshots.captures == ["name_input_missing"]
+    assert worker_deps.diagnostics.entries == [
+        ("name_input_missing", "<main>diagnostic-only</main>")
+    ]
