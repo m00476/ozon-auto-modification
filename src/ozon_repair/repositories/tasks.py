@@ -13,6 +13,7 @@ from ozon_repair.repair.state_machine import transition
 class StoredTask:
     id: int
     status: TaskStatus
+    created: bool = False
 
 
 class TaskRepository:
@@ -46,14 +47,39 @@ class TaskRepository:
                         now,
                     ),
                 )
-                return StoredTask(cursor.lastrowid, TaskStatus.DISCOVERED)
+                return StoredTask(cursor.lastrowid, TaskStatus.DISCOVERED, created=True)
             status = TaskStatus(row[1])
-            if status not in {TaskStatus.SUBMITTED, TaskStatus.UNDER_REVIEW, TaskStatus.SUCCEEDED}:
+            if status not in _PRESERVED_ON_RESCAN:
                 connection.execute(
                     "UPDATE repair_tasks SET last_error_message=?, updated_at=? WHERE id=?",
                     (error, now, row[0]),
                 )
             return StoredTask(row[0], status)
+
+    def create_manual(
+        self, *, shop_id: int, item_id: str, rule_version: str, original_name: str, reason: str
+    ) -> StoredTask:
+        task = self.upsert_discovered(shop_id, item_id, rule_version, original_name, reason)
+        if task.status is not TaskStatus.DISCOVERED:
+            return task
+
+        connection = self._connection_factory()
+        with connection:
+            connection.execute(
+                "UPDATE repair_tasks SET status=?, last_error_type=?, last_error_message=?, "
+                "updated_at=? WHERE id=?",
+                (TaskStatus.MANUAL, reason, reason, datetime.now(UTC).isoformat(), task.id),
+            )
+        return StoredTask(task.id, TaskStatus.MANUAL, created=task.created)
+
+    def get(self, task_id: int) -> StoredTask:
+        connection = self._connection_factory()
+        row = connection.execute(
+            "SELECT id, status FROM repair_tasks WHERE id=?", (task_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(task_id)
+        return StoredTask(row[0], TaskStatus(row[1]))
 
     def set_status(self, task_id: int, target: TaskStatus) -> StoredTask:
         connection = self._connection_factory()
@@ -69,3 +95,18 @@ class TaskRepository:
                 (status, datetime.now(UTC).isoformat(), task_id),
             )
             return StoredTask(task_id, status)
+
+
+_PRESERVED_ON_RESCAN = frozenset(
+    {
+        TaskStatus.SUBMITTED,
+        TaskStatus.UNDER_REVIEW,
+        TaskStatus.SUCCEEDED,
+        TaskStatus.MANUAL,
+        TaskStatus.TRANSLATION_ERROR,
+        TaskStatus.PAGE_CHANGED,
+        TaskStatus.SUBMISSION_FAILED,
+        TaskStatus.REVIEW_FAILED,
+        TaskStatus.RETRY_EXHAUSTED,
+    }
+)

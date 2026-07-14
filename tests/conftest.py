@@ -1,7 +1,15 @@
 import json
+import sqlite3
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+
+from ozon_repair.db import migrate
+from ozon_repair.domain.models import ProductError
+from ozon_repair.ozon.classifier import TitleErrorClassifier
+from ozon_repair.repositories.tasks import TaskRepository
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
 
@@ -78,3 +86,119 @@ class FakeTransport:
 @pytest.fixture
 def fake_transport() -> FakeTransport:
     return FakeTransport()
+
+
+class FakeScanner:
+    def __init__(self, errors: list[ProductError]) -> None:
+        self.errors = errors
+        self.company_ids: list[str] = []
+
+    async def scan(self, *, company_id: str) -> AsyncIterator[ProductError]:
+        self.company_ids.append(company_id)
+        for error in self.errors:
+            yield error
+
+
+class SnapshotRepositorySpy:
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+        self.snapshot_count = 0
+
+    def upsert(self, error: ProductError) -> None:
+        self.snapshot_count += 1
+        self._connection.execute(
+            """INSERT INTO product_errors
+            (shop_id, item_id, offer_id, current_name, chinese_category, error_code,
+             attribute_id, attribute_name, description, first_seen_at, last_seen_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                error.shop_id,
+                error.item_id,
+                error.offer_id,
+                error.current_name,
+                error.chinese_category,
+                error.error_code,
+                error.attribute_id,
+                error.attribute_name,
+                error.description,
+                error.discovered_at.isoformat(),
+                error.discovered_at.isoformat(),
+            ),
+        )
+        self._connection.commit()
+
+
+class TaskRepositorySpy(TaskRepository):
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        super().__init__(lambda: connection)
+        self.manual_count = 0
+
+    def create_manual(self, **kwargs: object):  # type: ignore[no-untyped-def]
+        self.manual_count += 1
+        return super().create_manual(**kwargs)
+
+
+@dataclass
+class ScanDeps:
+    scanner: FakeScanner
+    classifier: TitleErrorClassifier
+    snapshot_repository: SnapshotRepositorySpy
+    task_repository: TaskRepositorySpy
+    shop_company_ids: dict[int, str]
+
+
+def _error(
+    item_id: str,
+    *,
+    chinese_category: str = "测试类目",
+    attribute_id: str | None = "4180",
+    attribute_name: str = "名称",
+    description: str = "название слишком длинное",
+) -> ProductError:
+    from datetime import UTC, datetime
+
+    return ProductError(
+        shop_id=1,
+        item_id=item_id,
+        offer_id=f"offer-{item_id}",
+        current_name="Исходное название",
+        chinese_category=chinese_category,
+        error_code="DESCRIPTION_DECLINE",
+        attribute_id=attribute_id,
+        attribute_name=attribute_name,
+        description=description,
+        discovered_at=datetime.now(UTC),
+    )
+
+
+@pytest.fixture
+def deps() -> ScanDeps:
+    connection = sqlite3.connect(":memory:")
+    migrate(connection)
+    connection.execute(
+        "INSERT INTO accounts(account_code, email_hint, user_data_dir, status, created_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        ("account-1", "a***@example.test", "profile-account-1", "authenticated", "2026-07-14"),
+    )
+    connection.execute(
+        "INSERT INTO shops(account_id, company_id, display_name) VALUES (?, ?, ?)",
+        (1, "company-1", "Test shop"),
+    )
+    connection.commit()
+    return ScanDeps(
+        scanner=FakeScanner(
+            [
+                _error("item-supported"),
+                _error("item-missing-category", chinese_category=""),
+                _error(
+                    "item-conflict",
+                    attribute_name="图片",
+                    description="название слишком длинное",
+                ),
+            ]
+        ),
+        classifier=TitleErrorClassifier(),
+        snapshot_repository=SnapshotRepositorySpy(connection),
+        task_repository=TaskRepositorySpy(connection),
+        shop_company_ids={1: "company-1"},
+    )
