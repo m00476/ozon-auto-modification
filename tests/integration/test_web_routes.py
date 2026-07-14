@@ -1,7 +1,7 @@
 from fastapi.testclient import TestClient
 
 from ozon_repair.config import AppSettings
-from ozon_repair.main import create_app
+from ozon_repair.main import AppDependencies, create_app, run
 
 
 def test_dashboard_is_local_redacted_and_mutations_require_csrf(tmp_path) -> None:  # type: ignore[no-untyped-def]
@@ -34,3 +34,40 @@ def test_formal_submission_is_rejected_by_backend(tmp_path) -> None:  # type: ig
         json={"mode": "formal"},
     )
     assert response.status_code == 403
+
+
+def test_scan_control_calls_injected_service(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    calls: list[str] = []
+
+    async def control(action: str) -> None:
+        calls.append(action)
+
+    app = create_app(
+        AppSettings(data_dir=tmp_path),
+        AppDependencies(control=control),
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/control/scan",
+        headers={"X-CSRF-Token": app.state.csrf_token},
+        json={"mode": "scan"},
+    )
+
+    assert response.status_code == 200
+    assert calls == ["scan"]
+
+
+def test_run_binds_uvicorn_to_loopback(monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    captured: dict[str, object] = {}
+
+    def fake_run(app, **kwargs):  # type: ignore[no-untyped-def]
+        captured["app"] = app
+        captured.update(kwargs)
+
+    monkeypatch.setattr("ozon_repair.main.uvicorn.run", fake_run)
+
+    run(["--data-dir", str(tmp_path)])
+
+    assert captured["host"] == "127.0.0.1"
+    assert captured["port"] == 8765
