@@ -20,8 +20,9 @@ class ClassificationDecision:
 
 class TitleErrorClassifier:
     def classify(self, error: dict) -> ClassificationDecision:
-        attribute_name = str(error.get("attribute_name", ""))
-        description = str(error.get("description", "")).casefold()
+        texts = error.get("texts") or {}
+        attribute_name = str(texts.get("attribute_name", error.get("attribute_name", "")))
+        description = str(texts.get("description", error.get("description", ""))).casefold()
         is_excluded = attribute_name in EXCLUDED_ATTRIBUTE_NAMES or any(
             term in description for term in EXCLUDED_TERMS
         )

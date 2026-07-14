@@ -14,9 +14,42 @@ async def test_scanner_follows_cursor_until_empty(fake_transport) -> None:
     assert [item.item_id for item in products] == ["item-1", "item-2"]
     assert products[0].offer_id == "offer-1"
     assert products[0].chinese_category == "粉末喷涂设备"
-    assert fake_transport.requests[0]["filter"]["visibility"] == "VALIDATION_STATE_FAIL"
+    request = fake_transport.requests[0]
+    assert request["visibility"] == "VALIDATION_STATE_FAIL"
+    assert request["aggregate"]["parts"] == list(ProductScanner._AGGREGATE_PARTS)
+    assert request["filters"] == {"price_color_indexes": [], "search": "", "categories": []}
+    assert request["company_id"] == "shop-1"
     assert fake_transport.requests[0]["limit"] == 100
     assert fake_transport.requests[1]["cursor"] == "next-page"
+
+
+@pytest.mark.asyncio
+async def test_scanner_uses_the_redacted_real_list_contract(fake_transport) -> None:
+    fake_transport.queue_response({"cursor": "", "products": []})
+
+    _ = [item async for item in ProductScanner(fake_transport).scan(company_id="shop-real")]
+
+    assert fake_transport.requests == [
+        {
+            "aggregate": {
+                "parts": list(ProductScanner._AGGREGATE_PARTS),
+                "attribute_ids": ["4194", "4195", "8229", "10098", "85", "31"],
+                "human_texts": True,
+            },
+            "filters": {"price_color_indexes": [], "search": "", "categories": []},
+            "visibility": "VALIDATION_STATE_FAIL",
+            "sort_by": "SORT_BY_CREATED_AT",
+            "sort_dir": "SORT_DIRECTION_DESC",
+            "company_id": "shop-real",
+            "is_sell_services": False,
+            "is_super_econom_enabled": False,
+            "is_global_seller": True,
+            "return_total_items": True,
+            "offset": 0,
+            "limit": 100,
+            "cursor": "",
+        }
+    ]
 
 
 @pytest.mark.asyncio

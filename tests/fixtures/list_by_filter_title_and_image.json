@@ -7,8 +7,8 @@
     "part_item": {"offer_id": "offer-mixed", "name": "Безопасное имя"},
     "part_category": {"texts": {"category_name": "测试类目"}},
     "part_errors": {"errors": [
-      {"code": "DESCRIPTION_DECLINE", "attribute_id": 4180, "attribute_name": "名称", "description": "Название слишком длинное"},
-      {"code": "DESCRIPTION_DECLINE", "attribute_name": "图像", "description": "图片不符合要求，但名称已显示"}
+      {"code": "DESCRIPTION_DECLINE", "field": "description", "attribute_id": "4180", "texts": {"attribute_name": "名称", "description": "Название слишком длинное", "short_description": "", "params": {}, "hint_code": "", "message": "", "hint_content": ""}},
+      {"code": "DESCRIPTION_DECLINE", "field": "description", "attribute_id": "4194", "texts": {"attribute_name": "图像", "description": "图片不符合要求，但名称已显示", "short_description": "", "params": {}, "hint_code": "", "message": "", "hint_content": ""}}
     ]}
   }]
 }

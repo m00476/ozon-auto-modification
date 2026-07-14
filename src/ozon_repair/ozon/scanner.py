@@ -14,7 +14,35 @@ class CursorLoopError(RuntimeError):
 
 
 class ProductScanner:
-    _AGGREGATE_PARTS = ("part_item", "part_category", "part_errors")
+    _AGGREGATE_PARTS = (
+        "PART_AMS_TAGS",
+        "PART_ATTRIBUTES",
+        "PART_ARCHIVE",
+        "PART_AVAILABILITY",
+        "PART_BARCODE",
+        "PART_CATEGORY",
+        "PART_COPY",
+        "PART_DIMENSION",
+        "PART_DISCOUNT",
+        "PART_DISCOUNT_FBO",
+        "PART_ERROR",
+        "PART_ITEM",
+        "PART_MARKETING_PRICE",
+        "PART_MODEL_COUNT",
+        "PART_PRICE",
+        "PART_PRICE_INDEXES",
+        "PART_RATING",
+        "PART_SOURCE",
+        "PART_STATUS",
+        "PART_STOCK",
+        "PART_TAGS",
+        "PART_SHOWCASES",
+        "PART_VARIANT",
+        "PART_SELLER_MODEL",
+        "PART_REPRICER",
+        "PART_MISMATCHES",
+        "PART_DETAILED_STOCK",
+    )
 
     def __init__(self, transport: OzonTransport) -> None:
         self._transport = transport
@@ -46,11 +74,23 @@ class ProductScanner:
 
     def _request_body(self, *, company_id: str, cursor: str) -> dict[str, Any]:
         return {
+            "aggregate": {
+                "parts": list(self._AGGREGATE_PARTS),
+                "attribute_ids": ["4194", "4195", "8229", "10098", "85", "31"],
+                "human_texts": True,
+            },
+            "filters": {"price_color_indexes": [], "search": "", "categories": []},
+            "visibility": "VALIDATION_STATE_FAIL",
+            "sort_by": "SORT_BY_CREATED_AT",
+            "sort_dir": "SORT_DIRECTION_DESC",
             "company_id": company_id,
-            "filter": {"visibility": "VALIDATION_STATE_FAIL"},
+            "is_sell_services": False,
+            "is_super_econom_enabled": False,
+            "is_global_seller": True,
+            "return_total_items": True,
+            "offset": 0,
             "limit": 100,
             "cursor": cursor,
-            "with": list(self._AGGREGATE_PARTS),
         }
 
     @staticmethod
@@ -85,11 +125,11 @@ class ProductScanner:
                     else None
                 ),
                 attribute_name=(
-                    str(error["attribute_name"])
-                    if error.get("attribute_name") is not None
+                    str((error.get("texts") or {})["attribute_name"])
+                    if (error.get("texts") or {}).get("attribute_name") is not None
                     else None
                 ),
-                description=str(error.get("description", "")),
+                description=str((error.get("texts") or {}).get("description", "")),
                 discovered_at=discovered_at,
             )
             for error in errors
