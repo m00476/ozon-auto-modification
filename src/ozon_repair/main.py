@@ -1,0 +1,92 @@
+"""Loopback-only scan-client application factory."""
+
+import secrets
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
+
+from ozon_repair.config import AppSettings
+from ozon_repair.db import create_connection_factory, migrate
+from ozon_repair.repositories.accounts import AccountRepository
+
+
+class AccountCreate(BaseModel):
+    account_code: str
+    email_hint: str
+
+
+class ControlRequest(BaseModel):
+    mode: str = "scan"
+
+
+def create_app(settings: AppSettings) -> FastAPI:
+    if settings.host != "127.0.0.1":
+        raise ValueError("scan client must bind to 127.0.0.1")
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    connection_factory = create_connection_factory(settings.data_dir / "repair.sqlite3")
+    with connection_factory() as connection:
+        migrate(connection)
+    repository = AccountRepository(connection_factory)
+    app = FastAPI()
+    app.state.csrf_token = secrets.token_urlsafe(32)
+    app.state.control_state = "idle"
+
+    def require_csrf(token: str | None) -> None:
+        if not token or not secrets.compare_digest(token, app.state.csrf_token):
+            raise HTTPException(status_code=403, detail="invalid local CSRF token")
+
+    @app.middleware("http")
+    async def csrf_before_body_validation(request, call_next):  # type: ignore[no-untyped-def]
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path.startswith(
+            "/api/"
+        ):
+            if not secrets.compare_digest(
+                request.headers.get("X-CSRF-Token", ""), app.state.csrf_token
+            ):
+                return HTMLResponse(status_code=403, content="invalid local CSRF token")
+        return await call_next(request)
+
+    @app.get("/", response_class=HTMLResponse)
+    async def dashboard() -> str:
+        return """<!doctype html><title>Ozon Scan Client</title>
+        <main><p>127.0.0.1 scan-only console</p><p>等待验证码 / 扫描 / 模拟</p></main>"""
+
+    @app.post("/api/accounts", status_code=201)
+    async def create_account(
+        payload: AccountCreate, x_csrf_token: str | None = Header(None)
+    ) -> dict[str, Any]:
+        require_csrf(x_csrf_token)
+        account = repository.create_account(
+            account_code=payload.account_code,
+            email_hint=payload.email_hint,
+            user_data_dir=str(Path("profiles") / payload.account_code),
+        )
+        return {"id": account.id, "account_code": account.account_code, "status": account.status}
+
+    @app.post("/api/control/{action}")
+    async def control(
+        action: str, payload: ControlRequest, x_csrf_token: str | None = Header(None)
+    ) -> dict[str, str]:
+        require_csrf(x_csrf_token)
+        if payload.mode == "formal":
+            raise HTTPException(
+                status_code=403, detail="formal submission is disabled in scan-only phase"
+            )
+        if action not in {
+            "scan",
+            "simulate",
+            "pause",
+            "resume",
+            "stop",
+            "start",
+            "reverify",
+            "initialize-login",
+        }:
+            raise HTTPException(status_code=404, detail="unknown local control")
+        app.state.control_state = action
+        return {"state": action, "mode": payload.mode}
+
+    return app
