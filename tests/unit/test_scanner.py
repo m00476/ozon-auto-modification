@@ -24,6 +24,27 @@ async def test_scanner_follows_cursor_until_empty(fake_transport) -> None:
 
 
 @pytest.mark.asyncio
+async def test_scanner_page_limit_stops_before_following_cursor(fake_transport) -> None:
+    fake_transport.queue_fixture("list_by_filter_page_1.json")
+    fake_transport.queue_fixture("list_by_filter_page_2.json")
+
+    products = [
+        item async for item in ProductScanner(fake_transport, max_pages=1).scan(company_id="shop-1")
+    ]
+
+    assert [item.item_id for item in products] == ["item-1"]
+    assert len(fake_transport.requests) == 1
+    assert fake_transport.requests[0]["limit"] == 100
+
+
+def test_scanner_rejects_non_positive_page_limit(fake_transport) -> None:
+    with pytest.raises(ValueError, match="positive"):
+        ProductScanner(fake_transport, max_pages=0)
+    with pytest.raises(ValueError, match="positive"):
+        ProductScanner(fake_transport, max_pages=-1)
+
+
+@pytest.mark.asyncio
 async def test_scanner_uses_the_redacted_real_list_contract(fake_transport) -> None:
     fake_transport.queue_response({"cursor": "", "products": []})
 

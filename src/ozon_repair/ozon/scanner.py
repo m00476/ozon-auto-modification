@@ -44,16 +44,21 @@ class ProductScanner:
         "PART_DETAILED_STOCK",
     )
 
-    def __init__(self, transport: OzonTransport) -> None:
+    def __init__(self, transport: OzonTransport, *, max_pages: int | None = None) -> None:
+        if max_pages is not None and max_pages < 1:
+            raise ValueError("max_pages must be positive")
         self._transport = transport
+        self._max_pages = max_pages
 
     async def scan(self, *, company_id: str) -> AsyncIterator[ProductError]:
         cursor = ""
         seen_cursors: set[str] = set()
+        pages_read = 0
         while True:
             response = await self._transport.post_list_by_filter(
                 self._request_body(company_id=company_id, cursor=cursor), company_id=company_id
             )
+            pages_read += 1
             payload = self._payload(response)
             products = payload.get("products") or []
             if not products:
@@ -64,6 +69,8 @@ class ProductScanner:
                 for error in self._parse_product(product):
                     yield error
 
+            if self._max_pages is not None and pages_read >= self._max_pages:
+                return
             next_cursor = str(payload.get("cursor") or "")
             if not next_cursor:
                 return
