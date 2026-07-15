@@ -1,7 +1,7 @@
 """Translation vocabulary persistence boundary."""
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -14,6 +14,10 @@ class StoredTranslation:
     approval_state: str
     vocabulary_version: str | None
     created_at: datetime
+
+
+class VocabularyConflict(ValueError):
+    """Raised when an existing translation differs from strict vocabulary input."""
 
 
 class TranslationRepository:
@@ -73,6 +77,64 @@ class TranslationRepository:
             ),
         )
         connection.commit()
+
+    def approve_batch_strict(
+        self,
+        entries: Mapping[str, str],
+        *,
+        vocabulary_version: str,
+        connection: sqlite3.Connection,
+    ) -> dict[str, int]:
+        if not entries:
+            return {}
+
+        sorted_entries = sorted(entries.items())
+        existing_rows = {
+            normalized_chinese: connection.execute(
+                """SELECT id, russian_text, source, approval_state, vocabulary_version
+                   FROM translations WHERE normalized_chinese = ?""",
+                (normalized_chinese,),
+            ).fetchone()
+            for normalized_chinese, _ in sorted_entries
+        }
+
+        translation_ids: dict[str, int] = {}
+        for normalized_chinese, russian_text in sorted_entries:
+            row = existing_rows[normalized_chinese]
+            if row is None:
+                continue
+            if (row[1], row[2], row[3], row[4]) != (
+                russian_text,
+                "vocabulary",
+                "approved",
+                vocabulary_version,
+            ):
+                raise VocabularyConflict(f"Vocabulary conflict for {normalized_chinese}")
+            translation_ids[normalized_chinese] = int(row[0])
+
+        timestamp = datetime.now(UTC).isoformat()
+        for normalized_chinese, russian_text in sorted_entries:
+            if existing_rows[normalized_chinese] is not None:
+                continue
+            cursor = connection.execute(
+                """INSERT INTO translations
+                   (normalized_chinese, russian_text, source, approval_state,
+                    vocabulary_version, created_at, approved_at)
+                   VALUES (?, ?, 'vocabulary', 'approved', ?, ?, ?)""",
+                (
+                    normalized_chinese,
+                    russian_text,
+                    vocabulary_version,
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            translation_ids[normalized_chinese] = int(cursor.lastrowid)
+
+        return {
+            normalized_chinese: translation_ids[normalized_chinese]
+            for normalized_chinese, _ in sorted_entries
+        }
 
     def count_unique(self) -> int:
         connection = self._connection_factory()
