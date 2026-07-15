@@ -1,0 +1,151 @@
+from contextlib import closing
+
+import pytest
+
+from ozon_repair.db import create_connection_factory, migrate
+from ozon_repair.domain.models import ScanTarget
+from ozon_repair.repair.worker import SubmissionResult
+from ozon_repair.repositories.reviews import CandidateReviewRepository
+from ozon_repair.repositories.submissions import SubmissionRepository
+from ozon_repair.submissions.models import SubmissionState
+from ozon_repair.submissions.service import SubmissionService
+
+
+def _approved_database(tmp_path):  # type: ignore[no-untyped-def]
+    factory = create_connection_factory(tmp_path / "repair.sqlite3")
+    with closing(factory()) as connection, connection:
+        migrate(connection)
+        connection.execute(
+            """INSERT INTO accounts
+               (id, account_code, email_hint, user_data_dir, status, enabled, created_at)
+               VALUES (1, 'account-1', '', 'profiles/account-1', 'authenticated', 1,
+                       '2026-07-15')"""
+        )
+        connection.execute(
+            """INSERT INTO shops(id, account_id, company_id, display_name, enabled)
+               VALUES (1, 1, 'company-1', 'shop-1', 1)"""
+        )
+        translation = connection.execute(
+            """INSERT INTO translations
+               (normalized_chinese, russian_text, source, approval_state,
+                vocabulary_version, created_at, approved_at)
+               VALUES ('测试类目', 'Новое название', 'vocabulary', 'approved',
+                       'v1', '2026-07-15', '2026-07-15')"""
+        ).lastrowid
+        for position in range(1, 4):
+            connection.execute(
+                """INSERT INTO product_errors
+                   (shop_id, item_id, offer_id, current_name, chinese_category,
+                    error_code, description, first_seen_at, last_seen_at)
+                   VALUES (1, ?, ?, ?, '测试类目', 'title', 'bad',
+                           '2026-07-15', '2026-07-15')""",
+                (f"item-{position}", f"offer-{position}", f"Old {position}"),
+            )
+            connection.execute(
+                """INSERT INTO repair_tasks
+                   (shop_id, item_id, rule_version, original_name, proposed_name,
+                    translation_id, status, created_at, updated_at)
+                   VALUES (1, ?, 'rule-v1', ?, 'Новое название', ?,
+                           'awaiting_translation', '2026-07-15', '2026-07-15')""",
+                (f"item-{position}", f"Old {position}", translation),
+            )
+    reviews = CandidateReviewRepository(factory)
+    target = ScanTarget(1, 1)
+    prepared = reviews.prepare(target)
+    reviews.approve(
+        target,
+        prepared.batch_id,
+        "Reviewer",
+        tuple(sample.task_id for sample in prepared.samples),
+        True,
+    )
+    return factory, prepared.batch_id
+
+
+class RecordingWorker:
+    def __init__(self, failures: dict[str, SubmissionResult] | None = None) -> None:
+        self.failures = failures or {}
+        self.item_ids: list[str] = []
+
+    async def submit(
+        self,
+        *,
+        item_id: str,
+        expected_old_name: str,
+        new_name: str,
+        company_id: str,
+    ) -> SubmissionResult:
+        assert expected_old_name.startswith("Old ")
+        assert new_name == "Новое название"
+        assert company_id == "company-1"
+        self.item_ids.append(item_id)
+        return self.failures.get(item_id, SubmissionResult.ACCEPTED)
+
+
+def _counts(factory) -> tuple[dict[str, int], list[tuple[int, int]]]:  # type: ignore[no-untyped-def]
+    with closing(factory()) as connection:
+        statuses = {
+            row[0]: row[1]
+            for row in connection.execute(
+                "SELECT status, count(*) FROM repair_tasks GROUP BY status"
+            )
+        }
+        attempts = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT id, attempts FROM repair_tasks ORDER BY id"
+            )
+        ]
+    return statuses, attempts
+
+
+@pytest.mark.asyncio
+async def test_real_repository_pauses_after_one_canary_then_completes(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    factory, batch_id = _approved_database(tmp_path)
+    worker = RecordingWorker()
+    service = SubmissionService(
+        repository=SubmissionRepository(factory),
+        worker_factory=lambda target: worker,
+        company_id_for_target=lambda target: "company-1",
+        redact=str,
+    )
+
+    canary = await service.submit_canary(ScanTarget(1, 1), batch_id)
+
+    assert canary.run.state is SubmissionState.AWAITING_CANARY_CONFIRMATION
+    assert worker.item_ids == ["item-1"]
+    assert _counts(factory) == (
+        {"ready": 2, "submitted": 1},
+        [(1, 1), (2, 0), (3, 0)],
+    )
+
+    completed = await service.confirm_and_continue(canary.run.id, "马允杰")
+
+    assert completed.run.state is SubmissionState.COMPLETED
+    assert worker.item_ids == ["item-1", "item-2", "item-3"]
+    assert _counts(factory) == (
+        {"submitted": 3},
+        [(1, 1), (2, 1), (3, 1)],
+    )
+
+
+@pytest.mark.asyncio
+async def test_real_repository_stops_before_third_item_after_failed_ack(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    factory, batch_id = _approved_database(tmp_path)
+    worker = RecordingWorker({"item-2": SubmissionResult.FAILED_UPDATE_ACK})
+    service = SubmissionService(
+        repository=SubmissionRepository(factory),
+        worker_factory=lambda target: worker,
+        company_id_for_target=lambda target: "company-1",
+        redact=str,
+    )
+    canary = await service.submit_canary(ScanTarget(1, 1), batch_id)
+
+    stopped = await service.confirm_and_continue(canary.run.id, "马允杰")
+
+    assert stopped.run.state is SubmissionState.STOPPED_UNCERTAIN
+    assert worker.item_ids == ["item-1", "item-2"]
+    assert _counts(factory) == (
+        {"ready": 1, "submission_failed": 1, "submitted": 1},
+        [(1, 1), (2, 1), (3, 0)],
+    )
