@@ -389,6 +389,25 @@ class FakeNameInput:
         self._page.current_name = value
         self._page.name_fills.append(value)
 
+    async def click(self) -> None:
+        self._page.name_clicks += 1
+
+    async def press(self, key: str) -> None:
+        self._page.name_key_presses.append(key)
+        if key == "Control+A":
+            self._page.name_selection_all = True
+        elif key == "Backspace" and self._page.name_selection_all:
+            self._page.current_name = ""
+            self._page.name_selection_all = False
+        elif key == "Tab" and self._page.rewrite_after_blur_once is not None:
+            self._page.current_name = self._page.rewrite_after_blur_once
+            self._page.rewrite_after_blur_once = None
+
+    async def press_sequentially(self, value: str, *, delay: int) -> None:
+        assert delay >= 0
+        self._page.current_name += value
+        self._page.name_fills.append(value)
+
 
 class FakeSubmitButton:
     def __init__(self, page: "FakeEditPage") -> None:
@@ -424,6 +443,10 @@ class FakeEditPage:
         self.complete_response: object = {}
         self.expectations: list[FakeResponseExpectation] = []
         self.name_fills: list[str] = []
+        self.name_clicks = 0
+        self.name_key_presses: list[str] = []
+        self.name_selection_all = False
+        self.rewrite_after_blur_once: str | None = None
         self.submit_clicks = 0
         self.waiters_ready_before_click = False
         self.visited_paths: list[str] = []
@@ -460,6 +483,9 @@ class FakeEditPage:
 
     async def content(self) -> str:
         return "<main>diagnostic-only</main>"
+
+    async def wait_for_timeout(self, milliseconds: int) -> None:
+        assert milliseconds >= 0
 
 
 @dataclass

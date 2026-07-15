@@ -76,9 +76,11 @@ class RepairWorker:
             raise ConcurrentEdit("product name changed before browser submission")
 
         await self._validate_static_candidate(name_input, new_name)
-        await name_input.fill(new_name)
+        if not await self._replace_name(name_input, new_name):
+            await self._replace_name(name_input, current_name)
+            raise InvalidTitle("title input did not retain the exact candidate")
         if not await name_input.evaluate("(element) => element.validity.valid"):
-            await name_input.fill(current_name)
+            await self._replace_name(name_input, current_name)
             raise InvalidTitle("title is invalid on the live edit page")
         submit_button = await self._submit_button()
 
@@ -127,6 +129,24 @@ class RepairWorker:
             raise InvalidTitle("title is empty")
         if maxlength is not None and len(new_name) > int(maxlength):
             raise InvalidTitle("title exceeds page maxlength")
+
+    async def _replace_name(self, name_input: Any, value: str) -> bool:
+        await name_input.click()
+        await name_input.press("Control+A")
+        await name_input.press("Backspace")
+        await name_input.press_sequentially(value, delay=1)
+        await name_input.press("Tab")
+
+        stable_matches = 0
+        for _ in range(20):
+            if await name_input.input_value() == value:
+                stable_matches += 1
+                if stable_matches == 5:
+                    return True
+            else:
+                stable_matches = 0
+            await self._page.wait_for_timeout(100)
+        return False
 
     async def _capture_page_diagnostic(self, reason: str) -> None:
         if self._screenshots is not None:

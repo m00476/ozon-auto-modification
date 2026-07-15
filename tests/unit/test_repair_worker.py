@@ -42,6 +42,27 @@ async def test_worker_requires_item_id_in_update_response(worker_deps) -> None: 
 
 
 @pytest.mark.asyncio
+async def test_worker_replaces_controlled_title_with_keyboard(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    result = await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert result is SubmissionResult.ACCEPTED
+    assert worker_deps.page.current_name == "Новый заголовок"
+    assert worker_deps.page.name_clicks == 1
+    assert worker_deps.page.name_key_presses == ["Control+A", "Backspace", "Tab"]
+
+
+@pytest.mark.asyncio
+async def test_worker_refuses_value_rewritten_after_blur(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.rewrite_after_blur_once = "Old title suffix"
+
+    with pytest.raises(InvalidTitle, match="exact candidate"):
+        await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert worker_deps.page.submit_clicks == 0
+    assert worker_deps.page.current_name == "Original"
+
+
+@pytest.mark.asyncio
 async def test_worker_rejects_title_that_exceeds_live_maxlength(worker_deps) -> None:  # type: ignore[no-untyped-def]
     worker_deps.page.maxlength = "5"
 
