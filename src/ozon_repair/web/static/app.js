@@ -6,6 +6,7 @@ const candidateSummary=document.querySelector('#candidate-summary');
 const candidateTasks=document.querySelector('#candidate-tasks');
 let candidateGeneration=0;
 let candidateRequestsInFlight=0;
+let shopGeneration=0;
 
 async function api(path,method='GET',body){
   const r=await fetch(path,{method,headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:body?JSON.stringify(body):undefined});
@@ -125,9 +126,12 @@ document.querySelector('#account-form').onsubmit=e=>{e.preventDefault();api('/ap
 document.querySelector('#shop-form').onsubmit=e=>{e.preventDefault();api('/api/shops','POST',Object.fromEntries(new FormData(e.target)))};
 
 async function loadShops(){
+  const generation=++shopGeneration;
+  const accountId=accountSelect.value;
   shopSelect.replaceChildren(option('请选择店铺'));
-  if(!accountSelect.value)return;
-  const shops=await api('/api/accounts/'+accountSelect.value+'/shops');
+  if(!accountId)return;
+  const shops=await api('/api/accounts/'+accountId+'/shops');
+  if(generation!==shopGeneration||accountSelect.value!==accountId)return;
   shops.forEach(shop=>shopSelect.append(option(shop.display_name,shop.id)));
 }
 

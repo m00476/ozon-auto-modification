@@ -24,10 +24,12 @@ class LocalApi:
     candidate_get_status: int = 200
     defer_candidate_post: bool = False
     defer_candidate_get: bool = False
+    deferred_shop_accounts: set[int] = field(default_factory=set)
     requests: list[dict[str, Any]] = field(default_factory=list)
     outside_requests: list[str] = field(default_factory=list)
     pending_candidate_posts: list[Route] = field(default_factory=list)
     pending_candidate_gets: list[Route] = field(default_factory=list)
+    pending_shop_requests: dict[int, list[Route]] = field(default_factory=dict)
 
     def handle(self, route: Route) -> None:
         request = route.request
@@ -66,16 +68,12 @@ class LocalApi:
                     {"id": 2, "account_code": "account-2"},
                 ],
             )
-        elif parsed.path == "/api/accounts/1/shops":
-            self._json(
-                route,
-                [
-                    {"id": 1, "display_name": "shop-1"},
-                    {"id": 2, "display_name": "shop-2"},
-                ],
-            )
-        elif parsed.path == "/api/accounts/2/shops":
-            self._json(route, [{"id": 3, "display_name": "shop-3"}])
+        elif parsed.path in {"/api/accounts/1/shops", "/api/accounts/2/shops"}:
+            account_id = int(parsed.path.split("/")[3])
+            if account_id in self.deferred_shop_accounts:
+                self.pending_shop_requests.setdefault(account_id, []).append(route)
+            else:
+                self.fulfill_shops(account_id, route)
         elif parsed.path == "/api/control/candidates":
             if self.defer_candidate_post:
                 self.pending_candidate_posts.append(route)
@@ -145,6 +143,18 @@ class LocalApi:
             preview if self.candidate_get_status == 200 else {"error": "GET failed"},
             self.candidate_get_status,
         )
+
+    def fulfill_shops(self, account_id: int, route: Route | None = None) -> None:
+        pending = route or self.pending_shop_requests[account_id].pop(0)
+        shops = (
+            [
+                {"id": 1, "display_name": "shop-1"},
+                {"id": 2, "display_name": "shop-2"},
+            ]
+            if account_id == 1
+            else [{"id": 3, "display_name": "shop-3"}]
+        )
+        self._json(pending, shops)
 
 
 @pytest.fixture(scope="module")
@@ -322,6 +332,32 @@ def test_switch_during_candidate_get_discards_stale_response(
     expect(page.locator("#candidate-tasks tbody tr")).to_have_count(0)
     expect(page.locator("#candidate-summary")).not_to_contain_text(MALICIOUS)
     expect(page.locator("#candidate-tasks")).not_to_contain_text("item-9")
+
+
+def test_delayed_old_account_shops_never_append_after_new_account_shops(
+    open_ui: Callable[[LocalApi], Page],
+) -> None:
+    api = LocalApi(deferred_shop_accounts={1, 2})
+    page = open_ui(api)
+
+    page.locator("#scan-account").select_option("1")
+    expect(page.locator("#scan-shop option")).to_have_count(1)
+    assert len(api.pending_shop_requests[1]) == 1
+
+    page.locator("#scan-account").select_option("2")
+    expect(page.locator("#scan-shop option")).to_have_count(1)
+    assert len(api.pending_shop_requests[2]) == 1
+
+    api.fulfill_shops(2)
+    expect(page.locator("#scan-shop option")).to_have_count(2)
+    expect(page.locator("#scan-shop")).to_contain_text("shop-3")
+
+    api.fulfill_shops(1)
+    expect(page.locator("#scan-shop option")).to_have_count(2)
+    expect(page.locator("#scan-shop")).to_contain_text("shop-3")
+    expect(page.locator("#scan-shop")).not_to_contain_text("shop-1")
+    expect(page.locator("#scan-shop")).not_to_contain_text("shop-2")
+    assert api.outside_requests == []
 
 
 def test_rapid_candidate_requests_only_allow_latest_generation_to_render(

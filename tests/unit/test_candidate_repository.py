@@ -654,6 +654,63 @@ def test_generate_rejects_existing_translation_conflict_without_writes(candidate
     )
 
 
+def test_generate_approves_complete_vocabulary_even_when_task_uses_one_entry(
+    candidate_db,
+) -> None:
+    with candidate_db() as connection:
+        _insert_task(connection, task_id=1)
+        _insert_snapshot(
+            connection,
+            snapshot_id=1,
+            item_id="item-1",
+            current_name="Wallet",
+            category="钱包",
+        )
+
+    result = CandidateRepository(candidate_db).generate(
+        ScanTarget(1, 10),
+        {"钱包": "Кошельки", "铅笔盒": "Пеналы"},
+        vocabulary_version="manual-v1",
+    )
+
+    assert result.categories == 2
+    translations = _rows(candidate_db, "translations")
+    assert [(row[1], row[2]) for row in translations] == [
+        ("钱包", "Кошельки"),
+        ("铅笔盒", "Пеналы"),
+    ]
+    task = _rows(candidate_db, "repair_tasks")[0]
+    wallet_translation = next(row for row in translations if row[1] == "钱包")
+    assert task[5] == "Кошельки"
+    assert task[6] == wallet_translation[0]
+    assert task[7] == TaskStatus.AWAITING_TRANSLATION
+
+
+def test_generate_unused_vocabulary_conflict_rolls_back_everything(candidate_db) -> None:
+    with candidate_db() as connection:
+        _insert_task(connection, task_id=1)
+        _insert_snapshot(
+            connection,
+            snapshot_id=1,
+            item_id="item-1",
+            current_name="Wallet",
+            category="钱包",
+        )
+        _insert_translation(
+            connection,
+            translation_id=9,
+            category="铅笔盒",
+            russian="Футляры",
+        )
+
+    _assert_conflict_without_writes(
+        candidate_db,
+        ScanTarget(1, 10),
+        {"钱包": "Кошельки", "铅笔盒": "Пеналы"},
+        match="Translation conflict",
+    )
+
+
 def test_generate_rejects_awaiting_task_with_candidate_conflict_without_writes(
     candidate_db,
 ) -> None:

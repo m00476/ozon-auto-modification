@@ -71,12 +71,9 @@ class CandidateRepository:
                 )
                 for row in task_rows
             ]
-            used_vocabulary = {
-                candidate.chinese_category: candidate.proposed_name for candidate in candidates
-            }
             existing_translations = self._precheck_translations(
                 connection,
-                used_vocabulary,
+                normalized_vocabulary,
                 vocabulary_version,
             )
             self._precheck_task_candidates(candidates, existing_translations)
@@ -85,7 +82,7 @@ class CandidateRepository:
                 translation_ids = TranslationRepository(
                     self._connection_factory
                 ).approve_batch_strict(
-                    used_vocabulary,
+                    normalized_vocabulary,
                     vocabulary_version=vocabulary_version,
                     connection=connection,
                 )
@@ -119,7 +116,7 @@ class CandidateRepository:
                 created += 1
 
             return CandidateGenerationResult(
-                categories=len(used_vocabulary),
+                categories=len(normalized_vocabulary),
                 tasks=len(candidates),
                 created=created,
                 reused=reused,

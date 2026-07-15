@@ -28,6 +28,19 @@ $Shm = "$Database-shm"
 $StdoutLog = Join-Path $DataDir 'candidate-generation.stdout.log'
 $StderrLog = Join-Path $DataDir 'candidate-generation.stderr.log'
 
+function Assert-NoOzonTestEnvironment {
+    $ForbiddenTestEnvironment = @(
+        'OZON_TEST_ACCOUNT_ID',
+        'OZON_TEST_COMPANY_ID',
+        'OZON_TEST_DATA_DIR'
+    ) | Where-Object {
+        $null -ne [Environment]::GetEnvironmentVariable($_, 'Process')
+    }
+    if ($ForbiddenTestEnvironment.Count -ne 0) {
+        throw "live contract test environment is set: $($ForbiddenTestEnvironment -join ', ')"
+    }
+}
+
 if (-not (Test-Path -LiteralPath $Worktree -PathType Container)) { throw 'worktree missing' }
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw 'root venv python missing' }
 if (-not (Test-Path -LiteralPath $Database -PathType Leaf)) { throw 'real database missing' }
@@ -39,6 +52,7 @@ Set-Location -LiteralPath $Worktree
 必须在工作树中运行全量验证：
 
 ```powershell
+Assert-NoOzonTestEnvironment
 & $Python -m pytest -q -p no:cacheprovider
 if ($LASTEXITCODE -ne 0) { throw 'pytest failed' }
 
@@ -59,7 +73,9 @@ if ($GitStatus.Count -ne 0) {
 }
 ```
 
-真实运行前，`git status --porcelain=v1` 必须为空；运行手册已经提交，数据和日志不得进入 Git。
+真实运行前，`git status --porcelain=v1` 必须为空；运行手册已经提交，数据和日志不得进入 Git。两次全量 pytest 前都必须通过 `Assert-NoOzonTestEnvironment`：三个 `OZON_TEST_*` 变量只要任一在当前进程中已设置（即使值为空）就立即拒绝运行，避免 live contract 测试连接真实 Ozon。
+
+零外部调用门槛：本手册的测试和候选生成只允许本地代码、本地 SQLite 与 `127.0.0.1` 服务；任何 Ozon、DeepL、Google、登录、扫描、修复或提交调用都视为验收失败。
 
 ## 3. 服务和浏览器零进程闸门
 
@@ -466,6 +482,7 @@ if ($CleanupErrors.Count -ne 0) {
 
 ```powershell
 Set-Location -LiteralPath $Worktree
+Assert-NoOzonTestEnvironment
 & $Python -m pytest -q -p no:cacheprovider
 if ($LASTEXITCODE -ne 0) { throw 'final pytest failed' }
 & $Python -m ruff check src tests
