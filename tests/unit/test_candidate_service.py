@@ -16,7 +16,12 @@ class RecordingRepository:
 
     def preview(self, target):
         self.previewed = target
-        return {"notice": "尚未批准提交", "summary": [], "tasks": []}
+        return {
+            "notice": "尚未批准提交",
+            "vocabulary_version": "old-version",
+            "summary": [],
+            "tasks": [],
+        }
 
 
 def test_service_uses_manual_vocabulary_and_version() -> None:
@@ -29,11 +34,11 @@ def test_service_uses_manual_vocabulary_and_version() -> None:
     assert repository.generated == (target, entries(), VERSION)
 
 
-def test_service_preview_delegates_and_ensures_vocabulary_version() -> None:
+def test_service_preview_preserves_repository_vocabulary_version() -> None:
     repository = RecordingRepository()
     target = ScanTarget(1, 10)
 
     result = CandidateGenerationService(repository).preview(target)
 
     assert repository.previewed == target
-    assert result["vocabulary_version"] == VERSION
+    assert result["vocabulary_version"] == "old-version"

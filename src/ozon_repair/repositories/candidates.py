@@ -130,6 +130,8 @@ class CandidateRepository:
             self._validate_target(connection, target)
             rows = connection.execute(
                 """SELECT task.id, task.item_id, task.proposed_name, task.status,
+                          translation.normalized_chinese, translation.russian_text,
+                          translation.source, translation.approval_state,
                           translation.vocabulary_version
                    FROM repair_tasks AS task
                    JOIN translations AS translation ON translation.id = task.translation_id
@@ -146,6 +148,16 @@ class CandidateRepository:
                     target.shop_id,
                     row[1],
                 )
+                if (
+                    chinese_category != row[4]
+                    or row[2] != row[5]
+                    or row[6] != "vocabulary"
+                    or row[7] != "approved"
+                    or not row[8]
+                ):
+                    raise CandidateGenerationConflict(
+                        f"Invalid preview translation for task {row[0]}"
+                    )
                 tasks.append(
                     {
                         "task_id": row[0],
@@ -156,8 +168,10 @@ class CandidateRepository:
                         "status": row[3],
                     }
                 )
-                if row[4]:
-                    versions.add(row[4])
+                versions.add(row[8])
+
+            if len(versions) > 1:
+                raise CandidateGenerationConflict("Mixed preview vocabulary versions")
 
             counts = Counter((task["chinese_category"], task["proposed_name"]) for task in tasks)
             summary = [

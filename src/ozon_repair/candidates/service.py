@@ -44,6 +44,4 @@ class CandidateGenerationService:
         )
 
     def preview(self, target: ScanTarget) -> dict[str, object]:
-        result = self._repository.preview(target)
-        result["vocabulary_version"] = VERSION
-        return result
+        return self._repository.preview(target)

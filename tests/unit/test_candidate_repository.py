@@ -100,6 +100,32 @@ def _insert_snapshot(
     )
 
 
+def _insert_translation(
+    connection: sqlite3.Connection,
+    *,
+    translation_id: int,
+    category: str,
+    russian: str,
+    source: str = "vocabulary",
+    approval_state: str = "approved",
+    vocabulary_version: str | None = "manual-v1",
+) -> None:
+    connection.execute(
+        """INSERT INTO translations
+           (id, normalized_chinese, russian_text, source, approval_state,
+            vocabulary_version, created_at, approved_at)
+           VALUES (?, ?, ?, ?, ?, ?, '2026-07-15', '2026-07-15')""",
+        (
+            translation_id,
+            category,
+            russian,
+            source,
+            approval_state,
+            vocabulary_version,
+        ),
+    )
+
+
 def _rows(connection_factory, table: str) -> list[tuple]:
     with connection_factory() as connection:
         return connection.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
@@ -190,12 +216,17 @@ def test_generate_creates_two_candidates_and_is_idempotent_and_shop_scoped(candi
 def test_preview_is_read_only_sorted_and_target_scoped(candidate_db) -> None:
     repository = CandidateRepository(candidate_db)
     with candidate_db() as connection:
-        connection.execute(
-            """INSERT INTO translations
-               (id, normalized_chinese, russian_text, source, approval_state,
-                vocabulary_version, created_at, approved_at)
-               VALUES (1, '钱包', 'Кошельки', 'vocabulary', 'approved',
-                       'manual-v1', '2026-07-15', '2026-07-15')"""
+        _insert_translation(
+            connection,
+            translation_id=1,
+            category="钱包",
+            russian="Кошельки",
+        )
+        _insert_translation(
+            connection,
+            translation_id=2,
+            category="铅笔盒",
+            russian="Пеналы",
         )
         for task_id, item_id, name, category in [
             (2, "b", "Wallet B", "钱包"),
@@ -208,7 +239,7 @@ def test_preview_is_read_only_sorted_and_target_scoped(candidate_db) -> None:
                 item_id=item_id,
                 status="awaiting_translation",
                 proposed_name="Кошельки" if category == "钱包" else "Пеналы",
-                translation_id=1,
+                translation_id=1 if category == "钱包" else 2,
             )
             _insert_snapshot(
                 connection,
@@ -280,6 +311,119 @@ def test_preview_is_read_only_sorted_and_target_scoped(candidate_db) -> None:
         ],
     }
     assert (_rows(candidate_db, "translations"), _rows(candidate_db, "repair_tasks")) == before
+
+
+@pytest.mark.parametrize(
+    ("case", "translation_overrides", "task_overrides", "snapshot_category"),
+    [
+        (
+            "wrong_category_link",
+            {"category": "铅笔盒", "russian": "Пеналы"},
+            {"proposed_name": "Пеналы"},
+            "钱包",
+        ),
+        (
+            "not_approved",
+            {"approval_state": "pending_review"},
+            {},
+            "钱包",
+        ),
+        (
+            "not_vocabulary",
+            {"source": "deepl"},
+            {},
+            "钱包",
+        ),
+        (
+            "title_mismatch",
+            {},
+            {"proposed_name": "Сумка"},
+            "钱包",
+        ),
+        (
+            "empty_version",
+            {"vocabulary_version": None},
+            {},
+            "钱包",
+        ),
+    ],
+    ids=lambda value: value if isinstance(value, str) else None,
+)
+def test_preview_fails_closed_for_invalid_translation_audit_chain(
+    candidate_db,
+    case: str,
+    translation_overrides: dict[str, object],
+    task_overrides: dict[str, object],
+    snapshot_category: str,
+) -> None:
+    translation = {
+        "translation_id": 1,
+        "category": "钱包",
+        "russian": "Кошельки",
+        **translation_overrides,
+    }
+    task = {
+        "proposed_name": "Кошельки",
+        "translation_id": 1,
+        **task_overrides,
+    }
+    with candidate_db() as connection:
+        _insert_translation(connection, **translation)
+        _insert_task(
+            connection,
+            task_id=1,
+            status="awaiting_translation",
+            **task,
+        )
+        _insert_snapshot(
+            connection,
+            snapshot_id=1,
+            item_id="item-1",
+            current_name="Wallet",
+            category=snapshot_category,
+        )
+
+    with pytest.raises(CandidateGenerationConflict, match="preview"):
+        CandidateRepository(candidate_db).preview(ScanTarget(1, 10))
+
+
+def test_preview_fails_closed_for_mixed_vocabulary_versions(candidate_db) -> None:
+    with candidate_db() as connection:
+        _insert_translation(
+            connection,
+            translation_id=1,
+            category="钱包",
+            russian="Кошельки",
+            vocabulary_version="manual-v1",
+        )
+        _insert_translation(
+            connection,
+            translation_id=2,
+            category="铅笔盒",
+            russian="Пеналы",
+            vocabulary_version="manual-v2",
+        )
+        for task_id, category, russian in [
+            (1, "钱包", "Кошельки"),
+            (2, "铅笔盒", "Пеналы"),
+        ]:
+            _insert_task(
+                connection,
+                task_id=task_id,
+                status="awaiting_translation",
+                proposed_name=russian,
+                translation_id=task_id,
+            )
+            _insert_snapshot(
+                connection,
+                snapshot_id=task_id,
+                item_id=f"item-{task_id}",
+                current_name=f"Original {task_id}",
+                category=category,
+            )
+
+    with pytest.raises(CandidateGenerationConflict, match="version"):
+        CandidateRepository(candidate_db).preview(ScanTarget(1, 10))
 
 
 @pytest.mark.parametrize(
