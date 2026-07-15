@@ -167,6 +167,38 @@ def test_failure_stops_run_and_prevents_new_claim(tmp_path) -> None:  # type: ig
     assert detail.items[0].state is SubmissionItemState.UNCERTAIN
 
 
+def test_terminal_uncertain_run_can_be_retried_without_losing_history(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    first = repository.create(ScanTarget(1, 1), database.batch_id)
+    canary = repository.claim_canary(first.id)
+    repository.record_failure(
+        first.id,
+        canary.task_id,
+        uncertain=True,
+        error_type="TimeoutError",
+        error_message="acknowledgement timeout",
+    )
+    with closing(database.factory()) as connection, connection:  # type: ignore[operator]
+        connection.execute(
+            """UPDATE repair_tasks
+               SET status=?, attempts=0, last_error_type=NULL, last_error_message=NULL
+               WHERE id=? AND status=? AND submitted_at IS NULL""",
+            (TaskStatus.READY, canary.task_id, TaskStatus.SUBMISSION_FAILED),
+        )
+
+    second = repository.create(ScanTarget(1, 1), database.batch_id)
+
+    assert second.id != first.id
+    first_detail = repository.get(first.id)
+    second_detail = repository.get(second.id)
+    assert first_detail.run.state is SubmissionState.STOPPED_UNCERTAIN
+    assert first_detail.items[0].state is SubmissionItemState.UNCERTAIN
+    assert first_detail.items[0].error_type == "TimeoutError"
+    assert second_detail.run.state is SubmissionState.CANARY_RUNNING
+    assert all(item.state is SubmissionItemState.PENDING for item in second_detail.items)
+
+
 def test_stop_request_prevents_claiming_another_item(tmp_path) -> None:  # type: ignore[no-untyped-def]
     database = _approved_review_database(tmp_path)
     repository = SubmissionRepository(database.factory)
