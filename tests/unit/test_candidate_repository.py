@@ -1,0 +1,583 @@
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from ozon_repair.candidates.service import CandidateGenerationConflict
+from ozon_repair.db import migrate
+from ozon_repair.domain.models import ScanTarget, TaskStatus
+from ozon_repair.repositories.candidates import CandidateRepository
+
+
+@pytest.fixture
+def candidate_db(tmp_path: Path):
+    database = tmp_path / "candidates.sqlite3"
+
+    def connection_factory() -> sqlite3.Connection:
+        return sqlite3.connect(database)
+
+    with connection_factory() as connection:
+        migrate(connection)
+        connection.executemany(
+            """INSERT INTO accounts
+               (id, account_code, email_hint, user_data_dir, status, enabled, created_at)
+               VALUES (?, ?, ?, ?, 'authenticated', ?, '2026-07-15')""",
+            [
+                (1, "account-1", "a***@test", "profiles/1", 1),
+                (2, "account-2", "b***@test", "profiles/2", 1),
+                (3, "account-disabled", "c***@test", "profiles/3", 0),
+            ],
+        )
+        connection.executemany(
+            """INSERT INTO shops (id, account_id, company_id, display_name, enabled)
+               VALUES (?, ?, ?, ?, ?)""",
+            [
+                (10, 1, "company-10", "Shop 10", 1),
+                (11, 1, "company-11", "Shop 11", 1),
+                (12, 1, "company-12", "Shop disabled", 0),
+                (20, 2, "company-20", "Shop 20", 1),
+                (30, 3, "company-30", "Disabled account shop", 1),
+            ],
+        )
+    return connection_factory
+
+
+def _insert_task(
+    connection: sqlite3.Connection,
+    *,
+    task_id: int,
+    shop_id: int = 10,
+    item_id: str | None = None,
+    status: str = "discovered",
+    proposed_name: str | None = None,
+    translation_id: int | None = None,
+    attempts: int = 7,
+    submitted_at: str | None = "2026-07-14T10:00:00+00:00",
+) -> None:
+    connection.execute(
+        """INSERT INTO repair_tasks
+           (id, shop_id, item_id, rule_version, original_name, proposed_name,
+            translation_id, status, attempts, submitted_at, created_at, updated_at)
+           VALUES (?, ?, ?, 'rule-v1', ?, ?, ?, ?, ?, ?, '2026-07-14', '2026-07-14')""",
+        (
+            task_id,
+            shop_id,
+            item_id or f"item-{task_id}",
+            f"Original {task_id}",
+            proposed_name,
+            translation_id,
+            status,
+            attempts,
+            submitted_at,
+        ),
+    )
+
+
+def _insert_snapshot(
+    connection: sqlite3.Connection,
+    *,
+    snapshot_id: int,
+    shop_id: int = 10,
+    item_id: str,
+    current_name: str,
+    category: str,
+    error_code: str | None = None,
+) -> None:
+    connection.execute(
+        """INSERT INTO product_errors
+           (id, shop_id, item_id, offer_id, current_name, chinese_category,
+            error_code, description, first_seen_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'bad title', '2026-07-14', '2026-07-15')""",
+        (
+            snapshot_id,
+            shop_id,
+            item_id,
+            f"offer-{snapshot_id}",
+            current_name,
+            category,
+            error_code or f"error-{snapshot_id}",
+        ),
+    )
+
+
+def _rows(connection_factory, table: str) -> list[tuple]:
+    with connection_factory() as connection:
+        return connection.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
+
+
+def _assert_conflict_without_writes(
+    connection_factory,
+    target: ScanTarget,
+    vocabulary: dict[str, str],
+    *,
+    match: str | None = None,
+) -> None:
+    before = (_rows(connection_factory, "translations"), _rows(connection_factory, "repair_tasks"))
+    with pytest.raises(CandidateGenerationConflict, match=match):
+        CandidateRepository(connection_factory).generate(
+            target,
+            vocabulary,
+            vocabulary_version="manual-v1",
+        )
+    after = (_rows(connection_factory, "translations"), _rows(connection_factory, "repair_tasks"))
+    assert after == before
+
+
+def test_generate_creates_two_candidates_and_is_idempotent_and_shop_scoped(candidate_db) -> None:
+    with candidate_db() as connection:
+        _insert_task(connection, task_id=1)
+        _insert_task(connection, task_id=2)
+        _insert_task(connection, task_id=3, shop_id=11)
+        _insert_snapshot(
+            connection,
+            snapshot_id=1,
+            item_id="item-1",
+            current_name="Old wallet",
+            category=" 钱包 ",
+        )
+        _insert_snapshot(
+            connection,
+            snapshot_id=2,
+            item_id="item-2",
+            current_name="Old pencil case",
+            category="铅笔盒",
+        )
+        _insert_snapshot(
+            connection,
+            snapshot_id=3,
+            shop_id=11,
+            item_id="item-3",
+            current_name="Other shop",
+            category="钱包",
+        )
+    repository = CandidateRepository(candidate_db)
+    vocabulary = {"钱包": "Кошельки", "铅笔盒": "Пеналы"}
+
+    first = repository.generate(
+        ScanTarget(1, 10), vocabulary, vocabulary_version="manual-v1"
+    )
+    rows_after_first = _rows(candidate_db, "repair_tasks")
+    second = repository.generate(
+        ScanTarget(1, 10), vocabulary, vocabulary_version="manual-v1"
+    )
+
+    assert first.categories == 2
+    assert first.tasks == 2
+    assert first.created == 2
+    assert first.reused == 0
+    assert second.created == 0
+    assert second.reused == 2
+    assert _rows(candidate_db, "repair_tasks") == rows_after_first
+    with candidate_db() as connection:
+        tasks = connection.execute(
+            """SELECT id, proposed_name, translation_id, status, attempts, submitted_at
+               FROM repair_tasks ORDER BY id"""
+        ).fetchall()
+        translations = connection.execute(
+            """SELECT normalized_chinese, russian_text, source, approval_state,
+                      vocabulary_version FROM translations ORDER BY normalized_chinese"""
+        ).fetchall()
+    assert tasks[0][1:4] == ("Кошельки", 1, TaskStatus.AWAITING_TRANSLATION)
+    assert tasks[1][1:4] == ("Пеналы", 2, TaskStatus.AWAITING_TRANSLATION)
+    assert tasks[0][4:] == tasks[1][4:] == (7, "2026-07-14T10:00:00+00:00")
+    assert tasks[2][1:4] == (None, None, TaskStatus.DISCOVERED)
+    assert set(translations) == {
+        ("铅笔盒", "Пеналы", "vocabulary", "approved", "manual-v1"),
+        ("钱包", "Кошельки", "vocabulary", "approved", "manual-v1"),
+    }
+
+
+def test_preview_is_read_only_sorted_and_target_scoped(candidate_db) -> None:
+    repository = CandidateRepository(candidate_db)
+    with candidate_db() as connection:
+        connection.execute(
+            """INSERT INTO translations
+               (id, normalized_chinese, russian_text, source, approval_state,
+                vocabulary_version, created_at, approved_at)
+               VALUES (1, '钱包', 'Кошельки', 'vocabulary', 'approved',
+                       'manual-v1', '2026-07-15', '2026-07-15')"""
+        )
+        for task_id, item_id, name, category in [
+            (2, "b", "Wallet B", "钱包"),
+            (1, "a", "Wallet A", "钱包"),
+            (3, "c", "Pencil", "铅笔盒"),
+        ]:
+            _insert_task(
+                connection,
+                task_id=task_id,
+                item_id=item_id,
+                status="awaiting_translation",
+                proposed_name="Кошельки" if category == "钱包" else "Пеналы",
+                translation_id=1,
+            )
+            _insert_snapshot(
+                connection,
+                snapshot_id=task_id,
+                item_id=item_id,
+                current_name=name,
+                category=category,
+            )
+        _insert_task(
+            connection,
+            task_id=4,
+            shop_id=11,
+            status="awaiting_translation",
+            proposed_name="Кошельки",
+            translation_id=1,
+        )
+        _insert_snapshot(
+            connection,
+            snapshot_id=4,
+            shop_id=11,
+            item_id="item-4",
+            current_name="Other",
+            category="钱包",
+        )
+    before = (_rows(candidate_db, "translations"), _rows(candidate_db, "repair_tasks"))
+
+    result = repository.preview(ScanTarget(1, 10))
+
+    assert result == {
+        "notice": "尚未批准提交",
+        "vocabulary_version": "manual-v1",
+        "summary": [
+            {
+                "chinese_category": "钱包",
+                "proposed_name": "Кошельки",
+                "task_count": 2,
+            },
+            {
+                "chinese_category": "铅笔盒",
+                "proposed_name": "Пеналы",
+                "task_count": 1,
+            },
+        ],
+        "tasks": [
+            {
+                "task_id": 1,
+                "item_id": "a",
+                "current_name": "Wallet A",
+                "chinese_category": "钱包",
+                "proposed_name": "Кошельки",
+                "status": "awaiting_translation",
+            },
+            {
+                "task_id": 2,
+                "item_id": "b",
+                "current_name": "Wallet B",
+                "chinese_category": "钱包",
+                "proposed_name": "Кошельки",
+                "status": "awaiting_translation",
+            },
+            {
+                "task_id": 3,
+                "item_id": "c",
+                "current_name": "Pencil",
+                "chinese_category": "铅笔盒",
+                "proposed_name": "Пеналы",
+                "status": "awaiting_translation",
+            },
+        ],
+    }
+    assert (_rows(candidate_db, "translations"), _rows(candidate_db, "repair_tasks")) == before
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        ScanTarget(3, 30),
+        ScanTarget(1, 12),
+        ScanTarget(2, 10),
+    ],
+)
+def test_generate_rejects_disabled_or_cross_account_target_without_writes(
+    candidate_db, target: ScanTarget
+) -> None:
+    _assert_conflict_without_writes(candidate_db, target, {"钱包": "Кошельки"})
+
+
+def test_generate_rejects_target_without_eligible_tasks_without_writes(candidate_db) -> None:
+    with candidate_db() as connection:
+        _insert_task(connection, task_id=1, status="ready")
+        _insert_snapshot(
+            connection,
+            snapshot_id=1,
+            item_id="item-1",
+            current_name="Ignored",
+            category="钱包",
+        )
+
+    _assert_conflict_without_writes(
+        candidate_db,
+        ScanTarget(1, 10),
+        {"钱包": "Кошельки"},
+        match="eligible",
+    )
+
+
+@pytest.mark.parametrize(
+    "vocabulary",
+    [
+        {},
+        {"钱包": "Кошельки", " 钱包 ": "Кошельки"},
+        {"钱包": "中国钱包"},
+        {"钱包": "Wallet"},
+    ],
+)
+def test_generate_rejects_incomplete_or_invalid_vocabulary_without_writes(
+    candidate_db, vocabulary: dict[str, str]
+) -> None:
+    with candidate_db() as connection:
+        _insert_task(connection, task_id=1)
+        _insert_snapshot(
+            connection,
+            snapshot_id=1,
+            item_id="item-1",
+            current_name="Wallet",
+            category="钱包",
+        )
+
+    _assert_conflict_without_writes(candidate_db, ScanTarget(1, 10), vocabulary)
+
+
+@pytest.mark.parametrize(
+    "snapshot_kind", ["missing", "empty_category", "different_name", "different_category"]
+)
+def test_generate_rejects_missing_or_inconsistent_snapshots_without_writes(
+    candidate_db, snapshot_kind: str
+) -> None:
+    with candidate_db() as connection:
+        _insert_task(connection, task_id=1)
+        if snapshot_kind != "missing":
+            _insert_snapshot(
+                connection,
+                snapshot_id=1,
+                item_id="item-1",
+                current_name="Wallet",
+                category="   " if snapshot_kind == "empty_category" else "钱包",
+            )
+            if snapshot_kind != "empty_category":
+                _insert_snapshot(
+                    connection,
+                    snapshot_id=2,
+                    item_id="item-1",
+                    current_name="Other" if snapshot_kind == "different_name" else "Wallet",
+                    category="铅笔盒" if snapshot_kind == "different_category" else "钱包",
+                )
+
+    _assert_conflict_without_writes(
+        candidate_db,
+        ScanTarget(1, 10),
+        {"钱包": "Кошельки", "铅笔盒": "Пеналы"},
+        match="snapshot",
+    )
+
+
+def test_generate_accepts_identical_multiple_snapshots(candidate_db) -> None:
+    with candidate_db() as connection:
+        _insert_task(connection, task_id=1)
+        for snapshot_id, category in [(1, " 钱包"), (2, "钱包 ")]:
+            _insert_snapshot(
+                connection,
+                snapshot_id=snapshot_id,
+                item_id="item-1",
+                current_name="Wallet",
+                category=category,
+            )
+
+    result = CandidateRepository(candidate_db).generate(
+        ScanTarget(1, 10),
+        {"钱包": "Кошельки"},
+        vocabulary_version="manual-v1",
+    )
+
+    assert result.created == 1
+
+
+def test_generate_does_not_read_or_modify_other_task_statuses(candidate_db) -> None:
+    with candidate_db() as connection:
+        _insert_task(connection, task_id=1)
+        _insert_snapshot(
+            connection,
+            snapshot_id=1,
+            item_id="item-1",
+            current_name="Wallet",
+            category="钱包",
+        )
+        _insert_task(connection, task_id=2, status="ready")
+    other_before = _rows(candidate_db, "repair_tasks")[1]
+
+    result = CandidateRepository(candidate_db).generate(
+        ScanTarget(1, 10),
+        {"钱包": "Кошельки"},
+        vocabulary_version="manual-v1",
+    )
+
+    assert result.tasks == 1
+    assert _rows(candidate_db, "repair_tasks")[1] == other_before
+
+
+def test_generate_rejects_discovered_task_with_existing_candidate_without_writes(
+    candidate_db,
+) -> None:
+    with candidate_db() as connection:
+        _insert_task(connection, task_id=1, proposed_name="Кошельки")
+        _insert_snapshot(
+            connection,
+            snapshot_id=1,
+            item_id="item-1",
+            current_name="Wallet",
+            category="钱包",
+        )
+
+    _assert_conflict_without_writes(
+        candidate_db,
+        ScanTarget(1, 10),
+        {"钱包": "Кошельки"},
+        match="already has",
+    )
+
+
+def test_generate_rejects_existing_translation_conflict_without_writes(candidate_db) -> None:
+    with candidate_db() as connection:
+        _insert_task(connection, task_id=1)
+        _insert_snapshot(
+            connection,
+            snapshot_id=1,
+            item_id="item-1",
+            current_name="Wallet",
+            category="钱包",
+        )
+        connection.execute(
+            """INSERT INTO translations
+               (normalized_chinese, russian_text, source, approval_state,
+                vocabulary_version, created_at)
+               VALUES ('钱包', 'Сумка', 'vocabulary', 'approved', 'manual-v1', '2026-07-15')"""
+        )
+
+    _assert_conflict_without_writes(
+        candidate_db,
+        ScanTarget(1, 10),
+        {"钱包": "Кошельки"},
+        match="Translation conflict",
+    )
+
+
+def test_generate_rejects_awaiting_task_with_candidate_conflict_without_writes(
+    candidate_db,
+) -> None:
+    with candidate_db() as connection:
+        connection.execute(
+            """INSERT INTO translations
+               (id, normalized_chinese, russian_text, source, approval_state,
+                vocabulary_version, created_at)
+               VALUES (1, '钱包', 'Кошельки', 'vocabulary', 'approved',
+                       'manual-v1', '2026-07-15')"""
+        )
+        _insert_task(
+            connection,
+            task_id=1,
+            status="awaiting_translation",
+            proposed_name="Сумка",
+            translation_id=1,
+        )
+        _insert_snapshot(
+            connection,
+            snapshot_id=1,
+            item_id="item-1",
+            current_name="Wallet",
+            category="钱包",
+        )
+
+    _assert_conflict_without_writes(
+        candidate_db,
+        ScanTarget(1, 10),
+        {"钱包": "Кошельки"},
+        match="conflicting candidate",
+    )
+
+
+def test_generate_rolls_back_translation_when_task_update_fails(candidate_db) -> None:
+    with candidate_db() as connection:
+        _insert_task(connection, task_id=1)
+        _insert_snapshot(
+            connection,
+            snapshot_id=1,
+            item_id="item-1",
+            current_name="Wallet",
+            category="钱包",
+        )
+        connection.execute(
+            """CREATE TRIGGER reject_candidate_update BEFORE UPDATE ON repair_tasks
+               BEGIN SELECT RAISE(ABORT, 'reject update'); END"""
+        )
+    before = (_rows(candidate_db, "translations"), _rows(candidate_db, "repair_tasks"))
+
+    with pytest.raises(sqlite3.IntegrityError, match="reject update"):
+        CandidateRepository(candidate_db).generate(
+            ScanTarget(1, 10),
+            {"钱包": "Кошельки"},
+            vocabulary_version="manual-v1",
+        )
+
+    assert (_rows(candidate_db, "translations"), _rows(candidate_db, "repair_tasks")) == before
+
+
+def test_generate_starts_transaction_before_reading(tmp_path: Path) -> None:
+    database = tmp_path / "transaction.sqlite3"
+    statements: list[str] = []
+
+    def trace(statement: str) -> None:
+        statements.append(statement)
+
+    def connection_factory() -> sqlite3.Connection:
+        connection = sqlite3.connect(database)
+        connection.set_trace_callback(trace)
+        return connection
+
+    with connection_factory() as connection:
+        migrate(connection)
+        connection.execute(
+            """INSERT INTO accounts
+               (id, account_code, email_hint, user_data_dir, status, enabled, created_at)
+               VALUES (1, 'a', 'a', 'a', 'authenticated', 1, '2026-07-15')"""
+        )
+        connection.execute(
+            """INSERT INTO shops (id, account_id, company_id, display_name, enabled)
+               VALUES (10, 1, 'c', 's', 1)"""
+        )
+        _insert_task(connection, task_id=1)
+        _insert_snapshot(
+            connection,
+            snapshot_id=1,
+            item_id="item-1",
+            current_name="Wallet",
+            category="钱包",
+        )
+    statements.clear()
+
+    CandidateRepository(connection_factory).generate(
+        ScanTarget(1, 10),
+        {"钱包": "Кошельки"},
+        vocabulary_version="manual-v1",
+    )
+
+    begin_index = next(
+        index for index, value in enumerate(statements) if value.startswith("BEGIN")
+    )
+    first_select_index = next(
+        index for index, value in enumerate(statements) if value.lstrip().startswith("SELECT")
+    )
+    assert begin_index < first_select_index
+
+
+@pytest.mark.parametrize("target", [ScanTarget(3, 30), ScanTarget(1, 12), ScanTarget(2, 10)])
+def test_preview_rejects_disabled_or_cross_account_target(candidate_db, target: ScanTarget) -> None:
+    before = (_rows(candidate_db, "translations"), _rows(candidate_db, "repair_tasks"))
+    with pytest.raises(CandidateGenerationConflict):
+        CandidateRepository(candidate_db).preview(target)
+    assert (_rows(candidate_db, "translations"), _rows(candidate_db, "repair_tasks")) == before
+
+
+def test_conflict_type_is_value_error() -> None:
+    assert issubclass(CandidateGenerationConflict, ValueError)
