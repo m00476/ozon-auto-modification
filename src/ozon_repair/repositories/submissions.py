@@ -255,7 +255,10 @@ class SubmissionRepository:
         uncertain: bool,
         error_type: str,
         error_message: str,
+        task_status: TaskStatus = TaskStatus.SUBMISSION_FAILED,
     ) -> SubmissionRun:
+        if task_status not in {TaskStatus.PAGE_CHANGED, TaskStatus.SUBMISSION_FAILED}:
+            raise ValueError("unsupported submission failure task status")
         with closing(self._connection_factory()) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
@@ -263,7 +266,7 @@ class SubmissionRepository:
                 self._finish_task(
                     connection,
                     task_id,
-                    TaskStatus.SUBMISSION_FAILED,
+                    task_status,
                     now,
                     error_type=error_type,
                     error_message=error_message,

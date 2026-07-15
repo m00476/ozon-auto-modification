@@ -1,0 +1,230 @@
+from dataclasses import replace
+from datetime import UTC, datetime
+
+import pytest
+
+from ozon_repair.domain.models import ScanTarget, TaskStatus
+from ozon_repair.repair.worker import PageChanged, SubmissionResult
+from ozon_repair.submissions.models import (
+    SubmissionItem,
+    SubmissionItemState,
+    SubmissionRun,
+    SubmissionRunDetail,
+    SubmissionState,
+)
+from ozon_repair.submissions.service import SubmissionService
+
+NOW = datetime(2026, 7, 15, tzinfo=UTC)
+
+
+def _item(task_id: int, position: int) -> SubmissionItem:
+    return SubmissionItem(
+        run_id=1,
+        task_id=task_id,
+        position=position,
+        item_id=f"item-{task_id}",
+        original_name=f"Old {task_id}",
+        proposed_name=f"New {task_id}",
+        state=SubmissionItemState.PENDING,
+        update_ack=None,
+        draft_ack=None,
+        started_at=None,
+        finished_at=None,
+        error_type=None,
+        error_message=None,
+    )
+
+
+def _run(state: SubmissionState = SubmissionState.CANARY_RUNNING) -> SubmissionRun:
+    return SubmissionRun(
+        id=1,
+        review_batch_id=1,
+        account_id=1,
+        shop_id=1,
+        candidate_digest="digest",
+        state=state,
+        total_count=3,
+        canary_task_id=1,
+        stop_requested=False,
+        confirmed_by=None,
+        created_at=NOW,
+        updated_at=NOW,
+        canary_confirmed_at=None,
+        completed_at=None,
+        last_error_type=None,
+        last_error_message=None,
+    )
+
+
+class FakeSubmissionRepository:
+    def __init__(self) -> None:
+        self.run = _run()
+        self.items = [_item(1, 1), _item(2, 2), _item(3, 3)]
+        self.next_items = self.items[1:].copy()
+        self.claim_next_calls = 0
+        self.submitted: list[int] = []
+        self.failures: list[tuple[int, bool, TaskStatus]] = []
+
+    def create(self, target: ScanTarget, review_batch_id: int) -> SubmissionRun:
+        assert target == ScanTarget(1, 1)
+        assert review_batch_id == 1
+        return self.run
+
+    def claim_canary(self, run_id: int) -> SubmissionItem:
+        assert run_id == 1
+        return replace(self.items[0], state=SubmissionItemState.PROCESSING)
+
+    def record_submitted(self, run_id: int, task_id: int) -> SubmissionRun:
+        assert run_id == 1
+        self.submitted.append(task_id)
+        state = (
+            SubmissionState.AWAITING_CANARY_CONFIRMATION
+            if task_id == 1
+            else SubmissionState.RUNNING
+        )
+        self.run = replace(self.run, state=state)
+        return self.run
+
+    def record_failure(
+        self,
+        run_id: int,
+        task_id: int,
+        *,
+        uncertain: bool,
+        error_type: str,
+        error_message: str,
+        task_status: TaskStatus = TaskStatus.SUBMISSION_FAILED,
+    ) -> SubmissionRun:
+        assert run_id == 1
+        assert error_type
+        assert error_message
+        self.failures.append((task_id, uncertain, task_status))
+        self.run = replace(
+            self.run,
+            state=(
+                SubmissionState.STOPPED_UNCERTAIN
+                if uncertain
+                else SubmissionState.STOPPED
+            ),
+        )
+        return self.run
+
+    def confirm_canary(self, run_id: int, reviewer_name: str) -> SubmissionRun:
+        assert run_id == 1
+        self.run = replace(
+            self.run,
+            state=SubmissionState.RUNNING,
+            confirmed_by=reviewer_name,
+        )
+        return self.run
+
+    def claim_next(self, run_id: int) -> SubmissionItem | None:
+        assert run_id == 1
+        self.claim_next_calls += 1
+        if not self.next_items:
+            self.run = replace(self.run, state=SubmissionState.COMPLETED)
+            return None
+        return replace(self.next_items.pop(0), state=SubmissionItemState.PROCESSING)
+
+    def request_stop(self, run_id: int) -> SubmissionRun:
+        assert run_id == 1
+        self.run = replace(self.run, state=SubmissionState.STOPPED)
+        return self.run
+
+    def get(self, run_id: int) -> SubmissionRunDetail:
+        assert run_id == 1
+        return SubmissionRunDetail(self.run, tuple(self.items))
+
+
+class FakeWorker:
+    def __init__(self, outcomes: dict[int, object]) -> None:
+        self.outcomes = outcomes
+        self.calls: list[tuple[int, str]] = []
+
+    async def submit(
+        self,
+        *,
+        item_id: str,
+        expected_old_name: str,
+        new_name: str,
+        company_id: str,
+    ) -> SubmissionResult:
+        task_id = int(item_id.rsplit("-", 1)[1])
+        assert expected_old_name == f"Old {task_id}"
+        assert new_name == f"New {task_id}"
+        self.calls.append((task_id, company_id))
+        outcome = self.outcomes.get(task_id, SubmissionResult.ACCEPTED)
+        if isinstance(outcome, Exception):
+            raise outcome
+        assert isinstance(outcome, SubmissionResult)
+        return outcome
+
+
+def _service(
+    repository: FakeSubmissionRepository, worker: FakeWorker
+) -> SubmissionService:
+    return SubmissionService(
+        repository=repository,
+        worker_factory=lambda target: worker,
+        company_id_for_target=lambda target: "company-1",
+        redact=lambda value: value,
+    )
+
+
+@pytest.mark.asyncio
+async def test_canary_submits_once_then_pauses() -> None:
+    repository = FakeSubmissionRepository()
+    worker = FakeWorker({})
+
+    result = await _service(repository, worker).submit_canary(
+        ScanTarget(1, 1), review_batch_id=1
+    )
+
+    assert result.run.state is SubmissionState.AWAITING_CANARY_CONFIRMATION
+    assert worker.calls == [(1, "company-1")]
+    assert repository.claim_next_calls == 0
+    assert repository.submitted == [1]
+
+
+@pytest.mark.asyncio
+async def test_failed_acknowledgement_is_uncertain_and_stops() -> None:
+    repository = FakeSubmissionRepository()
+    worker = FakeWorker({1: SubmissionResult.FAILED_DRAFT_ACK})
+
+    result = await _service(repository, worker).submit_canary(
+        ScanTarget(1, 1), review_batch_id=1
+    )
+
+    assert result.run.state is SubmissionState.STOPPED_UNCERTAIN
+    assert repository.failures == [(1, True, TaskStatus.SUBMISSION_FAILED)]
+    assert repository.claim_next_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_preclick_page_change_is_definite_failure() -> None:
+    repository = FakeSubmissionRepository()
+    worker = FakeWorker({1: PageChanged("name input missing")})
+
+    result = await _service(repository, worker).submit_canary(
+        ScanTarget(1, 1), review_batch_id=1
+    )
+
+    assert result.run.state is SubmissionState.STOPPED
+    assert repository.failures == [(1, False, TaskStatus.PAGE_CHANGED)]
+
+
+@pytest.mark.asyncio
+async def test_confirmed_batch_is_sequential_and_stops_on_first_error() -> None:
+    repository = FakeSubmissionRepository()
+    repository.run = replace(
+        repository.run, state=SubmissionState.AWAITING_CANARY_CONFIRMATION
+    )
+    worker = FakeWorker({3: SubmissionResult.FAILED_UPDATE_ACK})
+
+    result = await _service(repository, worker).confirm_and_continue(1, "马允杰")
+
+    assert worker.calls == [(2, "company-1"), (3, "company-1")]
+    assert repository.submitted == [2]
+    assert repository.failures == [(3, True, TaskStatus.SUBMISSION_FAILED)]
+    assert repository.claim_next_calls == 2
+    assert result.run.state is SubmissionState.STOPPED_UNCERTAIN
