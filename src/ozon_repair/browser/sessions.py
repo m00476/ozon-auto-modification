@@ -1,7 +1,16 @@
 """Persistent Chrome contexts isolated by local account ID."""
 
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
+
+from ozon_repair.browser.native_chrome import LaunchedChrome, NativeChromeLauncher
+
+SELLER_ROOT = "https://seller.ozon.ru/"
+
+
+class BrowserSessionError(RuntimeError):
+    """Raised when a native Chrome session cannot expose a usable context."""
 
 
 class DuplicateSessionError(RuntimeError):
@@ -16,12 +25,16 @@ class BrowserSessionManager:
         *,
         chromium: Any,
         profiles_dir: Path,
+        launcher: NativeChromeLauncher,
         timeout_ms: int = 30_000,
     ) -> None:
         self._chromium = chromium
         self._profiles_dir = profiles_dir
+        self._launcher = launcher
         self._timeout_ms = timeout_ms
         self._contexts: dict[int, Any] = {}
+        self._browsers: dict[int, Any] = {}
+        self._launched: dict[int, LaunchedChrome] = {}
         self._activating: set[int] = set()
         self._closing: set[int] = set()
 
@@ -46,17 +59,34 @@ class BrowserSessionManager:
         profile_dir = self.user_data_dir(account_id)
         profile_dir.mkdir(parents=True, exist_ok=True)
         self._activating.add(account_id)
+        launched = None
+        browser = None
         try:
-            context = await self._chromium.launch_persistent_context(
-                str(profile_dir),
-                channel="chrome",
-                headless=False,
+            launched = await self._launcher.launch(
+                profile_dir=profile_dir,
+                start_url=SELLER_ROOT,
+            )
+            browser = await self._chromium.connect_over_cdp(
+                launched.endpoint_url,
                 timeout=self._timeout_ms,
             )
+            if not browser.contexts:
+                raise BrowserSessionError(
+                    "Chrome did not expose a default browser context"
+                )
+            context = browser.contexts[0]
         except Exception:
+            if browser is not None:
+                with suppress(Exception):
+                    await browser.close()
+            if launched is not None:
+                with suppress(Exception):
+                    await launched.close()
             raise
         else:
             self._contexts[account_id] = context
+            self._browsers[account_id] = browser
+            self._launched[account_id] = launched
             return context
         finally:
             self._activating.discard(account_id)
@@ -66,10 +96,21 @@ class BrowserSessionManager:
         if context is None:
             return
         self._closing.add(account_id)
+        browser = self._browsers.get(account_id)
+        launched = self._launched.get(account_id)
         try:
-            await context.close()
+            if browser is not None:
+                try:
+                    await browser.close()
+                finally:
+                    if launched is not None:
+                        await launched.close()
+            elif launched is not None:
+                await launched.close()
         finally:
             self._contexts.pop(account_id, None)
+            self._browsers.pop(account_id, None)
+            self._launched.pop(account_id, None)
             self._closing.discard(account_id)
 
     async def close_all(self) -> None:
