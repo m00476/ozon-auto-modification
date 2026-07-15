@@ -80,16 +80,31 @@ class RepairWorker:
             raise ConcurrentEdit("product name changed before browser submission")
 
         await self._validate_static_candidate(name_input, new_name)
-        async with self._page.expect_response(
-            self._is_draft_update_response, timeout=45_000
-        ) as draft_event:
-            if not await self._replace_name(name_input, new_name):
-                await self._replace_name(name_input, current_name)
-                raise InvalidTitle("title input did not retain the exact candidate")
-            if not await name_input.evaluate("(element) => element.validity.valid"):
-                await self._replace_name(name_input, current_name)
-                raise InvalidTitle("title is invalid on the live edit page")
-        draft_response = await draft_event.value
+        try:
+            async with self._page.expect_response(
+                lambda response: self._is_candidate_draft_response(
+                    response, new_name
+                ),
+                timeout=45_000,
+            ) as draft_event:
+                if not await self._replace_name(name_input, new_name):
+                    await self._replace_name(name_input, current_name)
+                    raise InvalidTitle("title input did not retain the exact candidate")
+                if not await name_input.evaluate("(element) => element.validity.valid"):
+                    await self._replace_name(name_input, current_name)
+                    raise InvalidTitle("title is invalid on the live edit page")
+            draft_response = await draft_event.value
+        except InvalidTitle:
+            raise
+        except Exception as error:
+            try:
+                restored = await self._replace_name(name_input, current_name)
+            except Exception:
+                restored = False
+            suffix = "" if restored else "; original title could not be restored"
+            raise DraftSaveFailed(
+                f"candidate draft update was not observed{suffix}"
+            ) from error
         if not draft_response.ok:
             await self._replace_name(name_input, current_name)
             raise DraftSaveFailed(await self._draft_failure_message(draft_response))
@@ -212,6 +227,27 @@ class RepairWorker:
             "/api/draft_storage/update" in response.url
             and not 300 <= status < 400
         )
+
+    @classmethod
+    def _is_candidate_draft_response(cls, response: Any, candidate: str) -> bool:
+        if not cls._is_draft_update_response(response):
+            return False
+        try:
+            payload = response.request.post_data_json
+        except Exception:
+            return False
+        return cls._contains_exact_value(payload, candidate)
+
+    @classmethod
+    def _contains_exact_value(cls, payload: object, expected: str) -> bool:
+        if isinstance(payload, dict):
+            return any(
+                cls._contains_exact_value(value, expected)
+                for value in payload.values()
+            )
+        if isinstance(payload, list):
+            return any(cls._contains_exact_value(value, expected) for value in payload)
+        return payload == expected
 
     @staticmethod
     def _is_draft_response(response: Any) -> bool:

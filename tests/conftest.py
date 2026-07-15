@@ -330,6 +330,11 @@ def translation_deps() -> TranslationDeps:
     )
 
 
+class FakeRequest:
+    def __init__(self, payload: object | None = None) -> None:
+        self.post_data_json = payload
+
+
 class FakeResponse:
     def __init__(
         self,
@@ -338,11 +343,13 @@ class FakeResponse:
         *,
         ok: bool = True,
         status: int | None = None,
+        request_payload: object | None = None,
     ) -> None:
         self.url = url
         self._payload = payload
         self.ok = ok
         self.status = status if status is not None else (200 if ok else 400)
+        self.request = FakeRequest(request_payload)
 
     async def json(self) -> object:
         return self._payload
@@ -370,6 +377,8 @@ class FakeResponseExpectation:
         if self._kind == "draft_update" and self._page.rewrite_after_draft_ack_once:
             self._page.current_name = self._page.rewrite_after_draft_ack_once
             self._page.rewrite_after_draft_ack_once = None
+        if not self._future.done():
+            self._future.set_exception(TimeoutError("matching response was not observed"))
         return self._future
 
     def accept(self, response: FakeResponse) -> None:
@@ -470,6 +479,8 @@ class FakeEditPage:
         self.draft_update_payload: object = {}
         self.draft_update_status: int | None = None
         self.draft_update_redirect_status: int | None = None
+        self.draft_update_request_payload: object = {"name": "Новый заголовок"}
+        self.draft_update_prior_request_payloads: list[object] = []
         self.event_order: list[str] = []
         self.final_listener_count = 0
         self.submit_clicks = 0
@@ -507,6 +518,7 @@ class FakeEditPage:
             self.draft_update_payload,
             ok=self.draft_update_ok,
             status=self.draft_update_status,
+            request_payload={"name": "Новый заголовок"},
         )
         kind = "draft_update" if predicate(draft) else "final"
         if kind == "draft_update":
@@ -519,6 +531,14 @@ class FakeEditPage:
         return FakeResponseExpectation(self, predicate, kind=kind)
 
     def emit_draft_update(self) -> None:
+        for payload in self.draft_update_prior_request_payloads:
+            self.emit(
+                FakeResponse(
+                    "https://seller.test/api/draft_storage/update",
+                    {},
+                    request_payload=payload,
+                )
+            )
         if self.draft_update_redirect_status is not None:
             self.emit(
                 FakeResponse(
@@ -526,6 +546,7 @@ class FakeEditPage:
                     {},
                     ok=False,
                     status=self.draft_update_redirect_status,
+                    request_payload=self.draft_update_request_payload,
                 )
             )
         response = FakeResponse(
@@ -533,6 +554,7 @@ class FakeEditPage:
             self.draft_update_payload,
             ok=self.draft_update_ok,
             status=self.draft_update_status,
+            request_payload=self.draft_update_request_payload,
         )
         matched = any(
             expectation._kind == "draft_update"  # noqa: SLF001
