@@ -129,6 +129,39 @@ async def test_collector_rejects_conflicting_text_for_one_offer() -> None:
 
 
 @pytest.mark.asyncio
+async def test_collector_waits_for_ozon_to_replace_obfuscated_title() -> None:
+    page = FakePage(
+        snapshots=[
+            {"offer-1": rendered("妙快忱我扯我扶扼抗忘攸", "藏蚔饜璃")},
+            {"offer-1": rendered("Медицинская шина", "旅游配件")},
+        ]
+    )
+
+    result = await RenderedProductTextCollector(page).collect(["offer-1"])
+
+    assert result == {
+        "offer-1": RenderedProductText("Медицинская шина", "旅游配件")
+    }
+    assert page.scroll_steps == []
+    assert page.waits == [100]
+
+
+@pytest.mark.asyncio
+async def test_collector_fails_closed_when_title_stays_obfuscated() -> None:
+    page = FakePage(
+        snapshots=[{"offer-1": rendered("妙快忱我扯我扶扼抗忘攸", "藏蚔饜璃")}]
+    )
+
+    with pytest.raises(RenderedProductCollectionError, match="did not become Russian"):
+        await RenderedProductTextCollector(page, max_pending_rounds=1).collect(
+            ["offer-1"]
+        )
+
+    assert page.scroll_steps == []
+    assert page.waits == [100]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bad_text",
     [rendered("", "类目一"), rendered("Название", "")],
