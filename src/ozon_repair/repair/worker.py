@@ -19,6 +19,10 @@ class PageChanged(RuntimeError):
     """A required semantic edit control is not available on the page."""
 
 
+class DraftSaveFailed(PageChanged):
+    """Ozon did not persist the edited draft before final submission."""
+
+
 class SubmissionResult(StrEnum):
     """Submission acknowledgement, deliberately distinct from review success."""
 
@@ -76,12 +80,22 @@ class RepairWorker:
             raise ConcurrentEdit("product name changed before browser submission")
 
         await self._validate_static_candidate(name_input, new_name)
-        if not await self._replace_name(name_input, new_name):
+        async with self._page.expect_response(
+            self._is_draft_update_response, timeout=45_000
+        ) as draft_event:
+            if not await self._replace_name(name_input, new_name):
+                await self._replace_name(name_input, current_name)
+                raise InvalidTitle("title input did not retain the exact candidate")
+            if not await name_input.evaluate("(element) => element.validity.valid"):
+                await self._replace_name(name_input, current_name)
+                raise InvalidTitle("title is invalid on the live edit page")
+        draft_response = await draft_event.value
+        if not draft_response.ok:
             await self._replace_name(name_input, current_name)
-            raise InvalidTitle("title input did not retain the exact candidate")
-        if not await name_input.evaluate("(element) => element.validity.valid"):
+            raise DraftSaveFailed("Ozon draft update was not accepted")
+        if await name_input.input_value() != new_name:
             await self._replace_name(name_input, current_name)
-            raise InvalidTitle("title is invalid on the live edit page")
+            raise InvalidTitle("title changed after Ozon draft save")
         submit_button = await self._submit_button()
 
         async with self._page.expect_response(self._is_update_response) as update_event:
@@ -157,6 +171,10 @@ class RepairWorker:
     @staticmethod
     def _is_update_response(response: Any) -> bool:
         return "/api/v1/item/update" in response.url
+
+    @staticmethod
+    def _is_draft_update_response(response: Any) -> bool:
+        return "/api/draft_storage/update" in response.url
 
     @staticmethod
     def _is_draft_response(response: Any) -> bool:

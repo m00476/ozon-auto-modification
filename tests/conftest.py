@@ -341,11 +341,12 @@ class FakeResponse:
 
 
 class FakeResponseExpectation:
-    def __init__(self, page: "FakeEditPage", predicate) -> None:  # type: ignore[no-untyped-def]
+    def __init__(self, page: "FakeEditPage", predicate, *, kind: str) -> None:  # type: ignore[no-untyped-def]
         import asyncio
 
         self._page = page
         self._predicate = predicate
+        self._kind = kind
         self._future: asyncio.Future[FakeResponse] = asyncio.get_running_loop().create_future()
 
     async def __aenter__(self) -> "FakeResponseExpectation":
@@ -353,10 +354,14 @@ class FakeResponseExpectation:
         return self
 
     async def __aexit__(self, exc_type, exc, traceback) -> None:  # type: ignore[no-untyped-def]
+        self._page.expectations.remove(self)
         return None
 
     @property
     def value(self):  # type: ignore[no-untyped-def]
+        if self._kind == "draft_update" and self._page.rewrite_after_draft_ack_once:
+            self._page.current_name = self._page.rewrite_after_draft_ack_once
+            self._page.rewrite_after_draft_ack_once = None
         return self._future
 
     def accept(self, response: FakeResponse) -> None:
@@ -402,11 +407,15 @@ class FakeNameInput:
         elif key == "Tab" and self._page.rewrite_after_blur_once is not None:
             self._page.current_name = self._page.rewrite_after_blur_once
             self._page.rewrite_after_blur_once = None
+        if key == "Tab":
+            self._page.emit_draft_update()
 
     async def press_sequentially(self, value: str, *, delay: int) -> None:
         assert delay >= 0
         self._page.current_name += value
         self._page.name_fills.append(value)
+        if value != "Original":
+            self._page.event_order.append("title_input")
 
 
 class FakeSubmitButton:
@@ -420,6 +429,7 @@ class FakeSubmitButton:
     async def click(self) -> None:
         self._page.waiters_ready_before_click = len(self._page.expectations) == 2
         self._page.submit_clicks += 1
+        self._page.event_order.append("submit")
         self._page.emit(
             FakeResponse("https://seller.test/api/v1/item/update", self._page.update_response)
         )
@@ -447,6 +457,10 @@ class FakeEditPage:
         self.name_key_presses: list[str] = []
         self.name_selection_all = False
         self.rewrite_after_blur_once: str | None = None
+        self.rewrite_after_draft_ack_once: str | None = None
+        self.draft_update_ok = True
+        self.event_order: list[str] = []
+        self.final_listener_count = 0
         self.submit_clicks = 0
         self.waiters_ready_before_click = False
         self.visited_paths: list[str] = []
@@ -474,8 +488,33 @@ class FakeEditPage:
             raise RuntimeError("submit action unavailable")
         return FakeSubmitButton(self)
 
-    def expect_response(self, predicate) -> FakeResponseExpectation:  # type: ignore[no-untyped-def]
-        return FakeResponseExpectation(self, predicate)
+    def expect_response(  # type: ignore[no-untyped-def]
+        self, predicate, *, timeout: int | None = None
+    ) -> FakeResponseExpectation:
+        draft = FakeResponse(
+            "https://seller.test/api/draft_storage/update", {}, ok=self.draft_update_ok
+        )
+        kind = "draft_update" if predicate(draft) else "final"
+        if kind == "draft_update":
+            assert timeout == 45_000
+            self.event_order.append("draft_listener")
+        else:
+            self.final_listener_count += 1
+            if self.final_listener_count == 2:
+                self.event_order.append("final_listeners")
+        return FakeResponseExpectation(self, predicate, kind=kind)
+
+    def emit_draft_update(self) -> None:
+        response = FakeResponse(
+            "https://seller.test/api/draft_storage/update", {}, ok=self.draft_update_ok
+        )
+        matched = any(
+            expectation._kind == "draft_update"  # noqa: SLF001
+            for expectation in self.expectations
+        )
+        self.emit(response)
+        if matched:
+            self.event_order.append("draft_ack")
 
     def emit(self, response: FakeResponse) -> None:
         for expectation in self.expectations:

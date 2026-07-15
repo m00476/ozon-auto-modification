@@ -16,7 +16,11 @@ from ozon_repair.repair.worker import RepairWorker, SubmissionResult
 @contextmanager
 def local_edit_server() -> Iterator[tuple[str, dict[str, object]]]:
     app = FastAPI()
-    state: dict[str, object] = {"update_payload": None, "complete_calls": 0}
+    state: dict[str, object] = {
+        "draft_payload": None,
+        "update_payload": None,
+        "complete_calls": 0,
+    }
 
     @app.get("/app/products/{item_id}/edit/general-info", response_class=HTMLResponse)
     async def edit_page(item_id: str) -> str:
@@ -28,6 +32,11 @@ def local_edit_server() -> Iterator[tuple[str, dict[str, object]]]:
         <label for='attributes'>Attributes</label><input id='attributes' value='colour=blue'>
         <button id='submit'>发送进行审核</button>
         <script>
+        document.getElementById('name').addEventListener('change', async () => {
+          await fetch('/api/draft_storage/update', {
+            method: 'POST', headers: {'content-type': 'application/json'},
+            body: JSON.stringify({name: document.getElementById('name').value})});
+        });
         document.getElementById('submit').addEventListener('click', async () => {
           await fetch('/api/v1/item/update', {
             method: 'POST', headers: {'content-type': 'application/json'},
@@ -36,6 +45,11 @@ def local_edit_server() -> Iterator[tuple[str, dict[str, object]]]:
           await fetch('/api/draft_storage/complete', {method: 'POST'});
         });
         </script>"""
+
+    @app.post("/api/draft_storage/update")
+    async def draft_update(request: Request) -> dict[str, object]:
+        state["draft_payload"] = await request.json()
+        return {}
 
     @app.post("/api/v1/item/update")
     async def update(request: Request) -> list[dict[str, str]]:
@@ -90,6 +104,7 @@ async def test_local_edit_page_changes_only_name() -> None:
             assert await page.locator("#dimensions").input_value() == "10x20x30"
             assert await page.locator("#images").input_value() == "image-1,image-2"
             assert await page.locator("#attributes").input_value() == "colour=blue"
+            assert state["draft_payload"] == {"name": "Новый заголовок"}
             assert state["update_payload"] == {"item_id": "item-1", "name": "Новый заголовок"}
             assert state["complete_calls"] == 1
         await browser.close()

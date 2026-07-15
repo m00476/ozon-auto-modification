@@ -52,6 +52,41 @@ async def test_worker_replaces_controlled_title_with_keyboard(worker_deps) -> No
 
 
 @pytest.mark.asyncio
+async def test_worker_waits_for_draft_save_before_submit(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    result = await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert result is SubmissionResult.ACCEPTED
+    assert worker_deps.page.event_order == [
+        "draft_listener",
+        "title_input",
+        "draft_ack",
+        "final_listeners",
+        "submit",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_worker_refuses_failed_draft_save(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.draft_update_ok = False
+
+    with pytest.raises(PageChanged, match="draft update"):
+        await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert worker_deps.page.submit_clicks == 0
+
+
+@pytest.mark.asyncio
+async def test_worker_refuses_title_rewritten_after_draft_save(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.rewrite_after_draft_ack_once = "Old title suffix"
+
+    with pytest.raises(InvalidTitle, match="after Ozon draft save"):
+        await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert worker_deps.page.submit_clicks == 0
+    assert worker_deps.page.current_name == "Original"
+
+
+@pytest.mark.asyncio
 async def test_worker_refuses_value_rewritten_after_blur(worker_deps) -> None:  # type: ignore[no-untyped-def]
     worker_deps.page.rewrite_after_blur_once = "Old title suffix"
 
