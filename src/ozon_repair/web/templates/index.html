@@ -1,1 +1,79 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="csrf-token" content="{{ csrf_token }}"><title>Ozon 本地扫描控制台</title><link rel="stylesheet" href="/static/styles.css"></head><body><main><h1>Ozon 本地扫描控制台</h1><p>仅监听 127.0.0.1；正式修复已禁用。</p><section><h2>账号与店铺</h2><form id="account-form"><input name="account_code" placeholder="账号代码" required><input name="email_hint" placeholder="邮箱提示" required><button>创建账号</button></form><form id="shop-form"><input name="account_id" type="number" placeholder="账号 ID" required><input name="company_id" placeholder="公司 ID" required><input name="display_name" placeholder="店铺名称" required><button>创建店铺</button></form><button data-login="initialize">初始化登录</button><button data-login="reverify">重新验证</button></section><section><h2>运行控制</h2><label>扫描账号 <select id="scan-account" required><option value="">请选择账号</option></select></label><label>扫描店铺 <select id="scan-shop" required><option value="">请选择店铺</option></select></label><button data-control="scan">只读扫描（最多 100 个商品）</button><button data-control="simulate">模拟</button><button data-control="pause">暂停</button><button data-control="resume">继续</button><button data-control="stop">停止</button></section><section><h2>状态与历史</h2><button id="refresh">刷新统计和历史</button><pre id="output" aria-live="polite"></pre></section></main><script src="/static/app.js"></script></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <title>Ozon 本地扫描控制台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <main>
+    <h1>Ozon 本地扫描控制台</h1>
+    <p>仅监听 127.0.0.1；正式修复已禁用。</p>
+
+    <section>
+      <h2>账号与店铺</h2>
+      <form id="account-form">
+        <input name="account_code" placeholder="账号代码" required>
+        <input name="email_hint" placeholder="邮箱提示" required>
+        <button>创建账号</button>
+      </form>
+      <form id="shop-form">
+        <input name="account_id" type="number" placeholder="账号 ID" required>
+        <input name="company_id" placeholder="公司 ID" required>
+        <input name="display_name" placeholder="店铺名称" required>
+        <button>创建店铺</button>
+      </form>
+      <button data-login="initialize">初始化登录</button>
+      <button data-login="reverify">重新验证</button>
+    </section>
+
+    <section>
+      <h2>运行控制</h2>
+      <div class="target-controls">
+        <label>扫描账号
+          <select id="scan-account" required><option value="">请选择账号</option></select>
+        </label>
+        <label>扫描店铺
+          <select id="scan-shop" required><option value="">请选择店铺</option></select>
+        </label>
+      </div>
+      <div class="action-controls">
+        <button data-control="scan">只读扫描（最多 100 个商品）</button>
+        <button data-control="candidates">生成候选标题</button>
+        <button data-control="simulate">模拟</button>
+        <button data-control="pause">暂停</button>
+        <button data-control="resume">继续</button>
+        <button data-control="stop">停止</button>
+      </div>
+    </section>
+
+    <section class="candidate-preview" aria-labelledby="candidate-preview-title">
+      <div class="section-heading">
+        <h2 id="candidate-preview-title">候选标题预览</h2>
+        <strong class="warning-strip" role="status">尚未批准提交</strong>
+      </div>
+      <div class="preview-block">
+        <h3>候选分组预览</h3>
+        <div id="candidate-summary" class="preview-region" aria-live="polite">
+          <p class="empty-state">请选择账号和店铺后生成候选标题。</p>
+        </div>
+      </div>
+      <div class="preview-block">
+        <h3>商品明细预览</h3>
+        <div id="candidate-tasks" class="preview-region" aria-live="polite">
+          <p class="empty-state">暂无候选商品明细。</p>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>状态与历史</h2>
+      <button id="refresh">刷新统计和历史</button>
+      <pre id="output" aria-live="polite"></pre>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>
