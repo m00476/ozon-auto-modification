@@ -67,9 +67,20 @@ async def test_worker_waits_for_draft_save_before_submit(worker_deps) -> None:  
 
 
 @pytest.mark.asyncio
+async def test_worker_ignores_redirect_before_successful_draft_save(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.draft_update_redirect_status = 307
+
+    result = await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert result is SubmissionResult.ACCEPTED
+    assert worker_deps.page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
 async def test_worker_refuses_failed_draft_save(worker_deps) -> None:  # type: ignore[no-untyped-def]
     worker_deps.page.draft_update_ok = False
     worker_deps.page.draft_update_status = 400
+    worker_deps.page.draft_update_redirect_status = 307
     worker_deps.page.draft_update_payload = {
         "code": "invalid_title",
         "message": "title violates category rule",

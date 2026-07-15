@@ -469,6 +469,7 @@ class FakeEditPage:
         self.draft_update_ok = True
         self.draft_update_payload: object = {}
         self.draft_update_status: int | None = None
+        self.draft_update_redirect_status: int | None = None
         self.event_order: list[str] = []
         self.final_listener_count = 0
         self.submit_clicks = 0
@@ -518,6 +519,15 @@ class FakeEditPage:
         return FakeResponseExpectation(self, predicate, kind=kind)
 
     def emit_draft_update(self) -> None:
+        if self.draft_update_redirect_status is not None:
+            self.emit(
+                FakeResponse(
+                    "https://seller.test/api/draft_storage/update",
+                    {},
+                    ok=False,
+                    status=self.draft_update_redirect_status,
+                )
+            )
         response = FakeResponse(
             "https://seller.test/api/draft_storage/update",
             self.draft_update_payload,

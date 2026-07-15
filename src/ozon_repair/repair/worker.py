@@ -207,7 +207,11 @@ class RepairWorker:
 
     @staticmethod
     def _is_draft_update_response(response: Any) -> bool:
-        return "/api/draft_storage/update" in response.url
+        status = getattr(response, "status", 200)
+        return (
+            "/api/draft_storage/update" in response.url
+            and not 300 <= status < 400
+        )
 
     @staticmethod
     def _is_draft_response(response: Any) -> bool:
