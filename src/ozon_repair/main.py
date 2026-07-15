@@ -17,6 +17,7 @@ from playwright.async_api import async_playwright
 from pydantic import BaseModel, Field
 
 from ozon_repair.browser.company_observer import CompanyObservationFailed
+from ozon_repair.browser.native_chrome import NativeChromeLauncher
 from ozon_repair.browser.sessions import BrowserSessionManager
 from ozon_repair.browser.shop_context import CompanyMismatch
 from ozon_repair.config import AppSettings
@@ -139,7 +140,9 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         if dependencies is production:
             playwright = await async_playwright().start()
             sessions = BrowserSessionManager(
-                chromium=playwright.chromium, profiles_dir=settings.data_dir / "profiles"
+                chromium=playwright.chromium,
+                profiles_dir=settings.data_dir / "profiles",
+                launcher=NativeChromeLauncher(),
             )
             if isinstance(dependencies.login, LocalLoginService):
                 dependencies.login.sessions = sessions
