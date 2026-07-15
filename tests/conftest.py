@@ -331,10 +331,18 @@ def translation_deps() -> TranslationDeps:
 
 
 class FakeResponse:
-    def __init__(self, url: str, payload: object, *, ok: bool = True) -> None:
+    def __init__(
+        self,
+        url: str,
+        payload: object,
+        *,
+        ok: bool = True,
+        status: int | None = None,
+    ) -> None:
         self.url = url
         self._payload = payload
         self.ok = ok
+        self.status = status if status is not None else (200 if ok else 400)
 
     async def json(self) -> object:
         return self._payload
@@ -459,6 +467,8 @@ class FakeEditPage:
         self.rewrite_after_blur_once: str | None = None
         self.rewrite_after_draft_ack_once: str | None = None
         self.draft_update_ok = True
+        self.draft_update_payload: object = {}
+        self.draft_update_status: int | None = None
         self.event_order: list[str] = []
         self.final_listener_count = 0
         self.submit_clicks = 0
@@ -492,7 +502,10 @@ class FakeEditPage:
         self, predicate, *, timeout: int | None = None
     ) -> FakeResponseExpectation:
         draft = FakeResponse(
-            "https://seller.test/api/draft_storage/update", {}, ok=self.draft_update_ok
+            "https://seller.test/api/draft_storage/update",
+            self.draft_update_payload,
+            ok=self.draft_update_ok,
+            status=self.draft_update_status,
         )
         kind = "draft_update" if predicate(draft) else "final"
         if kind == "draft_update":
@@ -506,7 +519,10 @@ class FakeEditPage:
 
     def emit_draft_update(self) -> None:
         response = FakeResponse(
-            "https://seller.test/api/draft_storage/update", {}, ok=self.draft_update_ok
+            "https://seller.test/api/draft_storage/update",
+            self.draft_update_payload,
+            ok=self.draft_update_ok,
+            status=self.draft_update_status,
         )
         matched = any(
             expectation._kind == "draft_update"  # noqa: SLF001

@@ -92,7 +92,7 @@ class RepairWorker:
         draft_response = await draft_event.value
         if not draft_response.ok:
             await self._replace_name(name_input, current_name)
-            raise DraftSaveFailed("Ozon draft update was not accepted")
+            raise DraftSaveFailed(await self._draft_failure_message(draft_response))
         if await name_input.input_value() != new_name:
             await self._replace_name(name_input, current_name)
             raise InvalidTitle("title changed after Ozon draft save")
@@ -167,6 +167,39 @@ class RepairWorker:
             await self._screenshots.capture(self._page, reason)
         if self._diagnostics is not None:
             await self._diagnostics.record(self._page, reason)
+
+    @classmethod
+    async def _draft_failure_message(cls, response: Any) -> str:
+        details = [f"status={getattr(response, 'status', 'unknown')}"]
+        try:
+            payload = await response.json()
+        except Exception:
+            payload = None
+        details.extend(cls._safe_error_fields(payload))
+        return f"Ozon draft update was not accepted ({'; '.join(details)})"
+
+    @classmethod
+    def _safe_error_fields(cls, payload: object) -> list[str]:
+        allowed = {"code", "message", "error", "reason"}
+        results: list[str] = []
+
+        def visit(value: object) -> None:
+            if len(results) >= 4:
+                return
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if isinstance(item, (dict, list)):
+                        visit(item)
+                    elif str(key).lower() in allowed and item is not None:
+                        cleaned = re.sub(r"\s+", " ", str(item)).strip()[:240]
+                        if cleaned:
+                            results.append(f"{str(key).lower()}={cleaned}")
+            elif isinstance(value, list):
+                for item in value:
+                    visit(item)
+
+        visit(payload)
+        return results
 
     @staticmethod
     def _is_update_response(response: Any) -> bool:
