@@ -257,6 +257,8 @@ class SubmissionRepository:
         error_type: str,
         error_message: str,
         task_status: TaskStatus = TaskStatus.SUBMISSION_FAILED,
+        update_ack: bool | None = None,
+        draft_ack: bool | None = None,
     ) -> SubmissionRun:
         if task_status not in {TaskStatus.PAGE_CHANGED, TaskStatus.SUBMISSION_FAILED}:
             raise ValueError("unsupported submission failure task status")
@@ -279,10 +281,13 @@ class SubmissionRepository:
                 )
                 cursor = connection.execute(
                     """UPDATE submission_run_items
-                       SET state=?, finished_at=?, error_type=?, error_message=?
+                       SET state=?, update_ack=?, draft_ack=?, finished_at=?,
+                           error_type=?, error_message=?
                        WHERE run_id=? AND task_id=? AND state=?""",
                     (
                         item_state,
+                        update_ack,
+                        draft_ack,
                         now,
                         error_type,
                         error_message,

@@ -95,10 +95,14 @@ class FakeSubmissionRepository:
         error_type: str,
         error_message: str,
         task_status: TaskStatus = TaskStatus.SUBMISSION_FAILED,
+        update_ack: bool | None = None,
+        draft_ack: bool | None = None,
     ) -> SubmissionRun:
         assert run_id == 1
         assert error_type
         assert error_message
+        if error_type == "IncompleteAcknowledgement":
+            assert update_ack is not None
         self.failures.append((task_id, uncertain, task_status))
         self.run = replace(
             self.run,

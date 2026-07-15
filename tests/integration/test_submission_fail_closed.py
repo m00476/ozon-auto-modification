@@ -145,6 +145,8 @@ async def test_real_repository_stops_before_third_item_after_failed_ack(tmp_path
 
     assert stopped.run.state is SubmissionState.STOPPED_UNCERTAIN
     assert worker.item_ids == ["item-1", "item-2"]
+    assert stopped.items[1].update_ack is False
+    assert stopped.items[1].draft_ack is None
     assert _counts(factory) == (
         {"ready": 1, "submission_failed": 1, "submitted": 1},
         [(1, 1), (2, 1), (3, 0)],

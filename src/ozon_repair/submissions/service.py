@@ -99,11 +99,23 @@ class SubmissionService:
             if result is SubmissionResult.ACCEPTED:
                 self._repository.record_submitted(run_id, item.task_id)
             else:
+                update_ack = (
+                    False
+                    if result is SubmissionResult.FAILED_UPDATE_ACK
+                    else True
+                )
+                draft_ack = (
+                    False
+                    if result is SubmissionResult.FAILED_DRAFT_ACK
+                    else None
+                )
                 self._repository.record_failure(
                     run_id,
                     item.task_id,
                     uncertain=True,
                     error_type="IncompleteAcknowledgement",
                     error_message=result.value,
+                    update_ack=update_ack,
+                    draft_ack=draft_ack,
                 )
         return self._repository.get(run_id)
