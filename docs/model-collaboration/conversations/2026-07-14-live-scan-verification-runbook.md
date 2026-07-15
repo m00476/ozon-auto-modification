@@ -53,7 +53,7 @@ list-by-filter|item/update|draft_storage/complete|repair|submit
 4. 等待返回扫描摘要：店铺显示名、`products_seen`、`errors_seen`、`tasks_created`。
 5. Network 中自动化自身最多出现一次 `POST /api/v1/products/list-by-filter`。
 6. Network 中 `item/update`、`draft_storage/complete`、repair 和 submit 必须全部为 0 次。
-7. 系统以 API 返回的 item ID、货号和错误内容为准，并以页面实际渲染文字补充俄文标题与中文类目；虚拟列表采用 200 像素步长的有界滚动读取。
+7. 系统以 API 返回的 item ID、货号和错误内容为准，并以页面实际渲染文字补充俄文标题与中文类目；虚拟列表采用 200 像素步长的有界滚动读取。新渲染行可能短暂显示 Ozon 混淆码，采集器必须原地等待标题出现西里尔字母后才接收，超时则整批失败。
 8. 页面渲染货号集合必须与本页 API 货号集合完全一致。缺少、重复或多出任一货号时，必须在写入本地错误和任务前失败关闭。
 9. 若需要重新登录、店铺公司不一致、请求观察失败、429、5xx、超时或渲染货号不完整，停止本次联调，不尝试绕过保护。
 
