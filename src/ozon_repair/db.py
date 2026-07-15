@@ -181,3 +181,100 @@ def migrate(connection: sqlite3.Connection) -> None:
         except Exception:
             connection.rollback()
             raise
+        version = 3
+    if version < 4:
+        connection.execute("PRAGMA foreign_keys=OFF")
+        try:
+            connection.executescript(
+                """
+                BEGIN;
+                CREATE TABLE submission_runs_v4 (
+                    id INTEGER PRIMARY KEY,
+                    review_batch_id INTEGER NOT NULL
+                        REFERENCES candidate_review_batches(id),
+                    account_id INTEGER NOT NULL REFERENCES accounts(id),
+                    shop_id INTEGER NOT NULL REFERENCES shops(id),
+                    candidate_digest TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN (
+                        'canary_running', 'awaiting_canary_confirmation',
+                        'running', 'stop_requested', 'completed', 'stopped',
+                        'stopped_uncertain'
+                    )),
+                    canary_task_id INTEGER REFERENCES repair_tasks(id),
+                    stop_requested INTEGER NOT NULL DEFAULT 0
+                        CHECK(stop_requested IN (0, 1)),
+                    confirmed_by TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    canary_confirmed_at TEXT,
+                    completed_at TEXT,
+                    last_error_type TEXT,
+                    last_error_message TEXT
+                );
+                CREATE TABLE submission_run_items_v4 (
+                    run_id INTEGER NOT NULL
+                        REFERENCES submission_runs_v4(id) ON DELETE CASCADE,
+                    task_id INTEGER NOT NULL REFERENCES repair_tasks(id),
+                    position INTEGER NOT NULL CHECK(position > 0),
+                    item_id TEXT NOT NULL,
+                    offer_id TEXT NOT NULL,
+                    original_name TEXT NOT NULL,
+                    proposed_name TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN (
+                        'pending', 'processing', 'submitted', 'failed', 'uncertain'
+                    )),
+                    update_ack INTEGER CHECK(update_ack IN (0, 1)),
+                    draft_ack INTEGER CHECK(draft_ack IN (0, 1)),
+                    started_at TEXT,
+                    finished_at TEXT,
+                    error_type TEXT,
+                    error_message TEXT,
+                    PRIMARY KEY(run_id, task_id),
+                    UNIQUE(run_id, position)
+                );
+                INSERT INTO submission_runs_v4
+                    (id, review_batch_id, account_id, shop_id, candidate_digest,
+                     state, canary_task_id, stop_requested, confirmed_by,
+                     created_at, updated_at, canary_confirmed_at, completed_at,
+                     last_error_type, last_error_message)
+                SELECT id, review_batch_id, account_id, shop_id, candidate_digest,
+                       state, canary_task_id, stop_requested, confirmed_by,
+                       created_at, updated_at, canary_confirmed_at, completed_at,
+                       last_error_type, last_error_message
+                FROM submission_runs;
+                INSERT INTO submission_run_items_v4
+                    (run_id, task_id, position, item_id, offer_id, original_name,
+                     proposed_name, state, update_ack, draft_ack, started_at,
+                     finished_at, error_type, error_message)
+                SELECT run_id, task_id, position, item_id, offer_id, original_name,
+                       proposed_name, state, update_ack, draft_ack, started_at,
+                       finished_at, error_type, error_message
+                FROM submission_run_items;
+                DROP TABLE submission_run_items;
+                DROP TABLE submission_runs;
+                ALTER TABLE submission_runs_v4 RENAME TO submission_runs;
+                ALTER TABLE submission_run_items_v4 RENAME TO submission_run_items;
+                CREATE UNIQUE INDEX submission_runs_active_shop_idx
+                    ON submission_runs(shop_id)
+                    WHERE state IN (
+                        'canary_running', 'awaiting_canary_confirmation',
+                        'running', 'stop_requested'
+                    );
+                CREATE INDEX submission_runs_review_batch_idx
+                    ON submission_runs(review_batch_id, id);
+                CREATE INDEX submission_run_items_state_idx
+                    ON submission_run_items(run_id, state, position);
+                """
+            )
+            violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise sqlite3.IntegrityError(
+                    f"submission migration has foreign-key violations: {violations!r}"
+                )
+            connection.execute("PRAGMA user_version=4")
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.execute("PRAGMA foreign_keys=ON")
