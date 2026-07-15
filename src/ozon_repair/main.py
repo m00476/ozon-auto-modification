@@ -11,11 +11,12 @@ from typing import Literal
 
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import Path as ApiPath
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from playwright.async_api import async_playwright
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PositiveInt
 
 from ozon_repair.browser.company_observer import CompanyObservationFailed
 from ozon_repair.browser.native_chrome import NativeChromeLauncher
@@ -32,7 +33,12 @@ from ozon_repair.orchestration.scheduler import RunScheduler
 from ozon_repair.ozon.transport import RateLimited, ServerUnavailable
 from ozon_repair.repositories.accounts import AccountRepository
 from ozon_repair.repositories.candidates import CandidateRepository
+from ozon_repair.repositories.reviews import CandidateReviewRepository
 from ozon_repair.repositories.translations import VocabularyConflict
+from ozon_repair.reviews.service import (
+    CandidateReviewConflict,
+    CandidateReviewService,
+)
 from ozon_repair.security.redaction import RedactingFilter, Redactor
 from ozon_repair.web.services import (
     AccountService,
@@ -46,6 +52,7 @@ from ozon_repair.web.services import (
     LoginRequiredForScan,
     LoginService,
     QueryService,
+    ReviewService,
     ScanControlService,
     ScanTargetRejected,
 )
@@ -74,6 +81,17 @@ class CandidateRequest(BaseModel):
     shop_id: int = Field(ge=1)
 
 
+class ReviewTargetRequest(BaseModel):
+    account_id: int = Field(ge=1)
+    shop_id: int = Field(ge=1)
+
+
+class ReviewApprovalRequest(ReviewTargetRequest):
+    reviewer_name: str = Field(min_length=1, max_length=128)
+    confirmed_sample_ids: list[PositiveInt]
+    confirmed: bool
+
+
 @dataclass(frozen=True)
 class AppDependencies:
     accounts: AccountService | None = None
@@ -82,6 +100,7 @@ class AppDependencies:
     query: QueryService | None = None
     known_secrets: tuple[str, ...] = ()
     candidates: CandidateService | None = None
+    reviews: ReviewService | None = None
 
 
 def build_production_dependencies(settings: AppSettings) -> AppDependencies:
@@ -95,6 +114,7 @@ def build_production_dependencies(settings: AppSettings) -> AppDependencies:
         control=LocalScanControlService(repository=AccountRepository(factory), factory=factory),
         query=LocalQueryService(factory, settings.schedule_time),
         candidates=CandidateGenerationService(CandidateRepository(factory)),
+        reviews=CandidateReviewService(CandidateReviewRepository(factory)),
     )
 
 
@@ -107,12 +127,13 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         dependencies = production
     else:
         dependencies = AppDependencies(
-            dependencies.accounts or production.accounts,
-            dependencies.login or production.login,
-            dependencies.control or production.control,
-            dependencies.query or production.query,
-            dependencies.known_secrets,
-            dependencies.candidates or production.candidates,
+            accounts=dependencies.accounts or production.accounts,
+            login=dependencies.login or production.login,
+            control=dependencies.control or production.control,
+            query=dependencies.query or production.query,
+            known_secrets=dependencies.known_secrets,
+            candidates=dependencies.candidates or production.candidates,
+            reviews=dependencies.reviews or production.reviews,
         )
     redactor = Redactor(dependencies.known_secrets)
     logger = logging.getLogger("ozon_repair.web")
@@ -211,6 +232,7 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     @app.exception_handler(CompanyObservationFailed)
     @app.exception_handler(CompanyMismatch)
     @app.exception_handler(CandidateGenerationConflict)
+    @app.exception_handler(CandidateReviewConflict)
     @app.exception_handler(VocabularyConflict)
     async def safe_runtime_error(_: Request, exc: Exception):
         logger.error("runtime error: %s", exc)
@@ -281,6 +303,60 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         try:
             result = dependencies.candidates.generate(  # type: ignore[union-attr]
                 ScanTarget(payload.account_id, payload.shop_id)
+            )
+        except Exception as exc:
+            if isinstance(query, LocalQueryService):
+                query.finish_run(
+                    run_id,  # type: ignore[arg-type]
+                    "failed",
+                    str(redactor.redact(str(exc))),
+                )
+            raise
+        else:
+            if isinstance(query, LocalQueryService):
+                query.finish_run(run_id, "succeeded")  # type: ignore[arg-type]
+            return asdict(result)
+
+    @app.post("/api/candidate-reviews/prepare")
+    async def prepare_candidate_review(
+        payload: ReviewTargetRequest,
+        x_csrf_token: str = Header(default=""),
+    ):
+        result = dependencies.reviews.prepare(  # type: ignore[union-attr]
+            ScanTarget(payload.account_id, payload.shop_id)
+        )
+        return asdict(result)
+
+    @app.get("/api/candidate-reviews/{batch_id}")
+    async def get_candidate_review(
+        batch_id: int = ApiPath(ge=1),
+        account_id: int = Query(ge=1),
+        shop_id: int = Query(ge=1),
+    ):
+        result = dependencies.reviews.get(  # type: ignore[union-attr]
+            ScanTarget(account_id, shop_id), batch_id
+        )
+        return asdict(result)
+
+    @app.post("/api/candidate-reviews/{batch_id}/approve")
+    async def approve_candidate_review(
+        payload: ReviewApprovalRequest,
+        batch_id: int = ApiPath(ge=1),
+        x_csrf_token: str = Header(default=""),
+    ):
+        query = dependencies.query
+        run_id = (
+            query.begin_run("candidate_review_approval")
+            if isinstance(query, LocalQueryService)
+            else None
+        )
+        try:
+            result = dependencies.reviews.approve(  # type: ignore[union-attr]
+                ScanTarget(payload.account_id, payload.shop_id),
+                batch_id,
+                payload.reviewer_name,
+                tuple(payload.confirmed_sample_ids),
+                payload.confirmed,
             )
         except Exception as exc:
             if isinstance(query, LocalQueryService):

@@ -29,6 +29,7 @@ from ozon_repair.ozon.transport import (
 from ozon_repair.repositories.accounts import AccountRepository
 from ozon_repair.repositories.errors import ProductErrorRepository
 from ozon_repair.repositories.tasks import TaskRepository
+from ozon_repair.reviews.service import ApprovedReview, PreparedReview
 
 SELLER_LOGIN_PAGE = "https://seller.ozon.ru/app/products/?filter=validation_state_fail"
 
@@ -75,6 +76,19 @@ class ScanControlService(Protocol):
 class CandidateService(Protocol):
     def generate(self, target: ScanTarget) -> CandidateGenerationResult: ...
     def preview(self, target: ScanTarget) -> dict[str, object]: ...
+
+
+class ReviewService(Protocol):
+    def prepare(self, target: ScanTarget) -> PreparedReview: ...
+    def get(self, target: ScanTarget, batch_id: int) -> PreparedReview: ...
+    def approve(
+        self,
+        target: ScanTarget,
+        batch_id: int,
+        reviewer_name: str,
+        confirmed_sample_ids: tuple[int, ...],
+        confirmed: bool,
+    ) -> ApprovedReview: ...
 
 
 class QueryService(Protocol):
