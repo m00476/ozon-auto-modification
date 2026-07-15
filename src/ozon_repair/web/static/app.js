@@ -4,6 +4,8 @@ const accountSelect=document.querySelector('#scan-account');
 const shopSelect=document.querySelector('#scan-shop');
 const candidateSummary=document.querySelector('#candidate-summary');
 const candidateTasks=document.querySelector('#candidate-tasks');
+let candidateGeneration=0;
+let candidateRequestsInFlight=0;
 
 async function api(path,method='GET',body){
   const r=await fetch(path,{method,headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:body?JSON.stringify(body):undefined});
@@ -42,6 +44,22 @@ function emptyState(container,message){
   empty.className='empty-state';
   empty.textContent=message;
   container.replaceChildren(empty);
+}
+
+function clearCandidatePreview(message='候选预览已清除，请重新生成。'){
+  emptyState(candidateSummary,message);
+  emptyState(candidateTasks,message);
+}
+
+function invalidateCandidatePreview(message){
+  candidateGeneration+=1;
+  clearCandidatePreview(message);
+}
+
+function candidateTargetIsCurrent(generation,accountId,shopId){
+  return candidateGeneration===generation
+    &&Number(accountSelect.value)===accountId
+    &&Number(shopSelect.value)===shopId;
 }
 
 function table(columns,rows,statusKey){
@@ -118,7 +136,11 @@ async function loadAccounts(){
   accounts.forEach(account=>accountSelect.append(option(account.account_code,account.id)));
 }
 
-accountSelect.onchange=loadShops;
+accountSelect.onchange=()=>{
+  invalidateCandidatePreview('账号已切换，候选预览已清除。');
+  loadShops();
+};
+shopSelect.onchange=()=>invalidateCandidatePreview('店铺已切换，候选预览已清除。');
 loadAccounts();
 
 document.querySelectorAll('[data-control]').forEach(b=>b.onclick=async()=>{
@@ -126,17 +148,29 @@ document.querySelectorAll('[data-control]').forEach(b=>b.onclick=async()=>{
     const target=selectedTarget();
     if(!target)return;
     const {accountId,shopId}=target;
+    const generation=b.dataset.control==='candidates'?++candidateGeneration:null;
+    if(generation!==null){
+      clearCandidatePreview('正在生成候选标题…');
+      candidateRequestsInFlight+=1;
+    }
     b.disabled=true;
     try{
       if(b.dataset.control==='scan'){
         await api('/api/control/scan','POST',{mode:'scan',account_id:accountId,shop_id:shopId});
       }else{
         await api('/api/control/candidates','POST',{mode:'candidate',account_id:accountId,shop_id:shopId});
+        if(!candidateTargetIsCurrent(generation,accountId,shopId))return;
         const preview=await api('/api/candidates?account_id='+encodeURIComponent(accountId)+'&shop_id='+encodeURIComponent(shopId));
+        if(!candidateTargetIsCurrent(generation,accountId,shopId))return;
         renderCandidates(preview);
       }
     }finally{
-      b.disabled=false;
+      if(generation!==null){
+        candidateRequestsInFlight-=1;
+        b.disabled=candidateRequestsInFlight>0;
+      }else{
+        b.disabled=false;
+      }
     }
     return;
   }

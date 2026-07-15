@@ -22,8 +22,12 @@ MALICIOUS = (
 class LocalApi:
     candidate_post_status: int = 200
     candidate_get_status: int = 200
+    defer_candidate_post: bool = False
+    defer_candidate_get: bool = False
     requests: list[dict[str, Any]] = field(default_factory=list)
     outside_requests: list[str] = field(default_factory=list)
+    pending_candidate_posts: list[Route] = field(default_factory=list)
+    pending_candidate_gets: list[Route] = field(default_factory=list)
 
     def handle(self, route: Route) -> None:
         request = route.request
@@ -55,42 +59,33 @@ class LocalApi:
                 body=STYLES_CSS.read_text(encoding="utf-8"),
             )
         elif parsed.path == "/api/accounts" and request.method == "GET":
-            self._json(route, [{"id": 1, "account_code": "account-1"}])
+            self._json(
+                route,
+                [
+                    {"id": 1, "account_code": "account-1"},
+                    {"id": 2, "account_code": "account-2"},
+                ],
+            )
         elif parsed.path == "/api/accounts/1/shops":
-            self._json(route, [{"id": 1, "display_name": "shop-1"}])
+            self._json(
+                route,
+                [
+                    {"id": 1, "display_name": "shop-1"},
+                    {"id": 2, "display_name": "shop-2"},
+                ],
+            )
+        elif parsed.path == "/api/accounts/2/shops":
+            self._json(route, [{"id": 3, "display_name": "shop-3"}])
         elif parsed.path == "/api/control/candidates":
-            self._json(
-                route,
-                {"tasks": 1} if self.candidate_post_status == 200 else {"error": "POST failed"},
-                self.candidate_post_status,
-            )
+            if self.defer_candidate_post:
+                self.pending_candidate_posts.append(route)
+            else:
+                self.fulfill_candidate_post(route)
         elif parsed.path == "/api/candidates":
-            preview = {
-                "notice": "尚未批准提交",
-                "vocabulary_version": MALICIOUS,
-                "summary": [
-                    {
-                        "chinese_category": MALICIOUS,
-                        "proposed_name": "Предложенное название",
-                        "task_count": 1,
-                    }
-                ],
-                "tasks": [
-                    {
-                        "task_id": 41,
-                        "item_id": "item-9",
-                        "current_name": "Current title",
-                        "chinese_category": MALICIOUS,
-                        "proposed_name": "Предложенное название",
-                        "status": "awaiting_translation",
-                    }
-                ],
-            }
-            self._json(
-                route,
-                preview if self.candidate_get_status == 200 else {"error": "GET failed"},
-                self.candidate_get_status,
-            )
+            if self.defer_candidate_get:
+                self.pending_candidate_gets.append(route)
+            else:
+                self.fulfill_candidate_get(route)
         elif parsed.path == "/api/control/scan":
             self._json(route, {"result": "scanned"})
         elif parsed.path in {
@@ -114,6 +109,43 @@ class LocalApi:
     def api_requests(self, path: str) -> list[dict[str, Any]]:
         return [request for request in self.requests if request["path"].startswith(path)]
 
+    def fulfill_candidate_post(self, route: Route | None = None) -> None:
+        pending = route or self.pending_candidate_posts.pop(0)
+        self._json(
+            pending,
+            {"tasks": 1} if self.candidate_post_status == 200 else {"error": "POST failed"},
+            self.candidate_post_status,
+        )
+
+    def fulfill_candidate_get(self, route: Route | None = None) -> None:
+        pending = route or self.pending_candidate_gets.pop(0)
+        preview = {
+            "notice": "尚未批准提交",
+            "vocabulary_version": MALICIOUS,
+            "summary": [
+                {
+                    "chinese_category": MALICIOUS,
+                    "proposed_name": "Предложенное название",
+                    "task_count": 1,
+                }
+            ],
+            "tasks": [
+                {
+                    "task_id": 41,
+                    "item_id": "item-9",
+                    "current_name": "Current title",
+                    "chinese_category": MALICIOUS,
+                    "proposed_name": "Предложенное название",
+                    "status": "awaiting_translation",
+                }
+            ],
+        }
+        self._json(
+            pending,
+            preview if self.candidate_get_status == 200 else {"error": "GET failed"},
+            self.candidate_get_status,
+        )
+
 
 @pytest.fixture(scope="module")
 def browser() -> Iterator[Browser]:
@@ -133,7 +165,7 @@ def open_ui(browser: Browser) -> Iterator[Callable[[LocalApi], Page]]:
         page = context.new_page()
         page.route("**/*", api.handle)
         page.goto("http://local.test/")
-        expect(page.locator("#scan-account option")).to_have_count(2)
+        expect(page.locator("#scan-account option")).to_have_count(3)
         return page
 
     yield open_page
@@ -143,7 +175,7 @@ def open_ui(browser: Browser) -> Iterator[Callable[[LocalApi], Page]]:
 
 def select_target(page: Page) -> None:
     page.locator("#scan-account").select_option("1")
-    expect(page.locator("#scan-shop option")).to_have_count(2)
+    expect(page.locator("#scan-shop option")).to_have_count(3)
     page.locator("#scan-shop").select_option("1")
 
 
@@ -229,6 +261,122 @@ def test_candidate_errors_restore_button_and_post_failure_stops_preview(
     expect(page.locator('[data-control="candidates"]')).to_be_enabled()
     assert len(api.api_requests("/api/candidates")) == expected_preview_requests
     assert api.outside_requests == []
+
+
+def test_switching_target_clears_rendered_candidate_preview(
+    open_ui: Callable[[LocalApi], Page],
+) -> None:
+    api = LocalApi()
+    page = open_ui(api)
+    select_target(page)
+    page.locator('[data-control="candidates"]').click()
+    expect(page.locator("#candidate-tasks tbody tr")).to_have_count(1)
+
+    page.locator("#scan-shop").select_option("2")
+
+    expect(page.locator("#candidate-summary tbody tr")).to_have_count(0)
+    expect(page.locator("#candidate-tasks tbody tr")).to_have_count(0)
+    expect(page.locator("#candidate-summary")).not_to_contain_text(MALICIOUS)
+    expect(page.locator("#candidate-tasks")).not_to_contain_text("item-9")
+
+
+def test_switch_during_candidate_post_never_requests_or_renders_stale_preview(
+    open_ui: Callable[[LocalApi], Page],
+) -> None:
+    api = LocalApi(defer_candidate_post=True)
+    page = open_ui(api)
+    select_target(page)
+
+    with page.expect_request("**/api/control/candidates"):
+        page.locator('[data-control="candidates"]').click()
+    expect(page.locator('[data-control="candidates"]')).to_be_disabled()
+    assert len(api.pending_candidate_posts) == 1
+
+    page.locator("#scan-shop").select_option("2")
+    api.fulfill_candidate_post()
+
+    expect(page.locator('[data-control="candidates"]')).to_be_enabled()
+    assert api.api_requests("/api/candidates") == []
+    expect(page.locator("#candidate-summary tbody tr")).to_have_count(0)
+    expect(page.locator("#candidate-tasks tbody tr")).to_have_count(0)
+
+
+def test_switch_during_candidate_get_discards_stale_response(
+    open_ui: Callable[[LocalApi], Page],
+) -> None:
+    api = LocalApi(defer_candidate_get=True)
+    page = open_ui(api)
+    select_target(page)
+
+    with page.expect_request("**/api/candidates?account_id=1&shop_id=1"):
+        page.locator('[data-control="candidates"]').click()
+    expect(page.locator('[data-control="candidates"]')).to_be_disabled()
+    assert len(api.pending_candidate_gets) == 1
+
+    page.locator("#scan-account").select_option("2")
+    expect(page.locator("#scan-shop option")).to_have_count(2)
+    api.fulfill_candidate_get()
+
+    expect(page.locator('[data-control="candidates"]')).to_be_enabled()
+    expect(page.locator("#candidate-summary tbody tr")).to_have_count(0)
+    expect(page.locator("#candidate-tasks tbody tr")).to_have_count(0)
+    expect(page.locator("#candidate-summary")).not_to_contain_text(MALICIOUS)
+    expect(page.locator("#candidate-tasks")).not_to_contain_text("item-9")
+
+
+def test_rapid_candidate_requests_only_allow_latest_generation_to_render(
+    open_ui: Callable[[LocalApi], Page],
+) -> None:
+    api = LocalApi(defer_candidate_post=True)
+    page = open_ui(api)
+    select_target(page)
+
+    page.evaluate(
+        """() => {
+            const button = document.querySelector('[data-control="candidates"]');
+            void button.onclick();
+            void button.onclick();
+        }"""
+    )
+    expect(page.locator('[data-control="candidates"]')).to_be_disabled()
+    assert len(api.pending_candidate_posts) == 2
+    first, second = api.pending_candidate_posts
+    api.pending_candidate_posts.clear()
+
+    api.fulfill_candidate_post(second)
+    expect(page.locator("#candidate-tasks tbody tr")).to_have_count(1)
+    expect(page.locator('[data-control="candidates"]')).to_be_disabled()
+    api.fulfill_candidate_post(first)
+
+    expect(page.locator('[data-control="candidates"]')).to_be_enabled()
+    assert len(api.api_requests("/api/candidates")) == 1
+    expect(page.locator("#candidate-tasks")).to_contain_text("item-9")
+
+
+@pytest.mark.parametrize(("post_status", "get_status"), [(500, 200), (200, 500)])
+def test_candidate_failure_clears_previous_preview_and_restores_button(
+    open_ui: Callable[[LocalApi], Page],
+    post_status: int,
+    get_status: int,
+) -> None:
+    api = LocalApi()
+    page = open_ui(api)
+    select_target(page)
+    page.locator('[data-control="candidates"]').click()
+    expect(page.locator("#candidate-tasks tbody tr")).to_have_count(1)
+    previous_gets = len(api.api_requests("/api/candidates"))
+
+    api.candidate_post_status = post_status
+    api.candidate_get_status = get_status
+    page.locator('[data-control="candidates"]').click()
+
+    expect(page.locator('[data-control="candidates"]')).to_be_enabled()
+    expect(page.locator("#candidate-summary tbody tr")).to_have_count(0)
+    expect(page.locator("#candidate-tasks tbody tr")).to_have_count(0)
+    expect(page.locator("#candidate-summary")).not_to_contain_text(MALICIOUS)
+    expect(page.locator("#candidate-tasks")).not_to_contain_text("item-9")
+    expected_new_gets = 0 if post_status != 200 else 1
+    assert len(api.api_requests("/api/candidates")) == previous_gets + expected_new_gets
 
 
 def test_scan_and_refresh_keep_existing_request_contracts(
