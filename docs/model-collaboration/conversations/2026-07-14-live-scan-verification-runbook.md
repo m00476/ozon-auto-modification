@@ -53,7 +53,9 @@ list-by-filter|item/update|draft_storage/complete|repair|submit
 4. 等待返回扫描摘要：店铺显示名、`products_seen`、`errors_seen`、`tasks_created`。
 5. Network 中自动化自身最多出现一次 `POST /api/v1/products/list-by-filter`。
 6. Network 中 `item/update`、`draft_storage/complete`、repair 和 submit 必须全部为 0 次。
-7. 若需要重新登录、店铺公司不一致、请求观察失败、429、5xx 或超时，停止本次联调，不尝试绕过保护。
+7. 系统以 API 返回的 item ID、货号和错误内容为准，并以页面实际渲染文字补充俄文标题与中文类目；虚拟列表采用 200 像素步长的有界滚动读取。
+8. 页面渲染货号集合必须与本页 API 货号集合完全一致。缺少、重复或多出任一货号时，必须在写入本地错误和任务前失败关闭。
+9. 若需要重新登录、店铺公司不一致、请求观察失败、429、5xx、超时或渲染货号不完整，停止本次联调，不尝试绕过保护。
 
 ## 结果抽查
 
@@ -66,6 +68,8 @@ list-by-filter|item/update|draft_storage/complete|repair|submit
 - 错误属性名称与错误描述。
 
 本地标题任务只能来自既定名称/标题规则。图片等非标题错误可以保留快照，但不得进入自动修复任务。
+
+数据库中的当前标题和中文类目必须与页面渲染内容逐字一致，不能保存 API 返回的混淆字形文本。扫描历史的最新记录必须为 `succeeded` 且包含结束时间。
 
 ## 验收记录
 
@@ -92,6 +96,7 @@ list-by-filter|item/update|draft_storage/complete|repair|submit
 - 返回商品的 company ID 不一致；
 - 出现任何修改型网络请求；
 - Ozon 响应结构与已验证契约不同；
+- API 货号集合与页面渲染货号集合不完全一致；
 - Ozon 显示 `fab_chlg` 或其他浏览器挑战页；
 - 控制台产生未脱敏敏感信息。
 
