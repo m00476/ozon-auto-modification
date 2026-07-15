@@ -15,6 +15,7 @@ class AppSettings(BaseModel):
     max_daily_submissions: int = Field(default=200, ge=1)
     new_translation_sample_rate: float = Field(default=0.05, ge=0, le=1)
     log_retention_days: int = Field(default=30, ge=1)
+    submission_enabled: bool = False
 
     @field_validator("host")
     @classmethod

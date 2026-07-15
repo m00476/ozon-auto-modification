@@ -34,12 +34,14 @@ from ozon_repair.ozon.transport import RateLimited, ServerUnavailable
 from ozon_repair.repositories.accounts import AccountRepository
 from ozon_repair.repositories.candidates import CandidateRepository
 from ozon_repair.repositories.reviews import CandidateReviewRepository
+from ozon_repair.repositories.submissions import SubmissionConflict, SubmissionRepository
 from ozon_repair.repositories.translations import VocabularyConflict
 from ozon_repair.reviews.service import (
     CandidateReviewConflict,
     CandidateReviewService,
 )
 from ozon_repair.security.redaction import RedactingFilter, Redactor
+from ozon_repair.submissions.models import SubmissionRunDetail
 from ozon_repair.web.services import (
     AccountService,
     CandidateService,
@@ -49,12 +51,14 @@ from ozon_repair.web.services import (
     LocalLoginService,
     LocalQueryService,
     LocalScanControlService,
+    LocalSubmissionService,
     LoginRequiredForScan,
     LoginService,
     QueryService,
     ReviewService,
     ScanControlService,
     ScanTargetRejected,
+    SubmissionControlService,
 )
 
 
@@ -92,6 +96,18 @@ class ReviewApprovalRequest(ReviewTargetRequest):
     confirmed: bool
 
 
+class SubmissionCanaryRequest(BaseModel):
+    account_id: int = Field(ge=1)
+    shop_id: int = Field(ge=1)
+    review_batch_id: int = Field(ge=1)
+    confirmed: Literal[True]
+
+
+class SubmissionConfirmationRequest(BaseModel):
+    reviewer_name: str = Field(min_length=1, max_length=128)
+    confirmed: Literal[True]
+
+
 @dataclass(frozen=True)
 class AppDependencies:
     accounts: AccountService | None = None
@@ -101,6 +117,7 @@ class AppDependencies:
     known_secrets: tuple[str, ...] = ()
     candidates: CandidateService | None = None
     reviews: ReviewService | None = None
+    submissions: SubmissionControlService | None = None
 
 
 def build_production_dependencies(settings: AppSettings) -> AppDependencies:
@@ -108,13 +125,22 @@ def build_production_dependencies(settings: AppSettings) -> AppDependencies:
     with closing(factory()) as connection, connection:
         migrate(connection)
     accounts = LocalAccountService(AccountRepository(factory))
+    account_repository = AccountRepository(factory)
     return AppDependencies(
         accounts=accounts,
-        login=LocalLoginService(AccountRepository(factory)),
-        control=LocalScanControlService(repository=AccountRepository(factory), factory=factory),
+        login=LocalLoginService(account_repository),
+        control=LocalScanControlService(repository=account_repository, factory=factory),
         query=LocalQueryService(factory, settings.schedule_time),
         candidates=CandidateGenerationService(CandidateRepository(factory)),
         reviews=CandidateReviewService(CandidateReviewRepository(factory)),
+        submissions=(
+            LocalSubmissionService(
+                repository=SubmissionRepository(factory),
+                accounts=account_repository,
+            )
+            if settings.submission_enabled
+            else None
+        ),
     )
 
 
@@ -134,10 +160,13 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             known_secrets=dependencies.known_secrets,
             candidates=dependencies.candidates or production.candidates,
             reviews=dependencies.reviews or production.reviews,
+            submissions=dependencies.submissions or production.submissions,
         )
     redactor = Redactor(dependencies.known_secrets)
     logger = logging.getLogger("ozon_repair.web")
     logger.addFilter(RedactingFilter(redactor))
+    if isinstance(dependencies.submissions, LocalSubmissionService):
+        dependencies.submissions.redact = lambda value: str(redactor.redact(value))
 
     async def scheduled_run(mode: str, target: ScanTarget | None) -> object:
         run_id = (
@@ -189,11 +218,23 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
                 dependencies.login.sessions = sessions
             if isinstance(dependencies.control, LocalScanControlService):
                 dependencies.control.sessions = sessions
+            if isinstance(dependencies.submissions, LocalSubmissionService):
+                dependencies.submissions.sessions = sessions
+                dependencies.submissions.recover_interrupted()
         scheduler.start()
         app.state.scheduler = scheduler
+        app.state.submission_tasks = {}
         try:
             yield
         finally:
+            submission_tasks: dict[int, asyncio.Task[SubmissionRunDetail]] = (
+                app.state.submission_tasks
+            )
+            for run_id, task in tuple(submission_tasks.items()):
+                if not task.done() and dependencies.submissions is not None:
+                    dependencies.submissions.request_stop(run_id)
+            if submission_tasks:
+                await asyncio.gather(*submission_tasks.values(), return_exceptions=True)
             scheduler.shutdown()
             if sessions is not None:
                 await sessions.close_all()
@@ -233,6 +274,7 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     @app.exception_handler(CompanyMismatch)
     @app.exception_handler(CandidateGenerationConflict)
     @app.exception_handler(CandidateReviewConflict)
+    @app.exception_handler(SubmissionConflict)
     @app.exception_handler(VocabularyConflict)
     async def safe_runtime_error(_: Request, exc: Exception):
         logger.error("runtime error: %s", exc)
@@ -371,6 +413,58 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
                 query.finish_run(run_id, "succeeded")  # type: ignore[arg-type]
             return asdict(result)
 
+    def require_submission() -> SubmissionControlService:
+        if not settings.submission_enabled or dependencies.submissions is None:
+            raise HTTPException(403, "formal repair and submission are disabled")
+        return dependencies.submissions
+
+    @app.post("/api/submission-runs/canary")
+    async def submit_canary(
+        payload: SubmissionCanaryRequest,
+        x_csrf_token: str = Header(default=""),
+    ):
+        service = require_submission()
+        result = await service.submit_canary(
+            ScanTarget(payload.account_id, payload.shop_id), payload.review_batch_id
+        )
+        return asdict(result)
+
+    @app.get("/api/submission-runs/{run_id}")
+    async def submission_status(run_id: int = ApiPath(ge=1)):
+        return asdict(require_submission().get(run_id))
+
+    @app.post("/api/submission-runs/{run_id}/confirm-canary", status_code=202)
+    async def confirm_submission_canary(
+        payload: SubmissionConfirmationRequest,
+        run_id: int = ApiPath(ge=1),
+        x_csrf_token: str = Header(default=""),
+    ):
+        service = require_submission()
+        tasks: dict[int, asyncio.Task[SubmissionRunDetail]] = app.state.submission_tasks
+        existing = tasks.get(run_id)
+        if existing is not None and not existing.done():
+            raise HTTPException(409, "submission run is already active")
+        task = asyncio.create_task(
+            service.confirm_and_continue(run_id, payload.reviewer_name)
+        )
+        tasks[run_id] = task
+
+        def finalize(done: asyncio.Task[SubmissionRunDetail]) -> None:
+            tasks.pop(run_id, None)
+            try:
+                done.result()
+            except Exception as exc:
+                logger.error("submission run failed: %s", redactor.redact(str(exc)))
+
+        task.add_done_callback(finalize)
+        return {"run_id": run_id, "state": "scheduled"}
+
+    @app.post("/api/submission-runs/{run_id}/stop")
+    async def stop_submission(
+        run_id: int = ApiPath(ge=1), x_csrf_token: str = Header(default="")
+    ):
+        return asdict(require_submission().request_stop(run_id))
+
     @app.post("/api/control/{action}")
     async def control(action: str, payload: ControlRequest, x_csrf_token: str = Header(default="")):
         if payload.mode == "formal" or action in {"start", "formal", "repair", "submit"}:
@@ -433,8 +527,18 @@ def run(argv: list[str] | None = None) -> None:
         action="store_true",
         help="start local database APIs without initializing Playwright or Chrome",
     )
+    parser.add_argument(
+        "--enable-submission",
+        action="store_true",
+        help="explicitly enable real Ozon title submission",
+    )
     args = parser.parse_args(argv)
-    settings = AppSettings(data_dir=args.data_dir)
+    if args.database_only and args.enable_submission:
+        parser.error("--database-only cannot be combined with --enable-submission")
+    settings = AppSettings(
+        data_dir=args.data_dir,
+        submission_enabled=args.enable_submission,
+    )
     dependencies = build_production_dependencies(settings) if args.database_only else None
     uvicorn.run(
         create_app(settings, dependencies),

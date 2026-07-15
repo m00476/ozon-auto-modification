@@ -26,10 +26,14 @@ from ozon_repair.ozon.transport import (
     RateLimited,
     ServerUnavailable,
 )
+from ozon_repair.repair.worker import RepairWorker
 from ozon_repair.repositories.accounts import AccountRepository
 from ozon_repair.repositories.errors import ProductErrorRepository
+from ozon_repair.repositories.submissions import SubmissionConflict, SubmissionRepository
 from ozon_repair.repositories.tasks import TaskRepository
 from ozon_repair.reviews.service import ApprovedReview, PreparedReview
+from ozon_repair.submissions.models import SubmissionRunDetail, SubmissionState
+from ozon_repair.submissions.service import SubmissionService
 
 SELLER_LOGIN_PAGE = "https://seller.ozon.ru/app/products/?filter=validation_state_fail"
 
@@ -89,6 +93,19 @@ class ReviewService(Protocol):
         confirmed_sample_ids: tuple[int, ...],
         confirmed: bool,
     ) -> ApprovedReview: ...
+
+
+class SubmissionControlService(Protocol):
+    async def submit_canary(
+        self, target: ScanTarget, review_batch_id: int
+    ) -> SubmissionRunDetail: ...
+
+    async def confirm_and_continue(
+        self, run_id: int, reviewer_name: str
+    ) -> SubmissionRunDetail: ...
+
+    def request_stop(self, run_id: int) -> SubmissionRunDetail: ...
+    def get(self, run_id: int) -> SubmissionRunDetail: ...
 
 
 class QueryService(Protocol):
@@ -167,6 +184,82 @@ class LocalLoginService:
 
     async def reverify(self, account_id: int) -> dict[str, str]:
         return await self._state(account_id, "waiting_for_browser_verification", False)
+
+
+@dataclass
+class LocalSubmissionService:
+    """Bind the controlled core service to one verified managed Chrome page."""
+
+    repository: SubmissionRepository
+    accounts: AccountRepository
+    sessions: BrowserSessionManager | None = None
+    observer: object | None = None
+    redact: Callable[[str], str] = str
+
+    async def submit_canary(
+        self, target: ScanTarget, review_batch_id: int
+    ) -> SubmissionRunDetail:
+        service = await self._service_for(target)
+        return await service.submit_canary(target, review_batch_id)
+
+    async def confirm_and_continue(
+        self, run_id: int, reviewer_name: str
+    ) -> SubmissionRunDetail:
+        detail = self.repository.get(run_id)
+        if detail.run.state is not SubmissionState.AWAITING_CANARY_CONFIRMATION:
+            raise SubmissionConflict("Canary is not awaiting confirmation")
+        target = ScanTarget(detail.run.account_id, detail.run.shop_id)
+        service = await self._service_for(target)
+        return await service.confirm_and_continue(run_id, reviewer_name)
+
+    def request_stop(self, run_id: int) -> SubmissionRunDetail:
+        self.repository.request_stop(run_id)
+        return self.repository.get(run_id)
+
+    def get(self, run_id: int) -> SubmissionRunDetail:
+        return self.repository.get(run_id)
+
+    def recover_interrupted(self) -> int:
+        return self.repository.recover_interrupted()
+
+    async def _service_for(self, target: ScanTarget) -> SubmissionService:
+        account = self.accounts.get_account(target.account_id)
+        shop = self.accounts.get_shop(target.shop_id)
+        if not account.enabled or not shop.enabled or shop.account_id != account.id:
+            raise ScanTargetRejected("selected account and shop are not an enabled pair")
+        if self.sessions is None:
+            raise FormalModeDisabled("submission browser session is not configured")
+        context = await self.sessions.get_or_activate(account_id=account.id)
+        page = context.pages[0] if context.pages else await context.new_page()
+        await page.goto(SELLER_LOGIN_PAGE, wait_until="domcontentloaded")
+        if await detect_login_state(page) is not LoginState.AUTHENTICATED:
+            raise LoginRequiredForScan("Ozon login requires employee verification")
+        observer = self.observer or ListRequestCompanyObserver()
+        observed = await observer.observe(page)  # type: ignore[attr-defined]
+        verify_company(expected=shop.company_id, observed=observed)
+
+        async def verify_target_company(expected: str) -> None:
+            current = await observer.observe(page)  # type: ignore[attr-defined]
+            verify_company(expected=expected, observed=current)
+
+        worker = RepairWorker(page=page, verify_company=verify_target_company)
+
+        def worker_factory(selected: ScanTarget) -> RepairWorker:
+            if selected != target:
+                raise ScanTargetRejected("submission target changed")
+            return worker
+
+        def company_id_for_target(selected: ScanTarget) -> str:
+            if selected != target:
+                raise ScanTargetRejected("submission target changed")
+            return shop.company_id
+
+        return SubmissionService(
+            repository=self.repository,
+            worker_factory=worker_factory,
+            company_id_for_target=company_id_for_target,
+            redact=self.redact,
+        )
 
 
 @dataclass

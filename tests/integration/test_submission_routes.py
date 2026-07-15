@@ -1,0 +1,180 @@
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+import pytest
+from fastapi.testclient import TestClient
+
+from ozon_repair.config import AppSettings
+from ozon_repair.domain.models import ScanTarget
+from ozon_repair.main import AppDependencies, create_app, run
+from ozon_repair.submissions.models import (
+    SubmissionItem,
+    SubmissionItemState,
+    SubmissionRun,
+    SubmissionRunDetail,
+    SubmissionState,
+)
+
+NOW = datetime(2026, 7, 15, tzinfo=UTC)
+
+
+def _detail(state: SubmissionState) -> SubmissionRunDetail:
+    run = SubmissionRun(
+        id=7,
+        review_batch_id=3,
+        account_id=1,
+        shop_id=9,
+        candidate_digest="digest",
+        state=state,
+        total_count=1,
+        canary_task_id=11,
+        stop_requested=False,
+        confirmed_by=None,
+        created_at=NOW,
+        updated_at=NOW,
+        canary_confirmed_at=None,
+        completed_at=None,
+        last_error_type=None,
+        last_error_message=None,
+    )
+    item = SubmissionItem(
+        run_id=7,
+        task_id=11,
+        position=1,
+        item_id="item-11",
+        original_name="Old",
+        proposed_name="New",
+        state=SubmissionItemState.SUBMITTED,
+        update_ack=True,
+        draft_ack=True,
+        started_at=NOW,
+        finished_at=NOW,
+        error_type=None,
+        error_message=None,
+    )
+    return SubmissionRunDetail(run, (item,))
+
+
+@dataclass
+class SubmissionSpy:
+    def __post_init__(self) -> None:
+        self.canaries: list[tuple[ScanTarget, int]] = []
+        self.confirmations: list[tuple[int, str]] = []
+        self.stops: list[int] = []
+        self.gets: list[int] = []
+
+    async def submit_canary(
+        self, target: ScanTarget, review_batch_id: int
+    ) -> SubmissionRunDetail:
+        self.canaries.append((target, review_batch_id))
+        return _detail(SubmissionState.AWAITING_CANARY_CONFIRMATION)
+
+    async def confirm_and_continue(
+        self, run_id: int, reviewer_name: str
+    ) -> SubmissionRunDetail:
+        self.confirmations.append((run_id, reviewer_name))
+        return _detail(SubmissionState.COMPLETED)
+
+    def request_stop(self, run_id: int) -> SubmissionRunDetail:
+        self.stops.append(run_id)
+        return _detail(SubmissionState.STOPPED)
+
+    def get(self, run_id: int) -> SubmissionRunDetail:
+        self.gets.append(run_id)
+        return _detail(SubmissionState.AWAITING_CANARY_CONFIRMATION)
+
+
+def test_submission_is_disabled_by_default(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    app = create_app(AppSettings(data_dir=tmp_path))
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/api/submission-runs/canary",
+            headers={"X-CSRF-Token": app.state.csrf_token},
+            json={
+                "account_id": 1,
+                "shop_id": 1,
+                "review_batch_id": 1,
+                "confirmed": True,
+            },
+        )
+
+    assert response.status_code == 403
+    assert response.json() == {"error": "formal repair and submission are disabled"}
+
+
+def test_enabled_submission_routes_use_explicit_service(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    spy = SubmissionSpy()
+    settings = AppSettings(data_dir=tmp_path, submission_enabled=True)
+    app = create_app(settings, AppDependencies(submissions=spy))
+    headers = {"X-CSRF-Token": app.state.csrf_token}
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        canary = client.post(
+            "/api/submission-runs/canary",
+            headers=headers,
+            json={
+                "account_id": 1,
+                "shop_id": 9,
+                "review_batch_id": 3,
+                "confirmed": True,
+            },
+        )
+        status = client.get("/api/submission-runs/7")
+        confirmation = client.post(
+            "/api/submission-runs/7/confirm-canary",
+            headers=headers,
+            json={"reviewer_name": "马允杰", "confirmed": True},
+        )
+        stop = client.post("/api/submission-runs/7/stop", headers=headers)
+
+    assert canary.status_code == status.status_code == stop.status_code == 200
+    assert confirmation.status_code == 202
+    assert canary.json()["run"]["state"] == "awaiting_canary_confirmation"
+    assert spy.canaries == [(ScanTarget(1, 9), 3)]
+    assert spy.gets == [7]
+    assert spy.confirmations == [(7, "马允杰")]
+    assert spy.stops == [7]
+
+
+def test_submission_mutations_require_csrf_and_confirmation(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    spy = SubmissionSpy()
+    app = create_app(
+        AppSettings(data_dir=tmp_path, submission_enabled=True),
+        AppDependencies(submissions=spy),
+    )
+    with TestClient(app, raise_server_exceptions=False) as client:
+        missing_csrf = client.post(
+            "/api/submission-runs/canary",
+            json={
+                "account_id": 1,
+                "shop_id": 9,
+                "review_batch_id": 3,
+                "confirmed": True,
+            },
+        )
+        unconfirmed = client.post(
+            "/api/submission-runs/canary",
+            headers={"X-CSRF-Token": app.state.csrf_token},
+            json={
+                "account_id": 1,
+                "shop_id": 9,
+                "review_batch_id": 3,
+                "confirmed": False,
+            },
+        )
+
+    assert missing_csrf.status_code == 403
+    assert unconfirmed.status_code == 422
+    assert spy.canaries == []
+
+
+def test_database_only_and_submission_flags_are_mutually_exclusive(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    with pytest.raises(SystemExit):
+        run(
+            [
+                "--data-dir",
+                str(tmp_path),
+                "--database-only",
+                "--enable-submission",
+            ]
+        )
