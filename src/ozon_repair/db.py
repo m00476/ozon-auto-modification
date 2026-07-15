@@ -117,3 +117,66 @@ def migrate(connection: sqlite3.Connection) -> None:
         except Exception:
             connection.rollback()
             raise
+        version = 2
+    if version < 3:
+        try:
+            connection.executescript(
+                """
+                BEGIN;
+                CREATE TABLE submission_runs (
+                    id INTEGER PRIMARY KEY,
+                    review_batch_id INTEGER NOT NULL UNIQUE
+                        REFERENCES candidate_review_batches(id),
+                    account_id INTEGER NOT NULL REFERENCES accounts(id),
+                    shop_id INTEGER NOT NULL REFERENCES shops(id),
+                    candidate_digest TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN (
+                        'canary_running', 'awaiting_canary_confirmation',
+                        'running', 'stop_requested', 'completed', 'stopped',
+                        'stopped_uncertain'
+                    )),
+                    canary_task_id INTEGER REFERENCES repair_tasks(id),
+                    stop_requested INTEGER NOT NULL DEFAULT 0 CHECK(stop_requested IN (0, 1)),
+                    confirmed_by TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    canary_confirmed_at TEXT,
+                    completed_at TEXT,
+                    last_error_type TEXT,
+                    last_error_message TEXT
+                );
+                CREATE UNIQUE INDEX submission_runs_active_shop_idx
+                    ON submission_runs(shop_id)
+                    WHERE state IN (
+                        'canary_running', 'awaiting_canary_confirmation',
+                        'running', 'stop_requested'
+                    );
+                CREATE TABLE submission_run_items (
+                    run_id INTEGER NOT NULL
+                        REFERENCES submission_runs(id) ON DELETE CASCADE,
+                    task_id INTEGER NOT NULL REFERENCES repair_tasks(id),
+                    position INTEGER NOT NULL CHECK(position > 0),
+                    item_id TEXT NOT NULL,
+                    original_name TEXT NOT NULL,
+                    proposed_name TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN (
+                        'pending', 'processing', 'submitted', 'failed', 'uncertain'
+                    )),
+                    update_ack INTEGER CHECK(update_ack IN (0, 1)),
+                    draft_ack INTEGER CHECK(draft_ack IN (0, 1)),
+                    started_at TEXT,
+                    finished_at TEXT,
+                    error_type TEXT,
+                    error_message TEXT,
+                    PRIMARY KEY(run_id, task_id),
+                    UNIQUE(run_id, position)
+                );
+                CREATE INDEX submission_run_items_state_idx
+                    ON submission_run_items(run_id, state, position);
+                PRAGMA user_version=3;
+                COMMIT;
+                """
+            )
+        except Exception:
+            connection.rollback()
+            raise
