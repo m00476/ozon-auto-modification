@@ -68,6 +68,24 @@
       </div>
     </section>
 
+    <section class="candidate-review" aria-labelledby="candidate-review-title">
+      <div class="section-heading">
+        <h2 id="candidate-review-title">候选标题抽样审核</h2>
+        <strong class="warning-strip" role="status">仅更新本地任务状态，不会提交 Ozon</strong>
+      </div>
+      <p class="review-help">先准备固定抽样，逐项核对中文类目、当前标题和俄文候选标题。全部确认后，整批商品才会进入本地待处理状态。</p>
+      <div class="review-controls">
+        <button type="button" data-review="prepare">准备抽样审核</button>
+        <label for="reviewer-name">审核人姓名或工号</label>
+        <input id="reviewer-name" maxlength="128" autocomplete="name" placeholder="例如：员工-17">
+        <button type="button" data-review="approve" disabled>批准整批进入待处理</button>
+      </div>
+      <p id="review-status" class="review-status" aria-live="polite">请选择账号和店铺后准备审核。</p>
+      <div id="review-samples" class="preview-region" aria-live="polite">
+        <p class="empty-state">尚未准备抽样审核。</p>
+      </div>
+    </section>
+
     <section>
       <h2>状态与历史</h2>
       <button id="refresh">刷新统计和历史</button>

@@ -59,7 +59,10 @@ def test_dashboard_exposes_candidate_generation_and_read_only_preview(tmp_path) 
     parser.feed(response.text)
     controls = {attributes.get("data-control") for attributes, _ in parser.buttons}
     assert controls.isdisjoint({"formal", "repair", "submit"})
-    assert all("批准" not in text and "提交" not in text for _, text in parser.buttons)
+    candidate_controls = [
+        text for attributes, text in parser.buttons if attributes.get("data-control")
+    ]
+    assert all("批准" not in text and "提交" not in text for text in candidate_controls)
 
 
 def test_candidate_preview_script_uses_explicit_target_and_safe_dom_rendering() -> None:
@@ -97,3 +100,22 @@ def test_candidate_preview_script_uses_explicit_target_and_safe_dom_rendering() 
     assert "b.disabled=true" in script
     assert "finally" in script
     assert "b.disabled=false" in script
+
+
+def test_dashboard_exposes_local_sample_review_without_ozon_actions(tmp_path) -> None:
+    response = TestClient(create_app(AppSettings(data_dir=tmp_path))).get("/")
+
+    assert response.status_code == 200
+    assert 'data-review="prepare"' in response.text
+    assert 'id="review-samples"' in response.text
+    assert 'id="reviewer-name"' in response.text
+    assert 'data-review="approve"' in response.text
+    assert "不会提交 Ozon" in response.text
+
+    parser = _ButtonParser()
+    parser.feed(response.text)
+    review_buttons = [
+        text for attributes, text in parser.buttons if attributes.get("data-review")
+    ]
+    assert review_buttons == ["准备抽样审核", "批准整批进入待处理"]
+    assert all("修复" not in text and "提交 Ozon" not in text for text in review_buttons)

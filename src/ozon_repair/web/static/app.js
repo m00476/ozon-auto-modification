@@ -4,9 +4,18 @@ const accountSelect=document.querySelector('#scan-account');
 const shopSelect=document.querySelector('#scan-shop');
 const candidateSummary=document.querySelector('#candidate-summary');
 const candidateTasks=document.querySelector('#candidate-tasks');
+const reviewSamples=document.querySelector('#review-samples');
+const reviewStatus=document.querySelector('#review-status');
+const reviewerName=document.querySelector('#reviewer-name');
+const reviewPrepare=document.querySelector('[data-review="prepare"]');
+const reviewApprove=document.querySelector('[data-review="approve"]');
 let candidateGeneration=0;
 let candidateRequestsInFlight=0;
 let shopGeneration=0;
+let reviewGeneration=0;
+let reviewRequestsInFlight=0;
+let reviewBatch=null;
+const reviewerStorageKey='ozon-reviewer-name';
 
 async function api(path,method='GET',body){
   const r=await fetch(path,{method,headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:body?JSON.stringify(body):undefined});
@@ -55,6 +64,83 @@ function clearCandidatePreview(message='候选预览已清除，请重新生成�
 function invalidateCandidatePreview(message){
   candidateGeneration+=1;
   clearCandidatePreview(message);
+}
+
+function clearReviewState(message='抽样审核已清除，请重新准备。'){
+  reviewBatch=null;
+  emptyState(reviewSamples,message);
+  reviewStatus.textContent=message;
+  reviewApprove.disabled=true;
+}
+
+function invalidateReview(message){
+  reviewGeneration+=1;
+  clearReviewState(message);
+}
+
+function reviewTargetIsCurrent(generation,accountId,shopId){
+  return reviewGeneration===generation
+    &&Number(accountSelect.value)===accountId
+    &&Number(shopSelect.value)===shopId;
+}
+
+function updateReviewApprovalState(){
+  const boxes=[...reviewSamples.querySelectorAll('input[data-review-sample]')];
+  const allChecked=boxes.length>0&&boxes.every(box=>box.checked);
+  reviewApprove.disabled=!reviewBatch
+    ||reviewBatch.status!=='pending'
+    ||!allChecked
+    ||!reviewerName.value.trim()
+    ||reviewRequestsInFlight>0;
+}
+
+function renderReview(prepared){
+  const samples=Array.isArray(prepared.samples)?prepared.samples:[];
+  reviewBatch=prepared;
+  if(!samples.length){
+    clearReviewState('当前批次没有审核样本。');
+    return;
+  }
+  const wrapper=document.createElement('div');
+  wrapper.className='table-scroll';
+  wrapper.tabIndex=0;
+  const element=document.createElement('table');
+  const head=document.createElement('thead');
+  const headRow=document.createElement('tr');
+  ['确认','序号','任务 ID','商品 ID','中文类目','当前标题','俄文候选标题']
+    .forEach(label=>headRow.append(cell('th',label)));
+  head.append(headRow);
+  const body=document.createElement('tbody');
+  samples.forEach(sample=>{
+    const row=document.createElement('tr');
+    const checkCell=document.createElement('td');
+    const checkbox=document.createElement('input');
+    checkbox.type='checkbox';
+    checkbox.dataset.reviewSample=String(sample.task_id);
+    checkbox.setAttribute('aria-label','确认样本 '+String(sample.sample_order));
+    checkbox.checked=Boolean(sample.confirmed_at);
+    checkbox.disabled=prepared.status==='approved';
+    checkbox.addEventListener('change',updateReviewApprovalState);
+    checkCell.append(checkbox);
+    row.append(
+      checkCell,
+      cell('td',sample.sample_order),
+      cell('td',sample.task_id),
+      cell('td',sample.item_id),
+      cell('td',sample.chinese_category),
+      cell('td',sample.current_name),
+      cell('td',sample.proposed_name),
+    );
+    body.append(row);
+  });
+  element.append(head,body);
+  wrapper.append(element);
+  reviewSamples.replaceChildren(wrapper);
+  const digest=String(prepared.candidate_digest||'').slice(0,12);
+  reviewStatus.textContent=prepared.status==='approved'
+    ?'本批次已批准：ready='+String(prepared.task_count)+'，审核人：'+String(prepared.reviewer_name||'—')
+    :'待审核：共 '+String(prepared.task_count)+' 个候选，抽样 '+String(samples.length)+' 个，摘要 '+digest;
+  updateReviewApprovalState();
 }
 
 function candidateTargetIsCurrent(generation,accountId,shopId){
@@ -142,10 +228,84 @@ async function loadAccounts(){
 
 accountSelect.onchange=()=>{
   invalidateCandidatePreview('账号已切换，候选预览已清除。');
+  invalidateReview('账号已切换，抽样审核已清除。');
   loadShops();
 };
-shopSelect.onchange=()=>invalidateCandidatePreview('店铺已切换，候选预览已清除。');
+shopSelect.onchange=()=>{
+  invalidateCandidatePreview('店铺已切换，候选预览已清除。');
+  invalidateReview('店铺已切换，抽样审核已清除。');
+};
 loadAccounts();
+
+try{reviewerName.value=localStorage.getItem(reviewerStorageKey)||''}catch{}
+reviewerName.addEventListener('input',()=>{
+  try{localStorage.setItem(reviewerStorageKey,reviewerName.value)}catch{}
+  updateReviewApprovalState();
+});
+
+reviewPrepare.onclick=async()=>{
+  const target=selectedTarget();
+  if(!target)return;
+  const {accountId,shopId}=target;
+  const generation=++reviewGeneration;
+  clearReviewState('正在准备固定抽样…');
+  reviewRequestsInFlight+=1;
+  reviewPrepare.disabled=true;
+  try{
+    const prepared=await api('/api/candidate-reviews/prepare','POST',{
+      account_id:accountId,
+      shop_id:shopId,
+    });
+    if(!reviewTargetIsCurrent(generation,accountId,shopId))return;
+    renderReview(prepared);
+  }catch(error){
+    if(reviewTargetIsCurrent(generation,accountId,shopId)){
+      clearReviewState('准备审核失败，请检查错误后重试。');
+    }
+  }finally{
+    reviewRequestsInFlight-=1;
+    reviewPrepare.disabled=reviewRequestsInFlight>0;
+    updateReviewApprovalState();
+  }
+};
+
+reviewApprove.onclick=async()=>{
+  const target=selectedTarget();
+  if(!target||!reviewBatch)return;
+  const {accountId,shopId}=target;
+  const generation=reviewGeneration;
+  const batchId=reviewBatch.batch_id;
+  const confirmedIds=[...reviewSamples.querySelectorAll('input[data-review-sample]:checked')]
+    .map(box=>Number(box.dataset.reviewSample));
+  if(!window.confirm('确认全部抽样无误，并将整批候选转为本地待处理状态？'))return;
+  reviewRequestsInFlight+=1;
+  updateReviewApprovalState();
+  try{
+    const approved=await api(
+      '/api/candidate-reviews/'+encodeURIComponent(batchId)+'/approve',
+      'POST',
+      {
+        account_id:accountId,
+        shop_id:shopId,
+        reviewer_name:reviewerName.value,
+        confirmed_sample_ids:confirmedIds,
+        confirmed:true,
+      },
+    );
+    if(
+      !reviewTargetIsCurrent(generation,accountId,shopId)
+      ||reviewBatch?.batch_id!==batchId
+    )return;
+    renderReview({...reviewBatch,...approved,task_count:approved.approved_tasks});
+  }catch(error){
+    if(reviewTargetIsCurrent(generation,accountId,shopId)){
+      clearReviewState('审批失败，批次未变更，请重新准备。');
+    }
+  }finally{
+    reviewRequestsInFlight-=1;
+    updateReviewApprovalState();
+  }
+};
 
 document.querySelectorAll('[data-control]').forEach(b=>b.onclick=async()=>{
   if(b.dataset.control==='scan'||b.dataset.control==='candidates'){

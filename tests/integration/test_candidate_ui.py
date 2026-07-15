@@ -24,11 +24,13 @@ class LocalApi:
     candidate_get_status: int = 200
     defer_candidate_post: bool = False
     defer_candidate_get: bool = False
+    defer_review_prepare: bool = False
     deferred_shop_accounts: set[int] = field(default_factory=set)
     requests: list[dict[str, Any]] = field(default_factory=list)
     outside_requests: list[str] = field(default_factory=list)
     pending_candidate_posts: list[Route] = field(default_factory=list)
     pending_candidate_gets: list[Route] = field(default_factory=list)
+    pending_review_prepares: list[Route] = field(default_factory=list)
     pending_shop_requests: dict[int, list[Route]] = field(default_factory=dict)
 
     def handle(self, route: Route) -> None:
@@ -84,6 +86,23 @@ class LocalApi:
                 self.pending_candidate_gets.append(route)
             else:
                 self.fulfill_candidate_get(route)
+        elif parsed.path == "/api/candidate-reviews/prepare":
+            if self.defer_review_prepare:
+                self.pending_review_prepares.append(route)
+            else:
+                self.fulfill_review_prepare(route)
+        elif parsed.path == "/api/candidate-reviews/17/approve":
+            self._json(
+                route,
+                {
+                    "batch_id": 17,
+                    "status": "approved",
+                    "approved_tasks": 64,
+                    "reviewer_name": body["reviewer_name"],
+                    "approved_at": "2026-07-15T12:00:00+00:00",
+                    "samples": self.review_samples(confirmed=True),
+                },
+            )
         elif parsed.path == "/api/control/scan":
             self._json(route, {"result": "scanned"})
         elif parsed.path in {
@@ -142,6 +161,38 @@ class LocalApi:
             pending,
             preview if self.candidate_get_status == 200 else {"error": "GET failed"},
             self.candidate_get_status,
+        )
+
+    @staticmethod
+    def review_samples(*, confirmed: bool = False) -> list[dict[str, object]]:
+        return [
+            {
+                "task_id": 100 + index,
+                "item_id": f"item-{100 + index}",
+                "current_name": f"Current {index}",
+                "chinese_category": MALICIOUS if index == 0 else f"类目-{index}",
+                "proposed_name": f"Название {index}",
+                "sample_order": index + 1,
+                "confirmed_at": "2026-07-15T12:00:00+00:00" if confirmed else None,
+            }
+            for index in range(11)
+        ]
+
+    def fulfill_review_prepare(self, route: Route | None = None) -> None:
+        pending = route or self.pending_review_prepares.pop(0)
+        self._json(
+            pending,
+            {
+                "batch_id": 17,
+                "status": "pending",
+                "task_count": 64,
+                "vocabulary_version": "manual-v1",
+                "sample_policy_version": "category-spread-v1",
+                "candidate_digest": "a" * 64,
+                "reviewer_name": None,
+                "approved_at": None,
+                "samples": self.review_samples(),
+            },
         )
 
     def fulfill_shops(self, account_id: int, route: Route | None = None) -> None:
@@ -357,6 +408,76 @@ def test_delayed_old_account_shops_never_append_after_new_account_shops(
     expect(page.locator("#scan-shop")).to_contain_text("shop-3")
     expect(page.locator("#scan-shop")).not_to_contain_text("shop-1")
     expect(page.locator("#scan-shop")).not_to_contain_text("shop-2")
+    assert api.outside_requests == []
+
+
+def test_review_requires_target_all_samples_reviewer_and_confirmation(
+    open_ui: Callable[[LocalApi], Page],
+) -> None:
+    api = LocalApi()
+    page = open_ui(api)
+
+    page.locator('[data-review="prepare"]').click()
+    expect(page.locator("#output")).to_have_text("请先选择账号和店铺")
+    assert api.api_requests("/api/candidate-reviews") == []
+
+    select_target(page)
+    page.locator('[data-review="prepare"]').click()
+    expect(page.locator("#review-samples tbody tr")).to_have_count(11)
+    expect(page.locator('[data-review="approve"]')).to_be_disabled()
+    expect(page.locator("#review-samples")).to_contain_text(MALICIOUS)
+    assert page.locator("#review-samples img, #review-samples script").count() == 0
+    assert page.evaluate("() => Boolean(window.domInjected || window.scriptInjected)") is False
+
+    page.locator("#reviewer-name").fill("员工-17")
+    expect(page.locator('[data-review="approve"]')).to_be_disabled()
+    boxes = page.locator('input[data-review-sample]')
+    for index in range(boxes.count()):
+        boxes.nth(index).check()
+    expect(page.locator('[data-review="approve"]')).to_be_enabled()
+    assert page.evaluate("() => localStorage.getItem('ozon-reviewer-name')") == "员工-17"
+
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    page.locator('[data-review="approve"]').click()
+    assert api.api_requests("/api/candidate-reviews/17/approve") == []
+
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.locator('[data-review="approve"]').click()
+    expect(page.locator("#review-status")).to_contain_text("ready=64")
+    approvals = api.api_requests("/api/candidate-reviews/17/approve")
+    assert approvals == [
+        {
+            "method": "POST",
+            "path": "/api/candidate-reviews/17/approve",
+            "body": {
+                "account_id": 1,
+                "shop_id": 1,
+                "reviewer_name": "员工-17",
+                "confirmed_sample_ids": list(range(100, 111)),
+                "confirmed": True,
+            },
+        }
+    ]
+    assert api.outside_requests == []
+
+
+def test_switch_target_clears_review_and_discards_delayed_prepare(
+    open_ui: Callable[[LocalApi], Page],
+) -> None:
+    api = LocalApi(defer_review_prepare=True)
+    page = open_ui(api)
+    select_target(page)
+
+    with page.expect_request("**/api/candidate-reviews/prepare"):
+        page.locator('[data-review="prepare"]').click()
+    assert len(api.pending_review_prepares) == 1
+
+    page.locator("#scan-shop").select_option("2")
+    api.fulfill_review_prepare()
+
+    expect(page.locator("#review-samples tbody tr")).to_have_count(0)
+    expect(page.locator("#review-status")).to_contain_text("店铺已切换")
+    expect(page.locator('[data-review="approve"]')).to_be_disabled()
     assert api.outside_requests == []
 
 
