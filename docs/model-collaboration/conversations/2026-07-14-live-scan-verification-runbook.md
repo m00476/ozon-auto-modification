@@ -18,6 +18,15 @@
 6. 点击“重新验证”，确认状态为 `authenticated`。
 7. 控制台扫描区必须明确选择刚创建的账号和属于它的店铺。
 
+## 普通 Chrome 与 CDP 兼容性闸门
+
+1. Chrome 只能由本地原生启动器打开，参数限定为独立 `user-data-dir`、`127.0.0.1` 调试地址、动态调试端口和初始 Ozon 地址。
+2. Playwright 只能连接已启动的普通 Chrome，不得调用 `launch_persistent_context` 直接启动浏览器。
+3. CDP 连接后必须由员工确认 Ozon Seller 页面显示正常；出现 `fab_chlg`、“似乎没有连接”或其他挑战页时立即中止。
+4. 调试端口、WebSocket 地址、浏览器资料内容不得写入日志、报告或聊天。
+5. 已登录资料迁移只能在 Chrome 完全关闭后采用改名方式进行；旧的 Playwright 资料目录必须保留为带日期的诊断备份，不得覆盖或删除。
+6. 启动参数中若出现 Playwright 批量默认参数，例如 `--disable-extensions`、`--enable-automation` 或 `--no-sandbox`，不得继续登录复验和扫描。
+
 ## 扫描前人工确认
 
 执行真实扫描前，员工必须再次明确同意以下内容：
@@ -83,6 +92,7 @@ list-by-filter|item/update|draft_storage/complete|repair|submit
 - 返回商品的 company ID 不一致；
 - 出现任何修改型网络请求；
 - Ozon 响应结构与已验证契约不同；
+- Ozon 显示 `fab_chlg` 或其他浏览器挑战页；
 - 控制台产生未脱敏敏感信息。
 
 停止后仅保存脱敏错误类别和计数，交回开发阶段纠偏，不猜字段继续运行。
