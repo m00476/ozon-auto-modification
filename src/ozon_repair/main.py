@@ -5,11 +5,12 @@ import asyncio
 import logging
 import secrets
 from contextlib import asynccontextmanager, closing
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Literal
 
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -20,15 +21,22 @@ from ozon_repair.browser.company_observer import CompanyObservationFailed
 from ozon_repair.browser.native_chrome import NativeChromeLauncher
 from ozon_repair.browser.sessions import BrowserSessionManager
 from ozon_repair.browser.shop_context import CompanyMismatch
+from ozon_repair.candidates.service import (
+    CandidateGenerationConflict,
+    CandidateGenerationService,
+)
 from ozon_repair.config import AppSettings
 from ozon_repair.db import create_connection_factory, migrate
 from ozon_repair.domain.models import ScanTarget
 from ozon_repair.orchestration.scheduler import RunScheduler
 from ozon_repair.ozon.transport import RateLimited, ServerUnavailable
 from ozon_repair.repositories.accounts import AccountRepository
+from ozon_repair.repositories.candidates import CandidateRepository
+from ozon_repair.repositories.translations import VocabularyConflict
 from ozon_repair.security.redaction import RedactingFilter, Redactor
 from ozon_repair.web.services import (
     AccountService,
+    CandidateService,
     ContractProfileUnavailable,
     FormalModeDisabled,
     LocalAccountService,
@@ -60,6 +68,12 @@ class ControlRequest(BaseModel):
     shop_id: int | None = Field(default=None, ge=1)
 
 
+class CandidateRequest(BaseModel):
+    mode: Literal["candidate"]
+    account_id: int = Field(ge=1)
+    shop_id: int = Field(ge=1)
+
+
 @dataclass(frozen=True)
 class AppDependencies:
     accounts: AccountService | None = None
@@ -67,6 +81,7 @@ class AppDependencies:
     control: ScanControlService | object | None = None
     query: QueryService | None = None
     known_secrets: tuple[str, ...] = ()
+    candidates: CandidateService | None = None
 
 
 def build_production_dependencies(settings: AppSettings) -> AppDependencies:
@@ -75,10 +90,11 @@ def build_production_dependencies(settings: AppSettings) -> AppDependencies:
         migrate(connection)
     accounts = LocalAccountService(AccountRepository(factory))
     return AppDependencies(
-        accounts,
-        LocalLoginService(AccountRepository(factory)),
-        LocalScanControlService(repository=AccountRepository(factory), factory=factory),
-        LocalQueryService(factory, settings.schedule_time),
+        accounts=accounts,
+        login=LocalLoginService(AccountRepository(factory)),
+        control=LocalScanControlService(repository=AccountRepository(factory), factory=factory),
+        query=LocalQueryService(factory, settings.schedule_time),
+        candidates=CandidateGenerationService(CandidateRepository(factory)),
     )
 
 
@@ -96,6 +112,7 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             dependencies.control or production.control,
             dependencies.query or production.query,
             dependencies.known_secrets,
+            dependencies.candidates or production.candidates,
         )
     redactor = Redactor(dependencies.known_secrets)
     logger = logging.getLogger("ozon_repair.web")
@@ -193,7 +210,9 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     @app.exception_handler(LoginRequiredForScan)
     @app.exception_handler(CompanyObservationFailed)
     @app.exception_handler(CompanyMismatch)
-    async def safe_runtime_error(_: Request, exc: RuntimeError):
+    @app.exception_handler(CandidateGenerationConflict)
+    @app.exception_handler(VocabularyConflict)
+    async def safe_runtime_error(_: Request, exc: Exception):
         logger.error("runtime error: %s", exc)
         return JSONResponse({"error": redactor.redact(str(exc))}, status_code=409)
 
@@ -249,6 +268,33 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             return await dependencies.login.reverify(account_id)  # type: ignore[union-attr]
         raise HTTPException(404, "unknown login action")
 
+    @app.post("/api/control/candidates")
+    async def generate_candidates(
+        payload: CandidateRequest, x_csrf_token: str = Header(default="")
+    ):
+        query = dependencies.query
+        run_id = (
+            query.begin_run("candidate_generation")
+            if isinstance(query, LocalQueryService)
+            else None
+        )
+        try:
+            result = dependencies.candidates.generate(  # type: ignore[union-attr]
+                ScanTarget(payload.account_id, payload.shop_id)
+            )
+        except Exception as exc:
+            if isinstance(query, LocalQueryService):
+                query.finish_run(
+                    run_id,  # type: ignore[arg-type]
+                    "failed",
+                    str(redactor.redact(str(exc))),
+                )
+            raise
+        else:
+            if isinstance(query, LocalQueryService):
+                query.finish_run(run_id, "succeeded")  # type: ignore[arg-type]
+            return asdict(result)
+
     @app.post("/api/control/{action}")
     async def control(action: str, payload: ControlRequest, x_csrf_token: str = Header(default="")):
         if payload.mode == "formal" or action in {"start", "formal", "repair", "submit"}:
@@ -275,6 +321,14 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             await scheduler.cancel_active()
             dependencies.query.stop_active_run()
         return result
+
+    @app.get("/api/candidates")
+    async def candidate_preview(
+        account_id: int = Query(ge=1), shop_id: int = Query(ge=1)
+    ):
+        return dependencies.candidates.preview(  # type: ignore[union-attr]
+            ScanTarget(account_id, shop_id)
+        )
 
     @app.get("/api/stats")
     async def stats():

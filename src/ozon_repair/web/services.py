@@ -14,6 +14,7 @@ from ozon_repair.browser.login import LoginState, detect_login_state
 from ozon_repair.browser.rendered_products import RenderedProductTextCollector
 from ozon_repair.browser.sessions import BrowserSessionManager
 from ozon_repair.browser.shop_context import verify_company
+from ozon_repair.candidates.service import CandidateGenerationResult
 from ozon_repair.domain.models import ScanTarget
 from ozon_repair.orchestration.runner import ScanRunner, ScanSummary
 from ozon_repair.orchestration.scheduler import should_offer_makeup_run
@@ -69,6 +70,11 @@ class ScanControlService(Protocol):
     async def resume(self) -> dict[str, str]: ...
     async def stop(self) -> dict[str, str]: ...
     async def formal(self) -> dict[str, str]: ...
+
+
+class CandidateService(Protocol):
+    def generate(self, target: ScanTarget) -> CandidateGenerationResult: ...
+    def preview(self, target: ScanTarget) -> dict[str, object]: ...
 
 
 class QueryService(Protocol):
