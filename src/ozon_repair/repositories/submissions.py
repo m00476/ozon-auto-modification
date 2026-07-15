@@ -1,0 +1,643 @@
+"""Atomic persistence for fail-closed Ozon submission runs."""
+
+import hashlib
+import json
+import sqlite3
+from collections.abc import Callable
+from contextlib import closing
+from datetime import UTC, datetime
+
+from ozon_repair.domain.models import ScanTarget, TaskStatus
+from ozon_repair.submissions.models import (
+    SubmissionItem,
+    SubmissionItemState,
+    SubmissionRun,
+    SubmissionRunDetail,
+    SubmissionState,
+)
+from ozon_repair.translation.service import normalize_chinese
+
+
+class SubmissionConflict(RuntimeError):
+    """The approved snapshot or persistent submission state is no longer safe."""
+
+
+class SubmissionRepository:
+    def __init__(
+        self,
+        connection_factory: Callable[[], sqlite3.Connection],
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._connection_factory = connection_factory
+        self._clock = clock or (lambda: datetime.now(UTC))
+
+    def create(self, target: ScanTarget, review_batch_id: int) -> SubmissionRun:
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                self._validate_target(connection, target)
+                batch = connection.execute(
+                    """SELECT account_id, shop_id, vocabulary_version, task_count,
+                              candidate_digest, status, reviewer_name, approved_at
+                       FROM candidate_review_batches WHERE id=?""",
+                    (review_batch_id,),
+                ).fetchone()
+                if (
+                    batch is None
+                    or batch[0] != target.account_id
+                    or batch[1] != target.shop_id
+                    or batch[5] != "approved"
+                    or not batch[6]
+                    or not batch[7]
+                ):
+                    raise SubmissionConflict("Review batch is not approved for this target")
+
+                candidates = self._audit_ready_candidates(
+                    connection, target, vocabulary_version=batch[2]
+                )
+                digest = self._digest(candidates)
+                if len(candidates) != batch[3] or digest != batch[4]:
+                    raise SubmissionConflict("Approved candidate batch changed before submission")
+
+                now = self._clock().isoformat()
+                try:
+                    cursor = connection.execute(
+                        """INSERT INTO submission_runs
+                           (review_batch_id, account_id, shop_id, candidate_digest,
+                            state, created_at, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            review_batch_id,
+                            target.account_id,
+                            target.shop_id,
+                            digest,
+                            SubmissionState.CANARY_RUNNING,
+                            now,
+                            now,
+                        ),
+                    )
+                except sqlite3.IntegrityError as error:
+                    raise SubmissionConflict(
+                        "A submission run already exists for this batch or shop"
+                    ) from error
+                run_id = int(cursor.lastrowid)
+                for position, candidate in enumerate(candidates, start=1):
+                    connection.execute(
+                        """INSERT INTO submission_run_items
+                           (run_id, task_id, position, item_id, original_name,
+                            proposed_name, state)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            run_id,
+                            candidate["task_id"],
+                            position,
+                            candidate["item_id"],
+                            candidate["current_name"],
+                            candidate["proposed_name"],
+                            SubmissionItemState.PENDING,
+                        ),
+                    )
+                connection.execute(
+                    "UPDATE submission_runs SET canary_task_id=? WHERE id=?",
+                    (candidates[0]["task_id"], run_id),
+                )
+                connection.commit()
+                return self._load_run(connection, run_id)
+            except Exception:
+                connection.rollback()
+                raise
+
+    def claim_canary(self, run_id: int) -> SubmissionItem:
+        return self._claim(run_id, canary=True)
+
+    def claim_next(self, run_id: int) -> SubmissionItem | None:
+        return self._claim(run_id, canary=False)
+
+    def _claim(self, run_id: int, *, canary: bool) -> SubmissionItem | None:
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                run = connection.execute(
+                    "SELECT state, stop_requested FROM submission_runs WHERE id=?",
+                    (run_id,),
+                ).fetchone()
+                expected = (
+                    SubmissionState.CANARY_RUNNING if canary else SubmissionState.RUNNING
+                )
+                if run is None or run[0] != expected or run[1]:
+                    raise SubmissionConflict("Submission run cannot claim another item")
+                item = connection.execute(
+                    """SELECT task_id FROM submission_run_items
+                       WHERE run_id=? AND state=? AND position=?"""
+                    if canary
+                    else """SELECT task_id FROM submission_run_items
+                             WHERE run_id=? AND state=? ORDER BY position LIMIT 1""",
+                    (run_id, SubmissionItemState.PENDING, 1)
+                    if canary
+                    else (run_id, SubmissionItemState.PENDING),
+                ).fetchone()
+                if item is None:
+                    if canary:
+                        raise SubmissionConflict("Canary item is not available")
+                    now = self._clock().isoformat()
+                    connection.execute(
+                        """UPDATE submission_runs
+                           SET state=?, completed_at=?, updated_at=? WHERE id=?""",
+                        (SubmissionState.COMPLETED, now, now, run_id),
+                    )
+                    connection.commit()
+                    return None
+
+                now = self._clock().isoformat()
+                task_id = int(item[0])
+                cursor = connection.execute(
+                    """UPDATE repair_tasks
+                       SET status=?, attempts=attempts+1, updated_at=?
+                       WHERE id=? AND status=? AND attempts=0
+                         AND submitted_at IS NULL""",
+                    (
+                        TaskStatus.PROCESSING,
+                        now,
+                        task_id,
+                        TaskStatus.READY,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise SubmissionConflict("Submission task is no longer claimable")
+                cursor = connection.execute(
+                    """UPDATE submission_run_items
+                       SET state=?, started_at=?
+                       WHERE run_id=? AND task_id=? AND state=?""",
+                    (
+                        SubmissionItemState.PROCESSING,
+                        now,
+                        run_id,
+                        task_id,
+                        SubmissionItemState.PENDING,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise SubmissionConflict("Submission item changed during claim")
+                connection.commit()
+                return self._load_item(connection, run_id, task_id)
+            except Exception:
+                connection.rollback()
+                raise
+
+    def record_submitted(self, run_id: int, task_id: int) -> SubmissionRun:
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                run = connection.execute(
+                    "SELECT state, canary_task_id, stop_requested FROM submission_runs WHERE id=?",
+                    (run_id,),
+                ).fetchone()
+                if run is None or run[0] not in {
+                    SubmissionState.CANARY_RUNNING,
+                    SubmissionState.RUNNING,
+                    SubmissionState.STOP_REQUESTED,
+                }:
+                    raise SubmissionConflict("Submission run cannot accept a result")
+                now = self._clock().isoformat()
+                self._finish_task(
+                    connection,
+                    task_id,
+                    TaskStatus.SUBMITTED,
+                    now,
+                    submitted_at=now,
+                )
+                cursor = connection.execute(
+                    """UPDATE submission_run_items
+                       SET state=?, update_ack=1, draft_ack=1, finished_at=?
+                       WHERE run_id=? AND task_id=? AND state=?""",
+                    (
+                        SubmissionItemState.SUBMITTED,
+                        now,
+                        run_id,
+                        task_id,
+                        SubmissionItemState.PROCESSING,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise SubmissionConflict("Submission item changed before result")
+
+                if task_id == run[1] and run[0] == SubmissionState.CANARY_RUNNING:
+                    state = SubmissionState.AWAITING_CANARY_CONFIRMATION
+                    completed_at = None
+                elif run[2] or run[0] == SubmissionState.STOP_REQUESTED:
+                    state = SubmissionState.STOPPED
+                    completed_at = now
+                else:
+                    pending = connection.execute(
+                        """SELECT count(*) FROM submission_run_items
+                           WHERE run_id=? AND state=?""",
+                        (run_id, SubmissionItemState.PENDING),
+                    ).fetchone()[0]
+                    state = SubmissionState.RUNNING if pending else SubmissionState.COMPLETED
+                    completed_at = None if pending else now
+                connection.execute(
+                    """UPDATE submission_runs
+                       SET state=?, updated_at=?, completed_at=? WHERE id=?""",
+                    (state, now, completed_at, run_id),
+                )
+                connection.commit()
+                return self._load_run(connection, run_id)
+            except Exception:
+                connection.rollback()
+                raise
+
+    def record_failure(
+        self,
+        run_id: int,
+        task_id: int,
+        *,
+        uncertain: bool,
+        error_type: str,
+        error_message: str,
+    ) -> SubmissionRun:
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                now = self._clock().isoformat()
+                self._finish_task(
+                    connection,
+                    task_id,
+                    TaskStatus.SUBMISSION_FAILED,
+                    now,
+                    error_type=error_type,
+                    error_message=error_message,
+                )
+                item_state = (
+                    SubmissionItemState.UNCERTAIN
+                    if uncertain
+                    else SubmissionItemState.FAILED
+                )
+                cursor = connection.execute(
+                    """UPDATE submission_run_items
+                       SET state=?, finished_at=?, error_type=?, error_message=?
+                       WHERE run_id=? AND task_id=? AND state=?""",
+                    (
+                        item_state,
+                        now,
+                        error_type,
+                        error_message,
+                        run_id,
+                        task_id,
+                        SubmissionItemState.PROCESSING,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise SubmissionConflict("Submission item changed before failure")
+                state = (
+                    SubmissionState.STOPPED_UNCERTAIN
+                    if uncertain
+                    else SubmissionState.STOPPED
+                )
+                connection.execute(
+                    """UPDATE submission_runs
+                       SET state=?, stop_requested=1, updated_at=?, completed_at=?,
+                           last_error_type=?, last_error_message=?
+                       WHERE id=?""",
+                    (state, now, now, error_type, error_message, run_id),
+                )
+                connection.commit()
+                return self._load_run(connection, run_id)
+            except Exception:
+                connection.rollback()
+                raise
+
+    def confirm_canary(self, run_id: int, reviewer_name: str) -> SubmissionRun:
+        reviewer = " ".join(reviewer_name.split())
+        if not reviewer or len(reviewer) > 128:
+            raise SubmissionConflict("Canary confirmation reviewer is invalid")
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                now = self._clock().isoformat()
+                cursor = connection.execute(
+                    """UPDATE submission_runs
+                       SET state=?, confirmed_by=?, canary_confirmed_at=?, updated_at=?
+                       WHERE id=? AND state=? AND stop_requested=0""",
+                    (
+                        SubmissionState.RUNNING,
+                        reviewer,
+                        now,
+                        now,
+                        run_id,
+                        SubmissionState.AWAITING_CANARY_CONFIRMATION,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise SubmissionConflict("Canary is not awaiting confirmation")
+                connection.commit()
+                return self._load_run(connection, run_id)
+            except Exception:
+                connection.rollback()
+                raise
+
+    def request_stop(self, run_id: int) -> SubmissionRun:
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    "SELECT state FROM submission_runs WHERE id=?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(run_id)
+                state = SubmissionState(row[0])
+                if state in {
+                    SubmissionState.COMPLETED,
+                    SubmissionState.STOPPED,
+                    SubmissionState.STOPPED_UNCERTAIN,
+                }:
+                    connection.commit()
+                    return self._load_run(connection, run_id)
+                processing = connection.execute(
+                    """SELECT count(*) FROM submission_run_items
+                       WHERE run_id=? AND state=?""",
+                    (run_id, SubmissionItemState.PROCESSING),
+                ).fetchone()[0]
+                now = self._clock().isoformat()
+                next_state = (
+                    SubmissionState.STOP_REQUESTED
+                    if processing
+                    else SubmissionState.STOPPED
+                )
+                connection.execute(
+                    """UPDATE submission_runs
+                       SET state=?, stop_requested=1, updated_at=?, completed_at=?
+                       WHERE id=?""",
+                    (
+                        next_state,
+                        now,
+                        None if processing else now,
+                        run_id,
+                    ),
+                )
+                connection.commit()
+                return self._load_run(connection, run_id)
+            except Exception:
+                connection.rollback()
+                raise
+
+    def recover_interrupted(self) -> int:
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                rows = connection.execute(
+                    """SELECT run_id, task_id FROM submission_run_items
+                       WHERE state=? ORDER BY run_id, position""",
+                    (SubmissionItemState.PROCESSING,),
+                ).fetchall()
+                now = self._clock().isoformat()
+                for run_id, task_id in rows:
+                    connection.execute(
+                        """UPDATE repair_tasks
+                           SET status=?, last_error_type=?, last_error_message=?,
+                               updated_at=? WHERE id=? AND status=?""",
+                        (
+                            TaskStatus.SUBMISSION_FAILED,
+                            "InterruptedSubmission",
+                            "Submission result is uncertain after application restart",
+                            now,
+                            task_id,
+                            TaskStatus.PROCESSING,
+                        ),
+                    )
+                    connection.execute(
+                        """UPDATE submission_run_items
+                           SET state=?, finished_at=?, error_type=?, error_message=?
+                           WHERE run_id=? AND task_id=? AND state=?""",
+                        (
+                            SubmissionItemState.UNCERTAIN,
+                            now,
+                            "InterruptedSubmission",
+                            "Submission result is uncertain after application restart",
+                            run_id,
+                            task_id,
+                            SubmissionItemState.PROCESSING,
+                        ),
+                    )
+                    connection.execute(
+                        """UPDATE submission_runs
+                           SET state=?, stop_requested=1, updated_at=?, completed_at=?,
+                               last_error_type=?, last_error_message=? WHERE id=?""",
+                        (
+                            SubmissionState.STOPPED_UNCERTAIN,
+                            now,
+                            now,
+                            "InterruptedSubmission",
+                            "Submission result is uncertain after application restart",
+                            run_id,
+                        ),
+                    )
+                connection.commit()
+                return len(rows)
+            except Exception:
+                connection.rollback()
+                raise
+
+    def get(self, run_id: int) -> SubmissionRunDetail:
+        with closing(self._connection_factory()) as connection:
+            run = self._load_run(connection, run_id)
+            rows = connection.execute(
+                """SELECT task_id, position, item_id, original_name, proposed_name,
+                          state, update_ack, draft_ack, started_at, finished_at,
+                          error_type, error_message
+                   FROM submission_run_items WHERE run_id=? ORDER BY position""",
+                (run_id,),
+            ).fetchall()
+            return SubmissionRunDetail(
+                run,
+                tuple(self._item_from_row(run_id, row) for row in rows),
+            )
+
+    @staticmethod
+    def _validate_target(connection: sqlite3.Connection, target: ScanTarget) -> None:
+        account = connection.execute(
+            "SELECT enabled FROM accounts WHERE id=?", (target.account_id,)
+        ).fetchone()
+        shop = connection.execute(
+            "SELECT account_id, enabled FROM shops WHERE id=?", (target.shop_id,)
+        ).fetchone()
+        if account is None or not account[0]:
+            raise SubmissionConflict("Account is missing or disabled")
+        if shop is None or shop[0] != target.account_id or not shop[1]:
+            raise SubmissionConflict("Shop is missing, disabled, or owned by another account")
+
+    @staticmethod
+    def _audit_ready_candidates(
+        connection: sqlite3.Connection,
+        target: ScanTarget,
+        *,
+        vocabulary_version: str,
+    ) -> list[dict[str, object]]:
+        rows = connection.execute(
+            """SELECT id, item_id, original_name, proposed_name, translation_id,
+                      attempts, submitted_at
+               FROM repair_tasks WHERE shop_id=? AND status=? ORDER BY id""",
+            (target.shop_id, TaskStatus.READY),
+        ).fetchall()
+        if not rows:
+            raise SubmissionConflict("No ready tasks exist for the approved review")
+        candidates: list[dict[str, object]] = []
+        for row in rows:
+            (
+                task_id,
+                item_id,
+                original_name,
+                proposed_name,
+                translation_id,
+                attempts,
+                submitted,
+            ) = row
+            if not proposed_name or translation_id is None or attempts or submitted:
+                raise SubmissionConflict("Approved candidate task changed before submission")
+            translation = connection.execute(
+                """SELECT normalized_chinese, russian_text, source, approval_state,
+                          vocabulary_version FROM translations WHERE id=?""",
+                (translation_id,),
+            ).fetchone()
+            if (
+                translation is None
+                or translation[1] != proposed_name
+                or translation[2] != "vocabulary"
+                or translation[3] != "approved"
+                or translation[4] != vocabulary_version
+            ):
+                raise SubmissionConflict("Approved translation changed before submission")
+            snapshots = {
+                (snapshot[0], normalize_chinese(snapshot[1]))
+                for snapshot in connection.execute(
+                    """SELECT current_name, chinese_category FROM product_errors
+                       WHERE shop_id=? AND item_id=? ORDER BY id""",
+                    (target.shop_id, item_id),
+                ).fetchall()
+            }
+            if len(snapshots) != 1:
+                raise SubmissionConflict("Approved product snapshot changed before submission")
+            current_name, chinese_category = snapshots.pop()
+            if (
+                original_name != current_name
+                or normalize_chinese(translation[0]) != chinese_category
+            ):
+                raise SubmissionConflict("Approved product snapshot changed before submission")
+            candidates.append(
+                {
+                    "task_id": int(task_id),
+                    "item_id": str(item_id),
+                    "current_name": str(current_name),
+                    "chinese_category": str(chinese_category),
+                    "proposed_name": str(proposed_name),
+                    "translation_id": int(translation_id),
+                    "vocabulary_version": str(vocabulary_version),
+                }
+            )
+        return candidates
+
+    @staticmethod
+    def _digest(candidates: list[dict[str, object]]) -> str:
+        payload = json.dumps(
+            candidates,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    @staticmethod
+    def _finish_task(
+        connection: sqlite3.Connection,
+        task_id: int,
+        status: TaskStatus,
+        now: str,
+        *,
+        submitted_at: str | None = None,
+        error_type: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        cursor = connection.execute(
+            """UPDATE repair_tasks
+               SET status=?, submitted_at=COALESCE(?, submitted_at),
+                   last_error_type=?, last_error_message=?, updated_at=?
+               WHERE id=? AND status=?""",
+            (
+                status,
+                submitted_at,
+                error_type,
+                error_message,
+                now,
+                task_id,
+                TaskStatus.PROCESSING,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise SubmissionConflict("Submission task changed before result")
+
+    def _load_run(self, connection: sqlite3.Connection, run_id: int) -> SubmissionRun:
+        row = connection.execute(
+            """SELECT review_batch_id, account_id, shop_id, candidate_digest, state,
+                      canary_task_id, stop_requested, confirmed_by, created_at,
+                      updated_at, canary_confirmed_at, completed_at,
+                      last_error_type, last_error_message,
+                      (SELECT count(*) FROM submission_run_items WHERE run_id=?)
+               FROM submission_runs WHERE id=?""",
+            (run_id, run_id),
+        ).fetchone()
+        if row is None:
+            raise KeyError(run_id)
+        return SubmissionRun(
+            id=run_id,
+            review_batch_id=row[0],
+            account_id=row[1],
+            shop_id=row[2],
+            candidate_digest=row[3],
+            state=SubmissionState(row[4]),
+            total_count=row[14],
+            canary_task_id=row[5],
+            stop_requested=bool(row[6]),
+            confirmed_by=row[7],
+            created_at=datetime.fromisoformat(row[8]),
+            updated_at=datetime.fromisoformat(row[9]),
+            canary_confirmed_at=self._optional_datetime(row[10]),
+            completed_at=self._optional_datetime(row[11]),
+            last_error_type=row[12],
+            last_error_message=row[13],
+        )
+
+    def _load_item(
+        self, connection: sqlite3.Connection, run_id: int, task_id: int
+    ) -> SubmissionItem:
+        row = connection.execute(
+            """SELECT task_id, position, item_id, original_name, proposed_name,
+                      state, update_ack, draft_ack, started_at, finished_at,
+                      error_type, error_message
+               FROM submission_run_items WHERE run_id=? AND task_id=?""",
+            (run_id, task_id),
+        ).fetchone()
+        if row is None:
+            raise KeyError((run_id, task_id))
+        return self._item_from_row(run_id, row)
+
+    @classmethod
+    def _item_from_row(cls, run_id: int, row: sqlite3.Row) -> SubmissionItem:
+        return SubmissionItem(
+            run_id=run_id,
+            task_id=row[0],
+            position=row[1],
+            item_id=row[2],
+            original_name=row[3],
+            proposed_name=row[4],
+            state=SubmissionItemState(row[5]),
+            update_ack=None if row[6] is None else bool(row[6]),
+            draft_ack=None if row[7] is None else bool(row[7]),
+            started_at=cls._optional_datetime(row[8]),
+            finished_at=cls._optional_datetime(row[9]),
+            error_type=row[10],
+            error_message=row[11],
+        )
+
+    @staticmethod
+    def _optional_datetime(value: str | None) -> datetime | None:
+        return datetime.fromisoformat(value) if value else None

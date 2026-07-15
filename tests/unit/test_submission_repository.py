@@ -1,0 +1,201 @@
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+import pytest
+
+from ozon_repair.db import create_connection_factory, migrate
+from ozon_repair.domain.models import ScanTarget, TaskStatus
+from ozon_repair.repositories.reviews import CandidateReviewRepository
+from ozon_repair.repositories.submissions import (
+    SubmissionConflict,
+    SubmissionRepository,
+)
+from ozon_repair.submissions.models import SubmissionItemState, SubmissionState
+
+
+@dataclass(frozen=True)
+class ApprovedReviewDatabase:
+    factory: object
+    batch_id: int
+    task_ids: tuple[int, ...]
+
+
+def _approved_review_database(tmp_path) -> ApprovedReviewDatabase:  # type: ignore[no-untyped-def]
+    factory = create_connection_factory(tmp_path / "repair.sqlite3")
+    with closing(factory()) as connection, connection:
+        migrate(connection)
+        connection.execute(
+            """INSERT INTO accounts
+               (id, account_code, email_hint, user_data_dir, status, enabled, created_at)
+               VALUES (1, 'account-1', 'masked@example.test', 'profiles/account-1',
+                       'authenticated', 1, '2026-07-15T00:00:00+00:00')"""
+        )
+        connection.execute(
+            """INSERT INTO shops(id, account_id, company_id, display_name, enabled)
+               VALUES (1, 1, 'company-1', 'shop-1', 1)"""
+        )
+        translation_id = connection.execute(
+            """INSERT INTO translations
+               (normalized_chinese, russian_text, source, approval_state,
+                vocabulary_version, created_at, approved_at)
+               VALUES ('测试类目', 'Русское название', 'vocabulary', 'approved',
+                       'v1', '2026-07-15T00:00:00+00:00',
+                       '2026-07-15T00:00:00+00:00')"""
+        ).lastrowid
+        task_ids: list[int] = []
+        for position in range(1, 4):
+            item_id = f"item-{position}"
+            original_name = f"Original {position}"
+            connection.execute(
+                """INSERT INTO product_errors
+                   (shop_id, item_id, offer_id, current_name, chinese_category,
+                    error_code, description, first_seen_at, last_seen_at)
+                   VALUES (1, ?, ?, ?, '测试类目', 'TITLE_ERROR', 'title invalid',
+                           '2026-07-15T00:00:00+00:00',
+                           '2026-07-15T00:00:00+00:00')""",
+                (item_id, f"offer-{position}", original_name),
+            )
+            task_id = connection.execute(
+                """INSERT INTO repair_tasks
+                   (shop_id, item_id, rule_version, original_name, proposed_name,
+                    translation_id, status, created_at, updated_at)
+                   VALUES (1, ?, 'title-v1', ?, 'Русское название', ?,
+                           'awaiting_translation', '2026-07-15T00:00:00+00:00',
+                           '2026-07-15T00:00:00+00:00')""",
+                (item_id, original_name, translation_id),
+            ).lastrowid
+            task_ids.append(int(task_id))
+
+    reviews = CandidateReviewRepository(
+        factory, clock=lambda: datetime(2026, 7, 15, 1, 0, tzinfo=UTC)
+    )
+    target = ScanTarget(1, 1)
+    prepared = reviews.prepare(target)
+    reviews.approve(
+        target,
+        prepared.batch_id,
+        "Reviewer",
+        tuple(sample.task_id for sample in prepared.samples),
+        True,
+    )
+    return ApprovedReviewDatabase(factory, prepared.batch_id, tuple(task_ids))
+
+
+def test_create_run_snapshots_only_approved_digest(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    detail = repository.get(run.id)
+
+    assert run.total_count == 3
+    assert run.state is SubmissionState.CANARY_RUNNING
+    assert run.canary_task_id == database.task_ids[0]
+    assert [item.task_id for item in detail.items] == list(database.task_ids)
+    assert all(item.state is SubmissionItemState.PENDING for item in detail.items)
+
+
+def test_create_refuses_candidate_digest_drift(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    with closing(database.factory()) as connection, connection:  # type: ignore[operator]
+        connection.execute(
+            "UPDATE repair_tasks SET proposed_name='Changed' WHERE id=?",
+            (database.task_ids[0],),
+        )
+
+    with pytest.raises(SubmissionConflict, match="changed"):
+        SubmissionRepository(database.factory).create(  # type: ignore[arg-type]
+            ScanTarget(1, 1), database.batch_id
+        )
+
+
+def test_claim_canary_is_atomic_and_increments_attempts(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+
+    item = repository.claim_canary(run.id)
+
+    assert item.position == 1
+    assert item.state is SubmissionItemState.PROCESSING
+    with pytest.raises(SubmissionConflict):
+        repository.claim_canary(run.id)
+    with closing(database.factory()) as connection:  # type: ignore[operator]
+        row = connection.execute(
+            "SELECT status, attempts FROM repair_tasks WHERE id=?", (item.task_id,)
+        ).fetchone()
+    assert tuple(row) == (TaskStatus.PROCESSING, 1)
+
+
+def test_submitted_canary_pauses_and_confirmation_allows_next(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    canary = repository.claim_canary(run.id)
+
+    paused = repository.record_submitted(run.id, canary.task_id)
+
+    assert paused.state is SubmissionState.AWAITING_CANARY_CONFIRMATION
+    with pytest.raises(SubmissionConflict):
+        repository.claim_next(run.id)
+    running = repository.confirm_canary(run.id, "马允杰")
+    second = repository.claim_next(run.id)
+    assert running.state is SubmissionState.RUNNING
+    assert running.confirmed_by == "马允杰"
+    assert second is not None and second.position == 2
+
+
+def test_failure_stops_run_and_prevents_new_claim(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    canary = repository.claim_canary(run.id)
+
+    stopped = repository.record_failure(
+        run.id,
+        canary.task_id,
+        uncertain=True,
+        error_type="TimeoutError",
+        error_message="acknowledgement timeout",
+    )
+
+    assert stopped.state is SubmissionState.STOPPED_UNCERTAIN
+    with pytest.raises(SubmissionConflict):
+        repository.claim_next(run.id)
+    detail = repository.get(run.id)
+    assert detail.items[0].state is SubmissionItemState.UNCERTAIN
+
+
+def test_stop_request_prevents_claiming_another_item(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    canary = repository.claim_canary(run.id)
+    repository.record_submitted(run.id, canary.task_id)
+    repository.confirm_canary(run.id, "Reviewer")
+
+    stopped = repository.request_stop(run.id)
+
+    assert stopped.state is SubmissionState.STOPPED
+    with pytest.raises(SubmissionConflict):
+        repository.claim_next(run.id)
+
+
+def test_recover_interrupted_marks_processing_item_uncertain(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    canary = repository.claim_canary(run.id)
+
+    recovered = repository.recover_interrupted()
+
+    assert recovered == 1
+    detail = repository.get(run.id)
+    assert detail.run.state is SubmissionState.STOPPED_UNCERTAIN
+    assert detail.items[0].state is SubmissionItemState.UNCERTAIN
+    with closing(database.factory()) as connection:  # type: ignore[operator]
+        status = connection.execute(
+            "SELECT status FROM repair_tasks WHERE id=?", (canary.task_id,)
+        ).fetchone()[0]
+    assert status == TaskStatus.SUBMISSION_FAILED
