@@ -22,10 +22,10 @@ def create_connection_factory(
 
 def migrate(connection: sqlite3.Connection) -> None:
     connection.execute("PRAGMA foreign_keys=ON")
-    if connection.execute("PRAGMA user_version").fetchone()[0] >= 1:
-        return
-    connection.executescript(
-        """
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if version < 1:
+        connection.executescript(
+            """
         CREATE TABLE accounts (
             id INTEGER PRIMARY KEY, account_code TEXT NOT NULL UNIQUE,
             email_hint TEXT NOT NULL, user_data_dir TEXT NOT NULL UNIQUE,
@@ -74,5 +74,46 @@ def migrate(connection: sqlite3.Connection) -> None:
         );
         PRAGMA user_version=1;
         """
-    )
-    connection.commit()
+        )
+        connection.commit()
+        version = 1
+    if version < 2:
+        try:
+            connection.executescript(
+                """
+                BEGIN;
+                CREATE TABLE candidate_review_batches (
+                    id INTEGER PRIMARY KEY,
+                    account_id INTEGER NOT NULL REFERENCES accounts(id),
+                    shop_id INTEGER NOT NULL REFERENCES shops(id),
+                    vocabulary_version TEXT NOT NULL,
+                    sample_policy_version TEXT NOT NULL,
+                    task_count INTEGER NOT NULL CHECK(task_count > 0),
+                    candidate_digest TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('pending', 'approved')),
+                    reviewer_name TEXT,
+                    created_at TEXT NOT NULL,
+                    approved_at TEXT,
+                    UNIQUE(shop_id, candidate_digest, sample_policy_version)
+                );
+                CREATE INDEX candidate_review_batches_target_idx
+                    ON candidate_review_batches(account_id, shop_id, status);
+                CREATE TABLE candidate_review_samples (
+                    batch_id INTEGER NOT NULL
+                        REFERENCES candidate_review_batches(id) ON DELETE CASCADE,
+                    task_id INTEGER NOT NULL REFERENCES repair_tasks(id),
+                    sample_order INTEGER NOT NULL,
+                    chinese_category TEXT NOT NULL,
+                    current_name TEXT NOT NULL,
+                    proposed_name TEXT NOT NULL,
+                    confirmed_at TEXT,
+                    PRIMARY KEY(batch_id, task_id),
+                    UNIQUE(batch_id, sample_order)
+                );
+                PRAGMA user_version=2;
+                COMMIT;
+                """
+            )
+        except Exception:
+            connection.rollback()
+            raise
