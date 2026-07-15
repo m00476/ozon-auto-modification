@@ -7,6 +7,7 @@ from ozon_repair.candidates.service import CandidateGenerationConflict
 from ozon_repair.db import migrate
 from ozon_repair.domain.models import ScanTarget, TaskStatus
 from ozon_repair.repositories.candidates import CandidateRepository
+from ozon_repair.repositories.translations import TranslationRepository
 
 
 @pytest.fixture
@@ -427,6 +428,52 @@ def test_preview_fails_closed_for_mixed_vocabulary_versions(candidate_db) -> Non
 
 
 @pytest.mark.parametrize(
+    ("translation_id", "proposed_name", "insert_translation"),
+    [
+        (None, "Кошельки", False),
+        (999, "Кошельки", False),
+        (1, None, True),
+        (1, "", True),
+    ],
+    ids=["missing_translation_id", "dangling_translation", "null_title", "empty_title"],
+)
+def test_preview_fails_closed_instead_of_hiding_incomplete_awaiting_task(
+    candidate_db,
+    translation_id: int | None,
+    proposed_name: str | None,
+    insert_translation: bool,
+) -> None:
+    with candidate_db() as connection:
+        if insert_translation:
+            _insert_translation(
+                connection,
+                translation_id=1,
+                category="钱包",
+                russian="Кошельки",
+            )
+        _insert_task(
+            connection,
+            task_id=1,
+            status="awaiting_translation",
+            proposed_name=proposed_name,
+            translation_id=translation_id,
+        )
+        _insert_snapshot(
+            connection,
+            snapshot_id=1,
+            item_id="item-1",
+            current_name="Wallet",
+            category="钱包",
+        )
+    before = (_rows(candidate_db, "translations"), _rows(candidate_db, "repair_tasks"))
+
+    with pytest.raises(CandidateGenerationConflict, match="preview"):
+        CandidateRepository(candidate_db).preview(ScanTarget(1, 10))
+
+    assert (_rows(candidate_db, "translations"), _rows(candidate_db, "repair_tasks")) == before
+
+
+@pytest.mark.parametrize(
     "target",
     [
         ScanTarget(3, 30),
@@ -706,13 +753,99 @@ def test_generate_starts_transaction_before_reading(tmp_path: Path) -> None:
         vocabulary_version="manual-v1",
     )
 
-    begin_index = next(
-        index for index, value in enumerate(statements) if value.startswith("BEGIN")
-    )
+    begin_statements = [value for value in statements if value.startswith("BEGIN")]
+    assert begin_statements == ["BEGIN IMMEDIATE"]
+    begin_index = statements.index("BEGIN IMMEDIATE")
     first_select_index = next(
         index for index, value in enumerate(statements) if value.lstrip().startswith("SELECT")
     )
     assert begin_index < first_select_index
+
+
+def test_generate_immediate_transaction_blocks_competing_writer(candidate_db, monkeypatch) -> None:
+    with candidate_db() as connection:
+        database = connection.execute("PRAGMA database_list").fetchone()[2]
+        _insert_task(connection, task_id=1)
+        _insert_snapshot(
+            connection,
+            snapshot_id=1,
+            item_id="item-1",
+            current_name="Wallet",
+            category="钱包",
+        )
+    original = TranslationRepository.approve_batch_strict
+    lock_observed = False
+
+    def approve_while_probing_lock(
+        repository,
+        entries,
+        *,
+        vocabulary_version,
+        connection,
+    ):
+        nonlocal lock_observed
+        with sqlite3.connect(database, timeout=0) as contender:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                contender.execute(
+                    """INSERT INTO accounts
+                       (id, account_code, email_hint, user_data_dir, status, created_at)
+                       VALUES (99, 'contender', 'c', 'contender', 'authenticated', '2026-07-15')"""
+                )
+            lock_observed = True
+        return original(
+            repository,
+            entries,
+            vocabulary_version=vocabulary_version,
+            connection=connection,
+        )
+
+    monkeypatch.setattr(
+        TranslationRepository,
+        "approve_batch_strict",
+        approve_while_probing_lock,
+    )
+
+    CandidateRepository(candidate_db).generate(
+        ScanTarget(1, 10),
+        {"钱包": "Кошельки"},
+        vocabulary_version="manual-v1",
+    )
+
+    assert lock_observed
+
+
+def test_preview_uses_one_explicit_transaction_and_closes_connection(tmp_path: Path) -> None:
+    database = tmp_path / "preview-transaction.sqlite3"
+    statements: list[str] = []
+    opened_connections: list[sqlite3.Connection] = []
+
+    def connection_factory() -> sqlite3.Connection:
+        connection = sqlite3.connect(database)
+        connection.set_trace_callback(statements.append)
+        opened_connections.append(connection)
+        return connection
+
+    with connection_factory() as connection:
+        migrate(connection)
+        connection.execute(
+            """INSERT INTO accounts
+               (id, account_code, email_hint, user_data_dir, status, enabled, created_at)
+               VALUES (1, 'a', 'a', 'a', 'authenticated', 1, '2026-07-15')"""
+        )
+        connection.execute(
+            """INSERT INTO shops (id, account_id, company_id, display_name, enabled)
+               VALUES (10, 1, 'c', 's', 1)"""
+        )
+    opened_connections.clear()
+    statements.clear()
+
+    result = CandidateRepository(connection_factory).preview(ScanTarget(1, 10))
+
+    assert result["tasks"] == []
+    assert statements[0] == "BEGIN"
+    assert statements[-1] == "COMMIT"
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened_connections[0].execute("SELECT 1")
 
 
 @pytest.mark.parametrize("target", [ScanTarget(3, 30), ScanTarget(1, 12), ScanTarget(2, 10)])

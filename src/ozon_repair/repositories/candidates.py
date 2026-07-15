@@ -45,7 +45,7 @@ class CandidateRepository:
         vocabulary_version: str,
     ) -> CandidateGenerationResult:
         with closing(self._connection_factory()) as connection, connection:
-            connection.execute("BEGIN")
+            connection.execute("BEGIN IMMEDIATE")
             self._validate_target(connection, target)
             normalized_vocabulary = self._normalize_vocabulary(vocabulary)
             task_rows = connection.execute(
@@ -126,34 +126,39 @@ class CandidateRepository:
             )
 
     def preview(self, target: ScanTarget) -> dict[str, object]:
-        with closing(self._connection_factory()) as connection:
+        with closing(self._connection_factory()) as connection, connection:
+            connection.execute("BEGIN")
             self._validate_target(connection, target)
             rows = connection.execute(
-                """SELECT task.id, task.item_id, task.proposed_name, task.status,
+                """SELECT task.id, task.item_id, task.proposed_name, task.translation_id,
+                          task.status,
                           translation.normalized_chinese, translation.russian_text,
                           translation.source, translation.approval_state,
                           translation.vocabulary_version
                    FROM repair_tasks AS task
-                   JOIN translations AS translation ON translation.id = task.translation_id
+                   LEFT JOIN translations AS translation ON translation.id = task.translation_id
                    WHERE task.shop_id = ? AND task.status = ?
-                     AND task.proposed_name IS NOT NULL AND task.proposed_name != ''
                    ORDER BY task.id""",
                 (target.shop_id, TaskStatus.AWAITING_TRANSLATION),
             ).fetchall()
             tasks: list[dict[str, object]] = []
             versions: set[str] = set()
             for row in rows:
+                if not row[2] or row[3] is None or row[5] is None:
+                    raise CandidateGenerationConflict(
+                        f"Invalid preview translation for task {row[0]}"
+                    )
                 current_name, chinese_category = self._snapshot_for_task(
                     connection,
                     target.shop_id,
                     row[1],
                 )
                 if (
-                    chinese_category != row[4]
-                    or row[2] != row[5]
-                    or row[6] != "vocabulary"
-                    or row[7] != "approved"
-                    or not row[8]
+                    chinese_category != row[5]
+                    or row[2] != row[6]
+                    or row[7] != "vocabulary"
+                    or row[8] != "approved"
+                    or not row[9]
                 ):
                     raise CandidateGenerationConflict(
                         f"Invalid preview translation for task {row[0]}"
@@ -165,10 +170,10 @@ class CandidateRepository:
                         "current_name": current_name,
                         "chinese_category": chinese_category,
                         "proposed_name": row[2],
-                        "status": row[3],
+                        "status": row[4],
                     }
                 )
-                versions.add(row[8])
+                versions.add(row[9])
 
             if len(versions) > 1:
                 raise CandidateGenerationConflict("Mixed preview vocabulary versions")
