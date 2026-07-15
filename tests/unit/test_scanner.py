@@ -1,5 +1,9 @@
 import pytest
 
+from ozon_repair.browser.rendered_products import (
+    RenderedProductCollectionError,
+    RenderedProductText,
+)
 from ozon_repair.ozon.scanner import CompanyMismatch, CursorLoopError, ProductScanner
 from ozon_repair.ozon.transport import AuthenticationRequired, PageFetchTransport
 
@@ -120,6 +124,89 @@ async def test_scanner_stops_when_response_product_belongs_to_another_company(
 
     with pytest.raises(CompanyMismatch):
         _ = [item async for item in ProductScanner(fake_transport).scan(company_id="shop-1")]
+
+
+class CollectorSpy:
+    def __init__(self, values: dict[str, RenderedProductText]) -> None:
+        self.values = values
+        self.calls: list[list[str]] = []
+
+    async def collect(self, offer_ids: list[str]) -> dict[str, RenderedProductText]:
+        self.calls.append(offer_ids)
+        return self.values
+
+
+@pytest.mark.asyncio
+async def test_scanner_overlays_complete_rendered_title_and_category(fake_transport) -> None:
+    fake_transport.queue_fixture("list_by_filter_page_1.json")
+    collector = CollectorSpy(
+        {
+            "offer-1": RenderedProductText(
+                current_name="Правильное русское название",
+                chinese_category="正确中文类目",
+            )
+        }
+    )
+    scanner = ProductScanner(
+        fake_transport,
+        max_pages=1,
+        rendered_text_collector=collector,
+    )
+
+    errors = [item async for item in scanner.scan(company_id="shop-1")]
+
+    assert collector.calls == [["offer-1"]]
+    assert len(errors) == 1
+    assert errors[0].item_id == "item-1"
+    assert errors[0].offer_id == "offer-1"
+    assert errors[0].current_name == "Правильное русское название"
+    assert errors[0].chinese_category == "正确中文类目"
+    assert errors[0].error_code == "DESCRIPTION_DECLINE"
+    assert errors[0].attribute_id == "4180"
+
+
+@pytest.mark.asyncio
+async def test_scanner_rejects_incomplete_rendered_mapping_before_first_yield(
+    fake_transport,
+) -> None:  # type: ignore[no-untyped-def]
+    fake_transport.queue_fixture("list_by_filter_page_1.json")
+    scanner = ProductScanner(
+        fake_transport,
+        max_pages=1,
+        rendered_text_collector=CollectorSpy({}),
+    )
+
+    yielded = []
+    with pytest.raises(RenderedProductCollectionError, match="cover"):
+        async for error in scanner.scan(company_id="shop-1"):
+            yielded.append(error)
+
+    assert yielded == []
+
+
+@pytest.mark.asyncio
+async def test_scanner_rejects_duplicate_api_offers_before_collecting(
+    fake_transport,
+) -> None:  # type: ignore[no-untyped-def]
+    product = {
+        "company_id": "shop-1",
+        "item_id": "item-1",
+        "part_item": {"offer_id": "duplicate", "name": "mixed"},
+        "part_category": {"texts": {"category_name": "mixed"}},
+        "part_errors": {"errors": []},
+    }
+    fake_transport.queue_response({"cursor": "", "products": [product, dict(product)]})
+    collector = CollectorSpy({})
+    scanner = ProductScanner(
+        fake_transport,
+        max_pages=1,
+        rendered_text_collector=collector,
+    )
+
+    with pytest.raises(RenderedProductCollectionError, match="invalid offer IDs"):
+        _ = [item async for item in scanner.scan(company_id="shop-1")]
+
+    assert collector.calls == []
 
 
 class _StatusPage:

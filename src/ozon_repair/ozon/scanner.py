@@ -1,9 +1,13 @@
 """Cursor-based parsing of Ozon validation failures."""
 
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Protocol
 
+from ozon_repair.browser.rendered_products import (
+    RenderedProductCollectionError,
+    RenderedProductText,
+)
 from ozon_repair.browser.shop_context import CompanyMismatch
 from ozon_repair.domain.models import ProductError
 from ozon_repair.ozon.transport import OzonResponse, OzonTransport
@@ -11,6 +15,13 @@ from ozon_repair.ozon.transport import OzonResponse, OzonTransport
 
 class CursorLoopError(RuntimeError):
     """An Ozon response repeated a cursor and would not terminate."""
+
+
+class RenderedTextCollector(Protocol):
+    async def collect(
+        self, expected_offer_ids: Sequence[str]
+    ) -> Mapping[str, RenderedProductText]:
+        """Return exact rendered text for every expected offer."""
 
 
 class ProductScanner:
@@ -44,11 +55,18 @@ class ProductScanner:
         "PART_DETAILED_STOCK",
     )
 
-    def __init__(self, transport: OzonTransport, *, max_pages: int | None = None) -> None:
+    def __init__(
+        self,
+        transport: OzonTransport,
+        *,
+        max_pages: int | None = None,
+        rendered_text_collector: RenderedTextCollector | None = None,
+    ) -> None:
         if max_pages is not None and max_pages < 1:
             raise ValueError("max_pages must be positive")
         self._transport = transport
         self._max_pages = max_pages
+        self._rendered_text_collector = rendered_text_collector
 
     async def scan(self, *, company_id: str) -> AsyncIterator[ProductError]:
         cursor = ""
@@ -60,13 +78,16 @@ class ProductScanner:
             )
             pages_read += 1
             payload = self._payload(response)
-            products = payload.get("products") or []
+            products = list(payload.get("products") or [])
             if not products:
                 return
 
             for product in products:
                 self._verify_product_company(product, company_id)
-                for error in self._parse_product(product):
+            rendered_texts = await self._rendered_texts(products)
+            for product in products:
+                offer_id = str((product.get("part_item") or {}).get("offer_id", ""))
+                for error in self._parse_product(product, rendered_texts.get(offer_id)):
                     yield error
 
             if self._max_pages is not None and pages_read >= self._max_pages:
@@ -78,6 +99,28 @@ class ProductScanner:
                 raise CursorLoopError("Ozon product scan returned a repeated cursor")
             seen_cursors.add(next_cursor)
             cursor = next_cursor
+
+    async def _rendered_texts(
+        self, products: Sequence[Mapping[str, Any]]
+    ) -> Mapping[str, RenderedProductText]:
+        if self._rendered_text_collector is None:
+            return {}
+        offer_ids = [
+            str((product.get("part_item") or {}).get("offer_id", "")).strip()
+            for product in products
+        ]
+        if any(not offer_id for offer_id in offer_ids) or len(set(offer_ids)) != len(
+            offer_ids
+        ):
+            raise RenderedProductCollectionError(
+                "Ozon API page contained invalid offer IDs"
+            )
+        rendered = await self._rendered_text_collector.collect(offer_ids)
+        if set(rendered) != set(offer_ids):
+            raise RenderedProductCollectionError(
+                "rendered Ozon products did not cover the API page"
+            )
+        return rendered
 
     def _request_body(self, *, company_id: str, cursor: str) -> dict[str, Any]:
         return {
@@ -113,7 +156,9 @@ class ProductScanner:
         return response
 
     @staticmethod
-    def _parse_product(product: Mapping[str, Any]) -> list[ProductError]:
+    def _parse_product(
+        product: Mapping[str, Any], rendered_text: RenderedProductText | None = None
+    ) -> list[ProductError]:
         part_item = product.get("part_item") or {}
         category_texts = (product.get("part_category") or {}).get("texts") or {}
         errors = (product.get("part_errors") or {}).get("errors") or []
@@ -123,8 +168,16 @@ class ProductScanner:
                 shop_id=0,
                 item_id=str(product.get("item_id", "")),
                 offer_id=str(part_item.get("offer_id", "")),
-                current_name=str(part_item.get("name", "")),
-                chinese_category=str(category_texts.get("category_name", "")),
+                current_name=(
+                    rendered_text.current_name
+                    if rendered_text is not None
+                    else str(part_item.get("name", ""))
+                ),
+                chinese_category=(
+                    rendered_text.chinese_category
+                    if rendered_text is not None
+                    else str(category_texts.get("category_name", ""))
+                ),
                 error_code=str(error.get("code", "")),
                 attribute_id=(
                     str(error["attribute_id"])
