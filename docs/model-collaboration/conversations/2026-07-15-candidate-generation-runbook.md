@@ -23,6 +23,8 @@ $Worktree = 'D:\ozon_zidongxiugai\.worktrees\local-title-candidates'
 $Python = 'D:\ozon_zidongxiugai\.venv\Scripts\python.exe'
 $DataDir = 'D:\ozon_zidongxiugai\data\live-pilot-2026-07-15-03'
 $Database = Join-Path $DataDir 'repair.sqlite3'
+$Wal = "$Database-wal"
+$Shm = "$Database-shm"
 $StdoutLog = Join-Path $DataDir 'candidate-generation.stdout.log'
 $StderrLog = Join-Path $DataDir 'candidate-generation.stderr.log'
 
@@ -49,8 +51,12 @@ if ($LASTEXITCODE -ne 0) { throw 'compileall failed' }
 git diff --check
 if ($LASTEXITCODE -ne 0) { throw 'git diff --check failed' }
 
-git status --porcelain=v1
+$GitStatus = @(git status --porcelain=v1)
 if ($LASTEXITCODE -ne 0) { throw 'git status failed' }
+if ($GitStatus.Count -ne 0) {
+    $GitStatus | ForEach-Object { Write-Host $_ }
+    throw 'git worktree is not clean'
+}
 ```
 
 真实运行前，`git status --porcelain=v1` 必须为空；运行手册已经提交，数据和日志不得进入 Git。
@@ -119,16 +125,31 @@ if actual != expected:
 '@
 & $Python -c $PreflightCode $Database
 if ($LASTEXITCODE -ne 0) { throw 'database preflight failed' }
+
+# Python 的只读连接已经退出并关闭。此时不得有未合并的 WAL 内容。
+if (Test-Path -LiteralPath $Wal) {
+    $WalLength = (Get-Item -LiteralPath $Wal).Length
+    if ($WalLength -ne 0) { throw "non-empty WAL after read-only preflight: $WalLength bytes" }
+}
+$ShmLength = if (Test-Path -LiteralPath $Shm) { (Get-Item -LiteralPath $Shm).Length } else { 0 }
+Write-Host "closed-read WAL bytes: 0; SHM bytes: $ShmLength"
 ```
 
 ## 5. 停机备份闸门
 
-前置计数通过且服务仍处于停止状态后，生成一次时间戳备份，禁止覆盖已有文件。必须同时满足原库与备份字节数相同、SHA-256 相同。
+前置计数通过且服务仍处于停止状态后，生成一次时间戳备份，禁止覆盖已有文件。备份前再次要求 `repair.sqlite3-wal` 不存在或长度为 0；若它非空，说明主库可能不是完整快照，必须中止，且禁止自行执行 checkpoint。`repair.sqlite3-shm` 是 WAL 共享内存索引，不是数据库内容；在 WAL 已确认不存在或为 0 后，可以仅记录其长度，但不得把它当作主库内容复制到备份。必须同时满足原库与备份字节数相同、SHA-256 相同。
 
 ```powershell
 $Timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $Backup = Join-Path $DataDir "repair.before-candidates-$Timestamp.sqlite3"
 if (Test-Path -LiteralPath $Backup) { throw 'backup target already exists' }
+
+if (Test-Path -LiteralPath $Wal) {
+    $WalLength = (Get-Item -LiteralPath $Wal).Length
+    if ($WalLength -ne 0) { throw "non-empty WAL before backup: $WalLength bytes; do not checkpoint" }
+}
+$ShmLength = if (Test-Path -LiteralPath $Shm) { (Get-Item -LiteralPath $Shm).Length } else { 0 }
+Write-Host "pre-backup WAL bytes: 0; SHM metadata bytes (not copied): $ShmLength"
 
 Copy-Item -LiteralPath $Database -Destination $Backup
 $SourceFile = Get-Item -LiteralPath $Database
@@ -154,44 +175,50 @@ if ($SourceHash -ne $BackupHash) { throw 'backup SHA-256 mismatch' }
 
 删除同名旧日志，确保日志只包含本次运行。子进程必须继承工作树 `src` 的 `PYTHONPATH`。启动本地服务不会启动 Chrome；本次禁止调用任何登录初始化、重新验证或扫描接口。
 
-```powershell
-Remove-Item -LiteralPath $StdoutLog, $StderrLog -Force -ErrorAction SilentlyContinue
-$PreviousPythonPath = $env:PYTHONPATH
-$env:PYTHONPATH = Join-Path $Worktree 'src'
-try {
-    $Server = Start-Process -FilePath $Python `
-        -ArgumentList @('-m', 'ozon_repair.main', '--data-dir', $DataDir) `
-        -WorkingDirectory $Worktree `
-        -WindowStyle Hidden `
-        -RedirectStandardOutput $StdoutLog `
-        -RedirectStandardError $StderrLog `
-        -PassThru
-}
-finally {
-    $env:PYTHONPATH = $PreviousPythonPath
-}
+**第 6 至第 10 节的 PowerShell 代码块是同一个脚本的连续片段，必须按顺序合并到一个 `.ps1` 中一次执行，禁止逐段运行。** 外层 `try/catch/finally` 从本节开始，到第 10 节结束；健康检查、CSRF 提取、唯一 POST、后置验证和日志检查全部位于该 `try` 内。POST 本身没有重试逻辑。
 
-$Deadline = (Get-Date).AddSeconds(30)
-do {
-    if ($Server.HasExited) { throw "local service exited early with code $($Server.ExitCode)" }
+```powershell
+$Server = $null
+$PrimaryError = $null
+$CleanupErrors = [System.Collections.Generic.List[string]]::new()
+try {
+    Remove-Item -LiteralPath $StdoutLog, $StderrLog -Force -ErrorAction SilentlyContinue
+    $PreviousPythonPath = $env:PYTHONPATH
+    $env:PYTHONPATH = Join-Path $Worktree 'src'
     try {
-        $Home = Invoke-WebRequest -Uri 'http://127.0.0.1:8765/' -UseBasicParsing -TimeoutSec 2
+        $Server = Start-Process -FilePath $Python `
+            -ArgumentList @('-m', 'ozon_repair.main', '--data-dir', $DataDir) `
+            -WorkingDirectory $Worktree `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $StdoutLog `
+            -RedirectStandardError $StderrLog `
+            -PassThru
     }
-    catch {
-        $Home = $null
+    finally {
+        $env:PYTHONPATH = $PreviousPythonPath
     }
-    if ($Home -and $Home.StatusCode -eq 200) { break }
-    Start-Sleep -Milliseconds 250
-} while ((Get-Date) -lt $Deadline)
-if (-not $Home -or $Home.StatusCode -ne 200) { throw 'localhost service did not become healthy' }
+
+    $Deadline = (Get-Date).AddSeconds(30)
+    do {
+        if ($Server.HasExited) { throw "local service exited early with code $($Server.ExitCode)" }
+        try {
+            $Home = Invoke-WebRequest -Uri 'http://127.0.0.1:8765/' -UseBasicParsing -TimeoutSec 2
+        }
+        catch {
+            $Home = $null
+        }
+        if ($Home -and $Home.StatusCode -eq 200) { break }
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $Deadline)
+    if (-not $Home -or $Home.StatusCode -ne 200) { throw 'localhost service did not become healthy' }
 ```
 
 服务健康后再次检查 pilot Chrome 数量必须仍为 0：
 
 ```powershell
-$PilotChromes = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" |
-    Where-Object { $_.CommandLine -and $_.CommandLine -like '*live-pilot-2026-07-15-03*profiles*' })
-if ($PilotChromes.Count -ne 0) { throw 'service startup created pilot Chrome unexpectedly' }
+    $PilotChromes = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" |
+        Where-Object { $_.CommandLine -and $_.CommandLine -like '*live-pilot-2026-07-15-03*profiles*' })
+    if ($PilotChromes.Count -ne 0) { throw 'service startup created pilot Chrome unexpectedly' }
 ```
 
 ## 7. 只发送一次明确候选请求
@@ -199,29 +226,35 @@ if ($PilotChromes.Count -ne 0) { throw 'service startup created pilot Chrome une
 从首页 HTML 提取 CSRF token。只有 token 非空时，才能向明确目标 `account_id=1`、`shop_id=1` 发送一次且仅一次 POST：
 
 ```powershell
-$Match = [regex]::Match(
-    $Home.Content,
-    '<meta\s+name=["'']csrf-token["'']\s+content=["'']([^"'']+)["'']'
-)
-if (-not $Match.Success) { throw 'CSRF token not found' }
-$Csrf = $Match.Groups[1].Value
-if ([string]::IsNullOrWhiteSpace($Csrf)) { throw 'CSRF token is empty' }
+    $Match = [regex]::Match(
+        $Home.Content,
+        '<meta\s+name=["'']csrf-token["'']\s+content=["'']([^"'']+)["'']'
+    )
+    if (-not $Match.Success) { throw 'CSRF token not found' }
+    $Csrf = $Match.Groups[1].Value
+    if ([string]::IsNullOrWhiteSpace($Csrf)) { throw 'CSRF token is empty' }
 
-$Body = @{ mode = 'candidate'; account_id = 1; shop_id = 1 } | ConvertTo-Json -Compress
-$Result = Invoke-RestMethod `
-    -Uri 'http://127.0.0.1:8765/api/control/candidates' `
-    -Method Post `
-    -ContentType 'application/json' `
-    -Headers @{ 'X-CSRF-Token' = $Csrf } `
-    -Body $Body
+    $Body = @{ mode = 'candidate'; account_id = 1; shop_id = 1 } | ConvertTo-Json -Compress
+    # 唯一一次 POST。失败时由外层 catch/finally 接管，禁止重新发送。
+    $Result = Invoke-RestMethod `
+        -Uri 'http://127.0.0.1:8765/api/control/candidates' `
+        -Method Post `
+        -ContentType 'application/json' `
+        -Headers @{ 'X-CSRF-Token' = $Csrf } `
+        -Body $Body
 
-$ExpectedResponse = @{ categories = 9; tasks = 64; created = 64; reused = 0 }
-foreach ($Name in $ExpectedResponse.Keys) {
-    if ([int]$Result.$Name -ne $ExpectedResponse[$Name]) {
-        throw "candidate response mismatch for $Name"
+    $ExpectedProperties = @('categories', 'created', 'reused', 'tasks')
+    $ActualProperties = @($Result.PSObject.Properties.Name | Sort-Object)
+    if (($ActualProperties -join ',') -ne ($ExpectedProperties -join ',')) {
+        throw "candidate response property mismatch: $($ActualProperties -join ',')"
     }
-}
-$Result | ConvertTo-Json -Compress
+    $ExpectedResponse = @{ categories = 9; tasks = 64; created = 64; reused = 0 }
+    foreach ($Name in $ExpectedResponse.Keys) {
+        if ([int]$Result.$Name -ne $ExpectedResponse[$Name]) {
+            throw "candidate response mismatch for $Name"
+        }
+    }
+    $Result | ConvertTo-Json -Compress
 ```
 
 期望响应必须精确等价于：
@@ -230,7 +263,7 @@ $Result | ConvertTo-Json -Compress
 {"categories":9,"tasks":64,"created":64,"reused":0}
 ```
 
-请求失败、超时或响应不一致时禁止重试；立即进入“停止运行”步骤并保留数据库、备份和日志。
+请求失败、超时或响应不一致时禁止重试；外层 `finally` 会立即执行精确停机和复核，并保留数据库、备份和日志。
 
 ## 8. 后置数据闸门
 
@@ -353,26 +386,80 @@ if ($LogHits.Count -ne 0) {
     $LogHits | Select-Object Path, LineNumber, Line | Format-Table -AutoSize
     throw 'forbidden external or mutation marker found in logs'
 }
+
+# 只等待 access log 落盘，不发送任何新请求。
+$AccessDeadline = (Get-Date).AddSeconds(5)
+do {
+    $PostHits = @(Select-String -LiteralPath $StdoutLog, $StderrLog `
+        -Pattern '"POST /api/control/candidates HTTP/[0-9.]+"\s+\d{3}' `
+        -ErrorAction SilentlyContinue)
+    if ($PostHits.Count -ge 1) { break }
+    Start-Sleep -Milliseconds 100
+} while ((Get-Date) -lt $AccessDeadline)
+if ($PostHits.Count -ne 1) {
+    throw "candidate POST access-log count must equal 1; actual=$($PostHits.Count)"
+}
 ```
 
 这项检查是本地运行证据，不替代代码中的零调用集成测试；两者都必须通过。
 
-## 10. 停止运行与最终闸门
+## 10. 无条件停止运行与最终闸门
 
-无论成功或失败，都只停止本手册启动的 `$Server` PID：
+以下片段关闭第 6 节开始的外层 `try`。无论成功或失败，`finally` 都只尝试停止本手册保存的 `$Server.Id`，等待它结束，并复核端口和 pilot Chrome。清理错误单独收集：若存在原始业务异常，最终重新抛出原始 `ErrorRecord`，清理错误只作为警告，不能遮蔽它；只有不存在原始异常时，清理错误才作为失败抛出。
 
 ```powershell
-if ($Server -and -not $Server.HasExited) {
-    Stop-Process -Id $Server.Id
-    Wait-Process -Id $Server.Id -Timeout 15 -ErrorAction SilentlyContinue
+}
+catch {
+    $PrimaryError = $_
+}
+finally {
+    if ($null -ne $Server) {
+        try {
+            if (-not $Server.HasExited) {
+                Stop-Process -Id $Server.Id -ErrorAction Stop
+            }
+            Wait-Process -Id $Server.Id -Timeout 15 -ErrorAction SilentlyContinue
+            $Server.Refresh()
+            if (-not $Server.HasExited) {
+                $CleanupErrors.Add("server PID $($Server.Id) did not exit")
+            }
+        }
+        catch {
+            $CleanupErrors.Add("server PID $($Server.Id) cleanup failed: $($_.Exception.Message)")
+        }
+    }
+
+    try {
+        $PortListeners = @(Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue)
+        if ($PortListeners.Count -ne 0) {
+            $CleanupErrors.Add("port 8765 listener count after shutdown: $($PortListeners.Count)")
+        }
+    }
+    catch {
+        $CleanupErrors.Add("port 8765 verification failed: $($_.Exception.Message)")
+    }
+
+    try {
+        $PilotChromes = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" |
+            Where-Object { $_.CommandLine -and $_.CommandLine -like '*live-pilot-2026-07-15-03*profiles*' })
+        if ($PilotChromes.Count -ne 0) {
+            $CleanupErrors.Add("pilot Chrome count after shutdown: $($PilotChromes.Count)")
+        }
+    }
+    catch {
+        $CleanupErrors.Add("pilot Chrome verification failed: $($_.Exception.Message)")
+    }
 }
 
-$PortListeners = @(Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue)
-if ($PortListeners.Count -ne 0) { throw 'port 8765 still listening after shutdown' }
-
-$PilotChromes = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" |
-    Where-Object { $_.CommandLine -and $_.CommandLine -like '*live-pilot-2026-07-15-03*profiles*' })
-if ($PilotChromes.Count -ne 0) { throw 'pilot Chrome exists after shutdown' }
+if ($null -ne $PrimaryError) {
+    if ($CleanupErrors.Count -ne 0) {
+        Write-Warning ("cleanup verification also failed: " + ($CleanupErrors -join ' | '))
+    }
+    throw $PrimaryError
+}
+if ($CleanupErrors.Count -ne 0) {
+    throw ("cleanup verification failed: " + ($CleanupErrors -join ' | '))
+}
 ```
 
 服务停止后重新运行完整代码验证：
@@ -387,8 +474,12 @@ if ($LASTEXITCODE -ne 0) { throw 'final Ruff failed' }
 if ($LASTEXITCODE -ne 0) { throw 'final compileall failed' }
 git diff --check
 if ($LASTEXITCODE -ne 0) { throw 'final git diff --check failed' }
-git status --porcelain=v1
+$GitStatus = @(git status --porcelain=v1)
 if ($LASTEXITCODE -ne 0) { throw 'final git status failed' }
+if ($GitStatus.Count -ne 0) {
+    $GitStatus | ForEach-Object { Write-Host $_ }
+    throw 'final git worktree is not clean'
+}
 ```
 
 最终 `git status --porcelain=v1` 必须为空。保留真实数据库、时间戳备份和本次日志，不提交运行数据，不执行 `git push`。
