@@ -287,6 +287,31 @@ def test_approve_rejects_candidate_drift_without_writes(review_db) -> None:
     assert _review_state(review_db) == before
 
 
+def test_approve_rejects_missing_stored_sample_without_writes(review_db) -> None:
+    _seed_category(review_db, "钱包", "Кошелек", [1])
+    _seed_category(review_db, "铅笔盒", "Пенал", [2])
+    repository = CandidateReviewRepository(review_db)
+    prepared = repository.prepare(ScanTarget(1, 10))
+    with review_db() as connection:
+        connection.execute(
+            """DELETE FROM candidate_review_samples
+               WHERE batch_id = ? AND task_id = ?""",
+            (prepared.batch_id, prepared.samples[0].task_id),
+        )
+    damaged = repository.get(ScanTarget(1, 10), prepared.batch_id)
+    before = _review_state(review_db)
+
+    with pytest.raises(CandidateReviewConflict, match="samples changed"):
+        repository.approve(
+            ScanTarget(1, 10),
+            prepared.batch_id,
+            "员工-17",
+            tuple(sample.task_id for sample in damaged.samples),
+            True,
+        )
+    assert _review_state(review_db) == before
+
+
 def test_approve_rolls_back_all_writes_if_one_task_update_fails(review_db) -> None:
     _seed_category(review_db, "钱包", "Кошелек", [1, 2])
     repository = CandidateReviewRepository(review_db)

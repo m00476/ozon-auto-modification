@@ -435,7 +435,7 @@ def test_review_requires_target_all_samples_reviewer_and_confirmation(
     for index in range(boxes.count()):
         boxes.nth(index).check()
     expect(page.locator('[data-review="approve"]')).to_be_enabled()
-    assert page.evaluate("() => localStorage.getItem('ozon-reviewer-name')") == "员工-17"
+    assert page.evaluate("() => localStorage.getItem('ozon-reviewer-name-v1')") == "员工-17"
 
     page.once("dialog", lambda dialog: dialog.dismiss())
     page.locator('[data-review="approve"]').click()

@@ -93,6 +93,7 @@ class CandidateReviewRepository:
                 else:
                     batch_id = int(row[0])
                 prepared = self._load_prepared(connection, target, batch_id)
+                self._assert_samples_match(prepared, candidates)
                 connection.commit()
                 return prepared
             except Exception:
@@ -155,6 +156,7 @@ class CandidateReviewRepository:
                     raise CandidateReviewConflict(
                         "Candidate batch changed after preparation"
                     )
+                self._assert_samples_match(prepared, candidates)
 
                 ready = transition(TaskStatus.AWAITING_TRANSLATION, TaskStatus.READY)
                 approved_at = self._clock().isoformat()
@@ -184,11 +186,15 @@ class CandidateReviewRepository:
                 )
                 if cursor.rowcount != 1:
                     raise CandidateReviewConflict("Review batch changed during approval")
-                connection.execute(
+                cursor = connection.execute(
                     """UPDATE candidate_review_samples SET confirmed_at = ?
                        WHERE batch_id = ?""",
                     (approved_at, batch_id),
                 )
+                if cursor.rowcount != len(prepared.samples):
+                    raise CandidateReviewConflict(
+                        "Review samples changed during approval"
+                    )
                 approved = self._load_prepared(connection, target, batch_id)
                 connection.commit()
                 return self._approved_result(approved)
@@ -325,6 +331,37 @@ class CandidateReviewRepository:
                     selected.append(candidate)
                     seen.add(candidate.task_id)
         return selected
+
+    @classmethod
+    def _assert_samples_match(
+        cls, prepared: PreparedReview, candidates: list[_ReviewCandidate]
+    ) -> None:
+        expected = tuple(
+            (
+                order,
+                candidate.task_id,
+                candidate.item_id,
+                candidate.current_name,
+                candidate.chinese_category,
+                candidate.proposed_name,
+            )
+            for order, candidate in enumerate(cls._select_samples(candidates), start=1)
+        )
+        actual = tuple(
+            (
+                sample.sample_order,
+                sample.task_id,
+                sample.item_id,
+                sample.current_name,
+                sample.chinese_category,
+                sample.proposed_name,
+            )
+            for sample in prepared.samples
+        )
+        if actual != expected:
+            raise CandidateReviewConflict(
+                "Review samples changed after preparation"
+            )
 
     @staticmethod
     def _load_prepared(

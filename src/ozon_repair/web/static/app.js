@@ -15,7 +15,7 @@ let shopGeneration=0;
 let reviewGeneration=0;
 let reviewRequestsInFlight=0;
 let reviewBatch=null;
-const reviewerStorageKey='ozon-reviewer-name';
+const reviewerStorageKey='ozon-reviewer-name-v1';
 
 async function api(path,method='GET',body){
   const r=await fetch(path,{method,headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:body?JSON.stringify(body):undefined});
@@ -277,7 +277,9 @@ reviewApprove.onclick=async()=>{
   const batchId=reviewBatch.batch_id;
   const confirmedIds=[...reviewSamples.querySelectorAll('input[data-review-sample]:checked')]
     .map(box=>Number(box.dataset.reviewSample));
-  if(!window.confirm('确认全部抽样无误，并将整批候选转为本地待处理状态？'))return;
+  if(!window.confirm(
+    '将本批 '+String(reviewBatch.task_count)+' 个任务改为 ready，但不会提交 Ozon。确认继续？'
+  ))return;
   reviewRequestsInFlight+=1;
   updateReviewApprovalState();
   try{
