@@ -10,8 +10,10 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
 from ozon_repair.domain.models import ScanTarget, TaskStatus
+from ozon_repair.repair.state_machine import transition
 from ozon_repair.reviews.service import (
     SAMPLE_POLICY_VERSION,
+    ApprovedReview,
     CandidateReviewConflict,
     PreparedReview,
     ReviewSample,
@@ -102,6 +104,97 @@ class CandidateReviewRepository:
             connection.execute("BEGIN")
             self._validate_target(connection, target)
             return self._load_prepared(connection, target, batch_id)
+
+    def approve(
+        self,
+        target: ScanTarget,
+        batch_id: int,
+        reviewer_name: str,
+        confirmed_sample_ids: tuple[int, ...],
+        confirmed: bool,
+    ) -> ApprovedReview:
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                self._validate_target(connection, target)
+                prepared = self._load_prepared(connection, target, batch_id)
+                reviewer = " ".join(reviewer_name.split())
+                if not reviewer or len(reviewer) > 128 or not confirmed:
+                    raise CandidateReviewConflict("Review confirmation is incomplete")
+                expected_ids = tuple(sample.task_id for sample in prepared.samples)
+                submitted_ids = tuple(confirmed_sample_ids)
+                if (
+                    len(set(submitted_ids)) != len(submitted_ids)
+                    or submitted_ids != expected_ids
+                ):
+                    raise CandidateReviewConflict("Confirmed review samples do not match")
+
+                if prepared.status == "approved":
+                    if prepared.reviewer_name != reviewer or not prepared.approved_at:
+                        raise CandidateReviewConflict(
+                            "Approved review confirmation does not match"
+                        )
+                    connection.commit()
+                    return self._approved_result(prepared)
+                if prepared.status != "pending":
+                    raise CandidateReviewConflict("Review batch has an invalid status")
+
+                try:
+                    candidates, vocabulary_version = self._audit_candidates(
+                        connection, target
+                    )
+                except CandidateReviewConflict as error:
+                    raise CandidateReviewConflict(
+                        "Candidate batch changed after preparation"
+                    ) from error
+                if (
+                    len(candidates) != prepared.task_count
+                    or vocabulary_version != prepared.vocabulary_version
+                    or self._digest(candidates) != prepared.candidate_digest
+                ):
+                    raise CandidateReviewConflict(
+                        "Candidate batch changed after preparation"
+                    )
+
+                ready = transition(TaskStatus.AWAITING_TRANSLATION, TaskStatus.READY)
+                approved_at = self._clock().isoformat()
+                for candidate in candidates:
+                    cursor = connection.execute(
+                        """UPDATE repair_tasks
+                           SET status = ?, reviewed_at = ?, updated_at = ?
+                           WHERE id = ? AND shop_id = ? AND status = ?""",
+                        (
+                            ready,
+                            approved_at,
+                            approved_at,
+                            candidate.task_id,
+                            target.shop_id,
+                            TaskStatus.AWAITING_TRANSLATION,
+                        ),
+                    )
+                    if cursor.rowcount != 1:
+                        raise CandidateReviewConflict(
+                            "Candidate batch changed during approval"
+                        )
+                cursor = connection.execute(
+                    """UPDATE candidate_review_batches
+                       SET status = 'approved', reviewer_name = ?, approved_at = ?
+                       WHERE id = ? AND status = 'pending'""",
+                    (reviewer, approved_at, batch_id),
+                )
+                if cursor.rowcount != 1:
+                    raise CandidateReviewConflict("Review batch changed during approval")
+                connection.execute(
+                    """UPDATE candidate_review_samples SET confirmed_at = ?
+                       WHERE batch_id = ?""",
+                    (approved_at, batch_id),
+                )
+                approved = self._load_prepared(connection, target, batch_id)
+                connection.commit()
+                return self._approved_result(approved)
+            except Exception:
+                connection.rollback()
+                raise
 
     @staticmethod
     def _validate_target(connection: sqlite3.Connection, target: ScanTarget) -> None:
@@ -276,4 +369,21 @@ class CandidateReviewRepository:
                 )
                 for sample in sample_rows
             ),
+        )
+
+    @staticmethod
+    def _approved_result(prepared: PreparedReview) -> ApprovedReview:
+        if (
+            prepared.status != "approved"
+            or not prepared.reviewer_name
+            or not prepared.approved_at
+        ):
+            raise CandidateReviewConflict("Review batch is not approved")
+        return ApprovedReview(
+            batch_id=prepared.batch_id,
+            status=prepared.status,
+            approved_tasks=prepared.task_count,
+            reviewer_name=prepared.reviewer_name,
+            approved_at=prepared.approved_at,
+            samples=prepared.samples,
         )

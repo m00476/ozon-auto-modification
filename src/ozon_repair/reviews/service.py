@@ -36,10 +36,29 @@ class PreparedReview:
     samples: tuple[ReviewSample, ...]
 
 
+@dataclass(frozen=True)
+class ApprovedReview:
+    batch_id: int
+    status: str
+    approved_tasks: int
+    reviewer_name: str
+    approved_at: str
+    samples: tuple[ReviewSample, ...]
+
+
 class CandidateReviewStore(Protocol):
     def prepare(self, target: ScanTarget) -> PreparedReview: ...
 
     def get(self, target: ScanTarget, batch_id: int) -> PreparedReview: ...
+
+    def approve(
+        self,
+        target: ScanTarget,
+        batch_id: int,
+        reviewer_name: str,
+        confirmed_sample_ids: tuple[int, ...],
+        confirmed: bool,
+    ) -> ApprovedReview: ...
 
 
 class CandidateReviewService:
@@ -51,3 +70,19 @@ class CandidateReviewService:
 
     def get(self, target: ScanTarget, batch_id: int) -> PreparedReview:
         return self._repository.get(target, batch_id)
+
+    def approve(
+        self,
+        target: ScanTarget,
+        batch_id: int,
+        reviewer_name: str,
+        confirmed_sample_ids: tuple[int, ...],
+        confirmed: bool,
+    ) -> ApprovedReview:
+        return self._repository.approve(
+            target,
+            batch_id,
+            reviewer_name,
+            confirmed_sample_ids,
+            confirmed,
+        )

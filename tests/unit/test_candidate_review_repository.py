@@ -1,4 +1,8 @@
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -180,3 +184,176 @@ def test_prepare_rejects_wrong_target_without_writing(review_db) -> None:
             "SELECT COUNT(*) FROM candidate_review_batches"
         ).fetchone()[0]
         assert count == 0
+
+
+def _review_state(factory) -> tuple[list[tuple], list[tuple], list[tuple]]:
+    with factory() as connection:
+        tasks = connection.execute(
+            """SELECT id, status, reviewed_at, updated_at FROM repair_tasks
+               ORDER BY id"""
+        ).fetchall()
+        batches = connection.execute(
+            """SELECT id, status, reviewer_name, approved_at
+               FROM candidate_review_batches ORDER BY id"""
+        ).fetchall()
+        samples = connection.execute(
+            """SELECT batch_id, task_id, confirmed_at
+               FROM candidate_review_samples ORDER BY batch_id, sample_order"""
+        ).fetchall()
+        return (
+            [tuple(row) for row in tasks],
+            [tuple(row) for row in batches],
+            [tuple(row) for row in samples],
+        )
+
+
+def test_approve_promotes_whole_unchanged_batch_and_records_audit(review_db) -> None:
+    _seed_category(review_db, "钱包", "Кошелек", [1, 2])
+    _seed_category(review_db, "圣诞装饰品", "Украшение", [10, 11, 12, 13])
+    repository = CandidateReviewRepository(review_db)
+    prepared = repository.prepare(ScanTarget(1, 10))
+    sample_ids = tuple(sample.task_id for sample in prepared.samples)
+
+    result = repository.approve(
+        ScanTarget(1, 10),
+        prepared.batch_id,
+        reviewer_name="  员工-17  ",
+        confirmed_sample_ids=sample_ids,
+        confirmed=True,
+    )
+
+    assert result.status == "approved"
+    assert result.approved_tasks == prepared.task_count == 6
+    assert result.reviewer_name == "员工-17"
+    assert result.approved_at
+    assert all(sample.confirmed_at == result.approved_at for sample in result.samples)
+    with review_db() as connection:
+        counts = dict(
+            connection.execute(
+                "SELECT status, COUNT(*) FROM repair_tasks GROUP BY status"
+            ).fetchall()
+        )
+        unsafe = connection.execute(
+            """SELECT COUNT(*) FROM repair_tasks
+               WHERE attempts > 0 OR submitted_at IS NOT NULL"""
+        ).fetchone()[0]
+    assert counts == {"ready": 6}
+    assert unsafe == 0
+
+
+def test_approve_requires_exact_samples_and_confirmation_without_writes(review_db) -> None:
+    _seed_category(review_db, "钱包", "Кошелек", [1])
+    _seed_category(review_db, "铅笔盒", "Пенал", [2])
+    repository = CandidateReviewRepository(review_db)
+    prepared = repository.prepare(ScanTarget(1, 10))
+    valid = tuple(sample.task_id for sample in prepared.samples)
+    invalid = ((), valid[:-1], valid + (valid[0],), valid + (999_999,))
+
+    for confirmed_ids in invalid:
+        before = _review_state(review_db)
+        with pytest.raises(CandidateReviewConflict, match="samples"):
+            repository.approve(
+                ScanTarget(1, 10), prepared.batch_id, "员工-17", confirmed_ids, True
+            )
+        assert _review_state(review_db) == before
+
+    for reviewer, confirmed in (("   ", True), ("员工-17", False)):
+        before = _review_state(review_db)
+        with pytest.raises(CandidateReviewConflict, match="confirmation"):
+            repository.approve(
+                ScanTarget(1, 10), prepared.batch_id, reviewer, valid, confirmed
+            )
+        assert _review_state(review_db) == before
+
+
+def test_approve_rejects_candidate_drift_without_writes(review_db) -> None:
+    _seed_category(review_db, "钱包", "Кошелек", [1, 2])
+    repository = CandidateReviewRepository(review_db)
+    prepared = repository.prepare(ScanTarget(1, 10))
+    with review_db() as connection:
+        connection.execute(
+            "UPDATE product_errors SET current_name = 'Changed' WHERE item_id = 'item-2'"
+        )
+    before = _review_state(review_db)
+
+    with pytest.raises(CandidateReviewConflict, match="changed"):
+        repository.approve(
+            ScanTarget(1, 10),
+            prepared.batch_id,
+            "员工-17",
+            tuple(sample.task_id for sample in prepared.samples),
+            True,
+        )
+    assert _review_state(review_db) == before
+
+
+def test_approve_rolls_back_all_writes_if_one_task_update_fails(review_db) -> None:
+    _seed_category(review_db, "钱包", "Кошелек", [1, 2])
+    repository = CandidateReviewRepository(review_db)
+    prepared = repository.prepare(ScanTarget(1, 10))
+    with review_db() as connection:
+        connection.execute(
+            """CREATE TRIGGER reject_second_ready BEFORE UPDATE OF status ON repair_tasks
+               WHEN NEW.id = 2 AND NEW.status = 'ready'
+               BEGIN SELECT RAISE(ABORT, 'blocked'); END"""
+        )
+    before = _review_state(review_db)
+
+    with pytest.raises(sqlite3.IntegrityError, match="blocked"):
+        repository.approve(
+            ScanTarget(1, 10),
+            prepared.batch_id,
+            "员工-17",
+            tuple(sample.task_id for sample in prepared.samples),
+            True,
+        )
+    assert _review_state(review_db) == before
+
+
+def test_approve_retry_is_idempotent_only_for_identical_confirmation(review_db) -> None:
+    _seed_category(review_db, "钱包", "Кошелек", [1, 2])
+    repository = CandidateReviewRepository(review_db)
+    prepared = repository.prepare(ScanTarget(1, 10))
+    sample_ids = tuple(sample.task_id for sample in prepared.samples)
+    first = repository.approve(
+        ScanTarget(1, 10), prepared.batch_id, "员工-17", sample_ids, True
+    )
+    state = _review_state(review_db)
+
+    second = repository.approve(
+        ScanTarget(1, 10), prepared.batch_id, " 员工-17 ", sample_ids, True
+    )
+
+    assert second == first
+    assert _review_state(review_db) == state
+    with pytest.raises(CandidateReviewConflict):
+        repository.approve(
+            ScanTarget(1, 10), prepared.batch_id, "员工-18", sample_ids, True
+        )
+
+
+def test_concurrent_identical_approvals_serialize_to_one_timestamp(review_db) -> None:
+    _seed_category(review_db, "钱包", "Кошелек", [1, 2])
+    prepared = CandidateReviewRepository(review_db).prepare(ScanTarget(1, 10))
+    sample_ids = tuple(sample.task_id for sample in prepared.samples)
+    barrier = Barrier(2)
+
+    def approve_at(hour: int):
+        repository = CandidateReviewRepository(
+            review_db,
+            clock=lambda: datetime(2026, 7, 15, hour, tzinfo=UTC),
+        )
+        barrier.wait()
+        return repository.approve(
+            ScanTarget(1, 10), prepared.batch_id, "员工-17", sample_ids, True
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(approve_at, hour) for hour in (10, 11)]
+        results = [future.result(timeout=10) for future in futures]
+
+    assert results[0] == results[1]
+    assert results[0].approved_at in {
+        "2026-07-15T10:00:00+00:00",
+        "2026-07-15T11:00:00+00:00",
+    }
