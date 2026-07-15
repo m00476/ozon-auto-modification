@@ -303,7 +303,12 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     @app.get("/", response_class=HTMLResponse)
     async def dashboard(request: Request):
         return templates.TemplateResponse(
-            request, "index.html", {"csrf_token": app.state.csrf_token}
+            request,
+            "index.html",
+            {
+                "csrf_token": app.state.csrf_token,
+                "submission_enabled": settings.submission_enabled,
+            },
         )
 
     @app.get("/api/accounts")

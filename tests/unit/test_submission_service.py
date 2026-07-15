@@ -23,6 +23,7 @@ def _item(task_id: int, position: int) -> SubmissionItem:
         task_id=task_id,
         position=position,
         item_id=f"item-{task_id}",
+        offer_id=f"offer-{task_id}",
         original_name=f"Old {task_id}",
         proposed_name=f"New {task_id}",
         state=SubmissionItemState.PENDING,

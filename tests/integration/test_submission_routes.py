@@ -42,6 +42,7 @@ def _detail(state: SubmissionState) -> SubmissionRunDetail:
         task_id=11,
         position=1,
         item_id="item-11",
+        offer_id="offer-11",
         original_name="Old",
         proposed_name="New",
         state=SubmissionItemState.SUBMITTED,

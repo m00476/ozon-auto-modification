@@ -1,4 +1,5 @@
 const csrf=document.querySelector('meta[name="csrf-token"]').content;
+const submissionEnabled=document.querySelector('meta[name="submission-enabled"]').content==='true';
 const out=document.querySelector('#output');
 const accountSelect=document.querySelector('#scan-account');
 const shopSelect=document.querySelector('#scan-shop');
@@ -9,12 +10,20 @@ const reviewStatus=document.querySelector('#review-status');
 const reviewerName=document.querySelector('#reviewer-name');
 const reviewPrepare=document.querySelector('[data-review="prepare"]');
 const reviewApprove=document.querySelector('[data-review="approve"]');
+const submissionStatus=document.querySelector('#submission-status');
+const submissionProgress=document.querySelector('#submission-progress');
+const submissionItems=document.querySelector('#submission-items');
+const submissionCanary=document.querySelector('[data-submission="canary"]');
+const submissionConfirm=document.querySelector('[data-submission="confirm"]');
+const submissionStop=document.querySelector('[data-submission="stop"]');
 let candidateGeneration=0;
 let candidateRequestsInFlight=0;
 let shopGeneration=0;
 let reviewGeneration=0;
 let reviewRequestsInFlight=0;
 let reviewBatch=null;
+let submissionRun=null;
+let submissionPollTimer=null;
 const reviewerStorageKey='ozon-reviewer-name-v1';
 
 async function api(path,method='GET',body){
@@ -71,6 +80,7 @@ function clearReviewState(message='抽样审核已清除，请重新准备。'){
   emptyState(reviewSamples,message);
   reviewStatus.textContent=message;
   reviewApprove.disabled=true;
+  updateSubmissionControls();
 }
 
 function invalidateReview(message){
@@ -92,6 +102,113 @@ function updateReviewApprovalState(){
     ||!allChecked
     ||!reviewerName.value.trim()
     ||reviewRequestsInFlight>0;
+}
+
+function stopSubmissionPolling(){
+  if(submissionPollTimer!==null){
+    clearTimeout(submissionPollTimer);
+    submissionPollTimer=null;
+  }
+}
+
+function updateSubmissionControls(){
+  const state=submissionRun?.state;
+  const active=['canary_running','running','stop_requested'].includes(state);
+  submissionCanary.disabled=!submissionEnabled
+    ||reviewBatch?.status!=='approved'||submissionRun!==null;
+  submissionConfirm.disabled=state!=='awaiting_canary_confirmation'
+    ||!reviewerName.value.trim();
+  submissionStop.disabled=!active;
+}
+
+function clearSubmissionState(message=submissionEnabled
+  ?'请先批准候选审核批次。'
+  :'提交模式未启用，当前页面不会修改 Ozon。'){
+  stopSubmissionPolling();
+  submissionRun=null;
+  submissionStatus.textContent=message;
+  submissionProgress.textContent='尚未创建提交运行。';
+  emptyState(submissionItems,'暂无提交明细。');
+  updateSubmissionControls();
+}
+
+function renderSubmissionItems(items){
+  if(!items.length){
+    emptyState(submissionItems,'暂无提交明细。');
+    return;
+  }
+  const wrapper=document.createElement('div');
+  wrapper.className='table-scroll';
+  wrapper.tabIndex=0;
+  const element=document.createElement('table');
+  const head=document.createElement('thead');
+  const headRow=document.createElement('tr');
+  ['序号','状态','商品 ID','货号','双回执','旧标题','新标题']
+    .forEach(label=>headRow.append(cell('th',label)));
+  head.append(headRow);
+  const body=document.createElement('tbody');
+  items.forEach(item=>{
+    const row=document.createElement('tr');
+    const itemCell=document.createElement('td');
+    const link=document.createElement('a');
+    link.href='https://seller.ozon.ru/app/products/'
+      +encodeURIComponent(String(item.item_id))+'/edit/general-info';
+    link.target='_blank';
+    link.rel='noopener noreferrer';
+    link.textContent=String(item.item_id);
+    itemCell.append(link);
+    const ack=item.update_ack===true&&item.draft_ack===true?'update ✓ / complete ✓':'—';
+    row.append(
+      cell('td',item.position),
+      cell('td',item.state),
+      itemCell,
+      cell('td',item.offer_id),
+      cell('td',ack),
+      cell('td',item.original_name),
+      cell('td',item.proposed_name),
+    );
+    body.append(row);
+  });
+  element.append(head,body);
+  wrapper.append(element);
+  submissionItems.replaceChildren(wrapper);
+}
+
+function renderSubmission(detail){
+  const run=detail?.run||{};
+  const items=Array.isArray(detail?.items)?detail.items:[];
+  submissionRun=run;
+  const submitted=items.filter(item=>item.state==='submitted').length;
+  const failed=items.filter(item=>['failed','uncertain'].includes(item.state)).length;
+  const remaining=items.filter(item=>item.state==='pending').length;
+  submissionStatus.textContent='提交运行 '+String(run.id||'—')+'：'+String(run.state||'未知');
+  submissionProgress.textContent='总数 '+String(items.length)
+    +'，已提交 '+String(submitted)+'，失败/不确定 '+String(failed)
+    +'，剩余 '+String(remaining);
+  renderSubmissionItems(items);
+  updateSubmissionControls();
+}
+
+async function pollSubmission(runId){
+  try{
+    const detail=await api('/api/submission-runs/'+encodeURIComponent(runId));
+    if(Number(detail?.run?.id)!==runId)return;
+    renderSubmission(detail);
+    if(['canary_running','running','stop_requested'].includes(detail.run.state)){
+      submissionPollTimer=setTimeout(()=>pollSubmission(runId),1500);
+    }else{
+      submissionPollTimer=null;
+    }
+  }catch{
+    submissionPollTimer=null;
+    submissionStatus.textContent='读取提交状态失败，已停止轮询。';
+    updateSubmissionControls();
+  }
+}
+
+function startSubmissionPolling(runId){
+  stopSubmissionPolling();
+  submissionPollTimer=setTimeout(()=>pollSubmission(runId),300);
 }
 
 function renderReview(prepared){
@@ -141,6 +258,7 @@ function renderReview(prepared){
     ?'本批次已批准：ready='+String(prepared.task_count)+'，审核人：'+String(prepared.reviewer_name||'—')
     :'待审核：共 '+String(prepared.task_count)+' 个候选，抽样 '+String(samples.length)+' 个，摘要 '+digest;
   updateReviewApprovalState();
+  updateSubmissionControls();
 }
 
 function candidateTargetIsCurrent(generation,accountId,shopId){
@@ -229,11 +347,13 @@ async function loadAccounts(){
 accountSelect.onchange=()=>{
   invalidateCandidatePreview('账号已切换，候选预览已清除。');
   invalidateReview('账号已切换，抽样审核已清除。');
+  clearSubmissionState('账号已切换，提交状态已清除。');
   loadShops();
 };
 shopSelect.onchange=()=>{
   invalidateCandidatePreview('店铺已切换，候选预览已清除。');
   invalidateReview('店铺已切换，抽样审核已清除。');
+  clearSubmissionState('店铺已切换，提交状态已清除。');
 };
 loadAccounts();
 
@@ -241,6 +361,7 @@ try{reviewerName.value=localStorage.getItem(reviewerStorageKey)||''}catch{}
 reviewerName.addEventListener('input',()=>{
   try{localStorage.setItem(reviewerStorageKey,reviewerName.value)}catch{}
   updateReviewApprovalState();
+  updateSubmissionControls();
 });
 
 reviewPrepare.onclick=async()=>{
@@ -307,6 +428,56 @@ reviewApprove.onclick=async()=>{
     reviewRequestsInFlight-=1;
     updateReviewApprovalState();
   }
+};
+
+submissionCanary.onclick=async()=>{
+  const target=selectedTarget();
+  if(!target||reviewBatch?.status!=='approved')return;
+  if(!window.confirm(
+    '该操作会真实修改 Ozon：现在只提交 1 个金丝雀商品，确认继续？'
+  ))return;
+  submissionCanary.disabled=true;
+  try{
+    const detail=await api('/api/submission-runs/canary','POST',{
+      account_id:target.accountId,
+      shop_id:target.shopId,
+      review_batch_id:reviewBatch.batch_id,
+      confirmed:true,
+    });
+    renderSubmission(detail);
+  }finally{
+    updateSubmissionControls();
+  }
+};
+
+submissionConfirm.onclick=async()=>{
+  if(submissionRun?.state!=='awaiting_canary_confirmation')return;
+  const runId=Number(submissionRun.id);
+  const reviewer=reviewerName.value.trim();
+  if(!reviewer)return;
+  if(!window.confirm(
+    '该操作会真实修改 Ozon：确认金丝雀正确，并顺序提交全部剩余商品？'
+  ))return;
+  submissionConfirm.disabled=true;
+  try{
+    await api('/api/submission-runs/'+encodeURIComponent(runId)+'/confirm-canary','POST',{
+      reviewer_name:reviewer,
+      confirmed:true,
+    });
+    submissionStatus.textContent='批量提交已启动，正在读取进度。';
+    startSubmissionPolling(runId);
+  }finally{
+    updateSubmissionControls();
+  }
+};
+
+submissionStop.onclick=async()=>{
+  if(!submissionRun?.id)return;
+  const runId=Number(submissionRun.id);
+  if(!window.confirm('请求停止后，当前已点击的商品仍会等待回执落库。确认停止？'))return;
+  const detail=await api('/api/submission-runs/'+encodeURIComponent(runId)+'/stop','POST');
+  renderSubmission(detail);
+  if(detail.run.state==='stop_requested')startSubmissionPolling(runId);
 };
 
 document.querySelectorAll('[data-control]').forEach(b=>b.onclick=async()=>{

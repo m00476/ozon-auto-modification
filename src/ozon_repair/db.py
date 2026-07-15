@@ -157,6 +157,7 @@ def migrate(connection: sqlite3.Connection) -> None:
                     task_id INTEGER NOT NULL REFERENCES repair_tasks(id),
                     position INTEGER NOT NULL CHECK(position > 0),
                     item_id TEXT NOT NULL,
+                    offer_id TEXT NOT NULL,
                     original_name TEXT NOT NULL,
                     proposed_name TEXT NOT NULL,
                     state TEXT NOT NULL CHECK(state IN (

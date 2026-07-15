@@ -85,14 +85,15 @@ class SubmissionRepository:
                 for position, candidate in enumerate(candidates, start=1):
                     connection.execute(
                         """INSERT INTO submission_run_items
-                           (run_id, task_id, position, item_id, original_name,
-                            proposed_name, state)
-                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                           (run_id, task_id, position, item_id, offer_id,
+                            original_name, proposed_name, state)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
                             run_id,
                             candidate["task_id"],
                             position,
                             candidate["item_id"],
+                            candidate["offer_id"],
                             candidate["current_name"],
                             candidate["proposed_name"],
                             SubmissionItemState.PENDING,
@@ -445,7 +446,7 @@ class SubmissionRepository:
         with closing(self._connection_factory()) as connection:
             run = self._load_run(connection, run_id)
             rows = connection.execute(
-                """SELECT task_id, position, item_id, original_name, proposed_name,
+                """SELECT task_id, position, item_id, offer_id, original_name, proposed_name,
                           state, update_ack, draft_ack, started_at, finished_at,
                           error_type, error_message
                    FROM submission_run_items WHERE run_id=? ORDER BY position""",
@@ -511,16 +512,16 @@ class SubmissionRepository:
             ):
                 raise SubmissionConflict("Approved translation changed before submission")
             snapshots = {
-                (snapshot[0], normalize_chinese(snapshot[1]))
+                (snapshot[0], normalize_chinese(snapshot[1]), snapshot[2])
                 for snapshot in connection.execute(
-                    """SELECT current_name, chinese_category FROM product_errors
+                    """SELECT current_name, chinese_category, offer_id FROM product_errors
                        WHERE shop_id=? AND item_id=? ORDER BY id""",
                     (target.shop_id, item_id),
                 ).fetchall()
             }
             if len(snapshots) != 1:
                 raise SubmissionConflict("Approved product snapshot changed before submission")
-            current_name, chinese_category = snapshots.pop()
+            current_name, chinese_category, offer_id = snapshots.pop()
             if (
                 original_name != current_name
                 or normalize_chinese(translation[0]) != chinese_category
@@ -530,6 +531,7 @@ class SubmissionRepository:
                 {
                     "task_id": int(task_id),
                     "item_id": str(item_id),
+                    "offer_id": str(offer_id),
                     "current_name": str(current_name),
                     "chinese_category": str(chinese_category),
                     "proposed_name": str(proposed_name),
@@ -541,8 +543,20 @@ class SubmissionRepository:
 
     @staticmethod
     def _digest(candidates: list[dict[str, object]]) -> str:
+        review_keys = (
+            "task_id",
+            "item_id",
+            "current_name",
+            "chinese_category",
+            "proposed_name",
+            "translation_id",
+            "vocabulary_version",
+        )
         payload = json.dumps(
-            candidates,
+            [
+                {key: candidate[key] for key in review_keys}
+                for candidate in candidates
+            ],
             ensure_ascii=False,
             separators=(",", ":"),
             sort_keys=True,
@@ -613,7 +627,7 @@ class SubmissionRepository:
         self, connection: sqlite3.Connection, run_id: int, task_id: int
     ) -> SubmissionItem:
         row = connection.execute(
-            """SELECT task_id, position, item_id, original_name, proposed_name,
+            """SELECT task_id, position, item_id, offer_id, original_name, proposed_name,
                       state, update_ack, draft_ack, started_at, finished_at,
                       error_type, error_message
                FROM submission_run_items WHERE run_id=? AND task_id=?""",
@@ -630,15 +644,16 @@ class SubmissionRepository:
             task_id=row[0],
             position=row[1],
             item_id=row[2],
-            original_name=row[3],
-            proposed_name=row[4],
-            state=SubmissionItemState(row[5]),
-            update_ack=None if row[6] is None else bool(row[6]),
-            draft_ack=None if row[7] is None else bool(row[7]),
-            started_at=cls._optional_datetime(row[8]),
-            finished_at=cls._optional_datetime(row[9]),
-            error_type=row[10],
-            error_message=row[11],
+            offer_id=row[3],
+            original_name=row[4],
+            proposed_name=row[5],
+            state=SubmissionItemState(row[6]),
+            update_ack=None if row[7] is None else bool(row[7]),
+            draft_ack=None if row[8] is None else bool(row[8]),
+            started_at=cls._optional_datetime(row[9]),
+            finished_at=cls._optional_datetime(row[10]),
+            error_type=row[11],
+            error_message=row[12],
         )
 
     @staticmethod

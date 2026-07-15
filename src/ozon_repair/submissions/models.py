@@ -49,6 +49,7 @@ class SubmissionItem:
     task_id: int
     position: int
     item_id: str
+    offer_id: str
     original_name: str
     proposed_name: str
     state: SubmissionItemState

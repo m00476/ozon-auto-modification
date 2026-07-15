@@ -30,6 +30,12 @@ tbody tr:hover{background:#f0f5fb}
 .review-status{margin:.75rem 0;padding:.65rem .75rem;border-left:4px solid #165dff;background:#eef4ff;color:#243a5a}
 #review-samples input[type="checkbox"]{width:1.1rem;height:1.1rem;margin:0;accent-color:#165dff}
 #review-samples td:nth-child(6),#review-samples td:nth-child(7){white-space:normal;min-width:18rem;line-height:1.45}
+.controlled-submission{padding-bottom:1.5rem}
+.danger-strip{display:inline-block;background:#fff0f0;color:#8f1d1d;border:1px solid #d94a4a;border-left:5px solid #b42318;border-radius:4px;padding:.5rem .75rem;font-weight:800}
+.submission-controls{display:flex;align-items:center;flex-wrap:wrap;gap:.5rem;margin:.75rem 0}
+.submission-controls button:first-child,.submission-controls button:nth-child(2){background:#a12222}
+.submission-progress{padding:.65rem .75rem;border:1px solid var(--line);background:#f8fafc;color:#344256}
+#submission-items td:nth-child(6),#submission-items td:nth-child(7){white-space:normal;min-width:18rem;line-height:1.45}
 
 @media (max-width:700px){
   main{margin:0;padding:1rem;border-radius:0}
