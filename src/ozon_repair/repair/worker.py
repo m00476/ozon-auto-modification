@@ -75,9 +75,9 @@ class RepairWorker:
             wait_until="domcontentloaded",
         )
         name_input = await self._name_input()
-        current_name = await name_input.input_value()
-        if current_name != expected_old_name:
-            raise ConcurrentEdit("product name changed before browser submission")
+        current_name = await self._wait_for_expected_name(
+            name_input, expected_old_name
+        )
 
         await self._validate_static_candidate(name_input, new_name)
         try:
@@ -158,6 +158,20 @@ class RepairWorker:
             raise InvalidTitle("title is empty")
         if maxlength is not None and len(new_name) > int(maxlength):
             raise InvalidTitle("title exceeds page maxlength")
+
+    async def _wait_for_expected_name(
+        self, name_input: Any, expected_name: str
+    ) -> str:
+        stable_matches = 0
+        for _ in range(100):
+            if await name_input.input_value() == expected_name:
+                stable_matches += 1
+                if stable_matches == 5:
+                    return expected_name
+            else:
+                stable_matches = 0
+            await self._page.wait_for_timeout(100)
+        raise ConcurrentEdit("product name changed before browser submission")
 
     async def _replace_name(self, name_input: Any, value: str) -> bool:
         await name_input.click()

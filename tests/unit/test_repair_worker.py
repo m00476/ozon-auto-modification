@@ -27,6 +27,24 @@ async def test_worker_refuses_changed_title(worker_deps) -> None:  # type: ignor
 
 
 @pytest.mark.asyncio
+async def test_worker_waits_for_expected_title_to_stabilize(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.name_read_values = [
+        "",
+        "Loading title",
+        "Original",
+        "Original",
+        "Original",
+        "Original",
+        "Original",
+    ]
+
+    result = await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert result is SubmissionResult.ACCEPTED
+    assert worker_deps.page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
 async def test_worker_requires_item_id_in_update_response(worker_deps) -> None:  # type: ignore[no-untyped-def]
     worker_deps.page.update_response = [{"item_id": "different-item"}]
 

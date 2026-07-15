@@ -395,6 +395,8 @@ class FakeNameInput:
             raise AssertionError("worker must wait for a visible name field")
 
     async def input_value(self) -> str:
+        if self._page.name_read_values:
+            return self._page.name_read_values.pop(0)
         return self._page.current_name
 
     async def get_attribute(self, name: str) -> str | None:
@@ -461,6 +463,7 @@ class FakeSubmitButton:
 class FakeEditPage:
     def __init__(self) -> None:
         self.current_name = "Original"
+        self.name_read_values: list[str] = []
         self.maxlength: str | None = "120"
         self.title_is_valid = True
         self.invalid_values: set[str] = set()
