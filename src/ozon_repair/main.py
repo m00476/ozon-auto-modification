@@ -109,11 +109,13 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         )
         try:
             if callable(dependencies.control):
-                await dependencies.control("scan")
-                return
-            if target is None:
-                raise ContractProfileUnavailable("account and shop selection is required")
-            return await dependencies.control.scan(target)  # type: ignore[union-attr]
+                result = await dependencies.control("scan")
+            else:
+                if target is None:
+                    raise ContractProfileUnavailable(
+                        "account and shop selection is required"
+                    )
+                result = await dependencies.control.scan(target)  # type: ignore[union-attr]
         except ContractProfileUnavailable as exc:
             if isinstance(dependencies.query, LocalQueryService):
                 dependencies.query.finish_run(run_id, "failed", str(redactor.redact(str(exc))))  # type: ignore[arg-type]
@@ -129,6 +131,7 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         else:
             if isinstance(dependencies.query, LocalQueryService):
                 dependencies.query.finish_run(run_id, "succeeded")  # type: ignore[arg-type]
+            return result
 
     scheduler = RunScheduler(runner=scheduled_run, timezone="Asia/Shanghai")
     scheduler.schedule_daily(settings.schedule_time)

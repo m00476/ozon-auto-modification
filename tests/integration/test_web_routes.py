@@ -231,6 +231,28 @@ class FormalActionSpy:
         return {"state": "formal"}
 
 
+def test_successful_scan_is_finalized_in_history(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    spy = FormalActionSpy()
+    app = create_app(
+        AppSettings(data_dir=tmp_path),
+        AppDependencies(control=spy),
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/control/scan",
+        headers={"X-CSRF-Token": app.state.csrf_token},
+        json={"mode": "scan", "account_id": 1, "shop_id": 1},
+    )
+    history = client.get("/api/history")
+
+    assert response.status_code == 200
+    assert response.json() == {"state": "scan"}
+    assert history.status_code == 200
+    assert history.json()[0]["result"] == "succeeded"
+    assert history.json()[0]["ended_at"] is not None
+
+
 def test_formal_repair_and_submit_never_dispatch_to_services(tmp_path) -> None:  # type: ignore[no-untyped-def]
     spy = FormalActionSpy()
     app = create_app(
