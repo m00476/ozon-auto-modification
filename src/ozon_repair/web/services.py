@@ -11,13 +11,14 @@ from zoneinfo import ZoneInfo
 
 from ozon_repair.browser.company_observer import ListRequestCompanyObserver
 from ozon_repair.browser.login import LoginState, detect_login_state
+from ozon_repair.browser.rendered_products import RenderedProductTextCollector
 from ozon_repair.browser.sessions import BrowserSessionManager
 from ozon_repair.browser.shop_context import verify_company
 from ozon_repair.domain.models import ScanTarget
 from ozon_repair.orchestration.runner import ScanRunner, ScanSummary
 from ozon_repair.orchestration.scheduler import should_offer_makeup_run
 from ozon_repair.ozon.classifier import TitleErrorClassifier
-from ozon_repair.ozon.scanner import ProductScanner
+from ozon_repair.ozon.scanner import ProductScanner, RenderedTextCollector
 from ozon_repair.ozon.transport import (
     AuthenticationRequired,
     PageFetchTransport,
@@ -158,6 +159,9 @@ class LocalScanControlService:
     sessions: BrowserSessionManager | None = None
     observer: object | None = None
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+    rendered_collector_factory: Callable[[object], RenderedTextCollector] = (
+        RenderedProductTextCollector
+    )
 
     async def scan(self, target: ScanTarget | None = None) -> dict[str, object]:
         if target is None:
@@ -193,7 +197,11 @@ class LocalScanControlService:
         for attempt in range(2):
             try:
                 runner = ScanRunner(
-                    scanner=ProductScanner(PageFetchTransport(page), max_pages=1),
+                    scanner=ProductScanner(
+                        PageFetchTransport(page),
+                        max_pages=1,
+                        rendered_text_collector=self.rendered_collector_factory(page),
+                    ),
                     classifier=TitleErrorClassifier(),
                     snapshot_repository=ProductErrorRepository(self.factory),  # type: ignore[arg-type]
                     task_repository=TaskRepository(self.factory),  # type: ignore[arg-type]

@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 
 import pytest
 
+from ozon_repair.browser.rendered_products import RenderedProductText
 from ozon_repair.browser.shop_context import CompanyMismatch
 from ozon_repair.db import create_connection_factory, migrate
 from ozon_repair.domain.models import ScanTarget
@@ -72,6 +73,26 @@ class SleepSpy:
 
 
 @dataclass
+class CollectorSpy:
+    values: dict[str, RenderedProductText]
+    offer_calls: list[list[str]] = field(default_factory=list)
+
+    async def collect(self, offer_ids: list[str]) -> dict[str, RenderedProductText]:
+        self.offer_calls.append(offer_ids)
+        return self.values
+
+
+@dataclass
+class CollectorFactorySpy:
+    collector: CollectorSpy
+    pages: list[object] = field(default_factory=list)
+
+    def __call__(self, page: object) -> CollectorSpy:
+        self.pages.append(page)
+        return self.collector
+
+
+@dataclass
 class ServiceDeps:
     service: LocalScanControlService
     repository: AccountRepository
@@ -80,6 +101,8 @@ class ServiceDeps:
     sessions: SessionSpy
     observer: ObserverSpy
     sleep: SleepSpy
+    collector: CollectorSpy
+    collector_factory: CollectorFactorySpy
     account_id: int
     shop_id: int
 
@@ -100,12 +123,22 @@ def service_deps(tmp_path) -> ServiceDeps:  # type: ignore[no-untyped-def]
     sessions = SessionSpy(page)
     observer = ObserverSpy()
     sleep = SleepSpy()
+    collector = CollectorSpy(
+        {
+            "offer-mixed": RenderedProductText(
+                current_name="Правильное название",
+                chinese_category="正确类目",
+            )
+        }
+    )
+    collector_factory = CollectorFactorySpy(collector)
     service = LocalScanControlService(
         repository=repository,
         factory=factory,
         sessions=sessions,  # type: ignore[arg-type]
         observer=observer,
         sleep=sleep,
+        rendered_collector_factory=collector_factory,
     )
     return ServiceDeps(
         service,
@@ -115,6 +148,8 @@ def service_deps(tmp_path) -> ServiceDeps:  # type: ignore[no-untyped-def]
         sessions,
         observer,
         sleep,
+        collector,
+        collector_factory,
         account.id,
         shop.id,
     )
@@ -140,6 +175,8 @@ async def test_live_scan_uses_real_read_only_pipeline(service_deps: ServiceDeps)
     request = service_deps.page.fetch_arguments[0]
     assert request["companyId"] == "shop-1"
     assert request["body"]["limit"] == 100  # type: ignore[index]
+    assert service_deps.collector_factory.pages == [service_deps.page]
+    assert service_deps.collector.offer_calls == [["offer-mixed"]]
     with closing(service_deps.factory()) as connection:  # type: ignore[operator]
         assert connection.execute("SELECT count(*) FROM product_errors").fetchone()[0] == 2
         assert (
@@ -148,6 +185,10 @@ async def test_live_scan_uses_real_read_only_pipeline(service_deps: ServiceDeps)
             ).fetchone()[0]
             == 1
         )
+        rows = connection.execute(
+            "SELECT current_name, chinese_category FROM product_errors ORDER BY id"
+        ).fetchall()
+        assert {tuple(row) for row in rows} == {("Правильное название", "正确类目")}
 
 
 @pytest.mark.asyncio

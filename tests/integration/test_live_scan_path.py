@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 
 from fastapi.testclient import TestClient
 
+from ozon_repair.browser.rendered_products import RenderedProductText
 from ozon_repair.config import AppSettings
 from ozon_repair.db import create_connection_factory, migrate
 from ozon_repair.main import AppDependencies, create_app
@@ -46,6 +47,20 @@ class FakeObserver:
         return "shop-1"
 
 
+@dataclass
+class FakeRenderedCollector:
+    async def collect(
+        self, offer_ids: list[str]
+    ) -> dict[str, RenderedProductText]:
+        assert offer_ids == ["offer-mixed"]
+        return {
+            "offer-mixed": RenderedProductText(
+                current_name="Правильное название",
+                chinese_category="正确类目",
+            )
+        }
+
+
 def test_api_runs_one_page_through_real_scan_pipeline(tmp_path) -> None:  # type: ignore[no-untyped-def]
     factory = create_connection_factory(tmp_path / "repair.sqlite3")
     with closing(factory()) as connection, connection:
@@ -63,6 +78,7 @@ def test_api_runs_one_page_through_real_scan_pipeline(tmp_path) -> None:  # type
         factory=factory,
         sessions=FakeSessions(page),  # type: ignore[arg-type]
         observer=FakeObserver(),
+        rendered_collector_factory=lambda _page: FakeRenderedCollector(),
     )
     app = create_app(AppSettings(data_dir=tmp_path), AppDependencies(control=control))
     client = TestClient(app)
@@ -87,3 +103,7 @@ def test_api_runs_one_page_through_real_scan_pipeline(tmp_path) -> None:  # type
     with closing(factory()) as connection:
         assert connection.execute("SELECT count(*) FROM product_errors").fetchone()[0] == 2
         assert connection.execute("SELECT count(*) FROM repair_tasks").fetchone()[0] == 1
+        stored = connection.execute(
+            "SELECT current_name, chinese_category FROM product_errors LIMIT 1"
+        ).fetchone()
+        assert tuple(stored) == ("Правильное название", "正确类目")
