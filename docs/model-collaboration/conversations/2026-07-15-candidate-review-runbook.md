@@ -96,10 +96,11 @@ try {
   $stdout = Join-Path $dataDir "candidate-review-$stamp.stdout.log"
   $stderr = Join-Path $dataDir "candidate-review-$stamp.stderr.log"
   $server = Start-Process -FilePath $python `
-    -ArgumentList '-m','ozon_repair.main','--data-dir',$dataDir `
+    -ArgumentList '-m','ozon_repair.main','--data-dir',$dataDir,'--database-only' `
     -WorkingDirectory $worktree -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput $stdout -RedirectStandardError $stderr
 
+  # --database-only 是强制门禁：lifespan 不得初始化 Playwright 或 Chrome。
   # 等待且只接受 127.0.0.1:8765。读取首页 meta[name=csrf-token]，不得把 token 写入日志。
   # 从只读预检得到 account_id/shop_id；不得凭“839”猜数据库主键。
   # 带 X-CSRF-Token 发送 exactly one POST /api/candidate-reviews/prepare。

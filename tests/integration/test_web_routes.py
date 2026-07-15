@@ -81,6 +81,27 @@ def test_run_binds_uvicorn_to_loopback(monkeypatch, tmp_path) -> None:  # type: 
     assert captured["port"] == 8765
 
 
+def test_database_only_run_skips_playwright_lifespan(monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    captured: dict[str, object] = {}
+
+    def fake_run(app, **kwargs):  # type: ignore[no-untyped-def]
+        captured["app"] = app
+        captured.update(kwargs)
+
+    def forbidden_playwright():  # type: ignore[no-untyped-def]
+        raise AssertionError("database-only mode must not initialize Playwright")
+
+    monkeypatch.setattr("ozon_repair.main.uvicorn.run", fake_run)
+    monkeypatch.setattr("ozon_repair.main.async_playwright", forbidden_playwright)
+
+    run(["--data-dir", str(tmp_path), "--database-only"])
+
+    with TestClient(captured["app"]) as client:  # type: ignore[arg-type]
+        assert client.get("/").status_code == 200
+    assert captured["host"] == "127.0.0.1"
+    assert captured["port"] == 8765
+
+
 def test_account_code_cannot_escape_profiles(tmp_path) -> None:  # type: ignore[no-untyped-def]
     app = create_app(AppSettings(data_dir=tmp_path))
     client = TestClient(app)

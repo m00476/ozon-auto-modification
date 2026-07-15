@@ -428,9 +428,19 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
 def run(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", required=True, type=Path)
+    parser.add_argument(
+        "--database-only",
+        action="store_true",
+        help="start local database APIs without initializing Playwright or Chrome",
+    )
     args = parser.parse_args(argv)
     settings = AppSettings(data_dir=args.data_dir)
-    uvicorn.run(create_app(settings), host="127.0.0.1", port=8765)
+    dependencies = build_production_dependencies(settings) if args.database_only else None
+    uvicorn.run(
+        create_app(settings, dependencies),
+        host="127.0.0.1",
+        port=8765,
+    )
 
 
 if __name__ == "__main__":
