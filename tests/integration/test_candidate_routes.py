@@ -6,14 +6,17 @@ import pytest
 from fastapi.testclient import TestClient
 
 import ozon_repair.main as main_module
+from ozon_repair.candidates.manual_vocabulary import entries
 from ozon_repair.candidates.service import (
     CandidateGenerationConflict,
     CandidateGenerationResult,
     CandidateGenerationService,
 )
 from ozon_repair.config import AppSettings
+from ozon_repair.db import create_connection_factory, migrate
 from ozon_repair.domain.models import ScanTarget
 from ozon_repair.main import AppDependencies, build_production_dependencies, create_app
+from ozon_repair.repositories.candidates import CandidateRepository
 from ozon_repair.repositories.translations import VocabularyConflict
 
 
@@ -241,6 +244,7 @@ def test_candidate_routes_never_call_browser_ozon_or_external_translation(
     monkeypatch.setattr("ozon_repair.web.services.ProductScanner", forbidden("ozon scanner"))
     monkeypatch.setattr("ozon_repair.web.services.PageFetchTransport", forbidden("ozon transport"))
     monkeypatch.setattr(main_module, "BrowserSessionManager", forbidden("browser session"))
+    monkeypatch.setattr(main_module, "NativeChromeLauncher", forbidden("chrome launcher"))
     monkeypatch.setattr(main_module, "async_playwright", forbidden("playwright"))
     monkeypatch.setattr(
         "ozon_repair.translation.providers.DeepLTranslationProvider.translate",
@@ -250,7 +254,38 @@ def test_candidate_routes_never_call_browser_ozon_or_external_translation(
         "ozon_repair.translation.providers.GoogleTranslationProvider.translate",
         forbidden("google"),
     )
-    app, client = _client(tmp_path, CandidateSpy())
+    factory = create_connection_factory(tmp_path / "repair.sqlite3")
+    category, proposed_name = next(iter(entries().items()))
+    with factory() as connection:
+        migrate(connection)
+        connection.execute(
+            """INSERT INTO accounts
+               (id, account_code, email_hint, user_data_dir, status, enabled, created_at)
+               VALUES (1, 'a', 'a', 'a', 'authenticated', 1, '2026-07-15')"""
+        )
+        connection.execute(
+            """INSERT INTO shops (id, account_id, company_id, display_name, enabled)
+               VALUES (1, 1, 'company', 'shop', 1)"""
+        )
+        connection.execute(
+            """INSERT INTO product_errors
+               (shop_id, item_id, offer_id, current_name, chinese_category, error_code,
+                description, first_seen_at, last_seen_at)
+               VALUES (1, 'item-1', 'offer-1', 'Original', ?, 'DESCRIPTION_DECLINE',
+                       'title error', '2026-07-15', '2026-07-15')""",
+            (category,),
+        )
+        connection.execute(
+            """INSERT INTO repair_tasks
+               (shop_id, item_id, rule_version, original_name, status, created_at, updated_at)
+               VALUES (1, 'item-1', 'rule-v1', 'Original', 'discovered',
+                       '2026-07-15', '2026-07-15')"""
+        )
+
+    app, client = _client(
+        tmp_path,
+        CandidateGenerationService(CandidateRepository(factory)),
+    )
 
     post = _post(
         app,
@@ -262,6 +297,17 @@ def test_candidate_routes_never_call_browser_ozon_or_external_translation(
     assert post.status_code == 200
     assert preview.status_code == 200
     assert calls == []
+    with factory() as connection:
+        task = connection.execute(
+            "SELECT status, proposed_name, translation_id FROM repair_tasks WHERE item_id='item-1'"
+        ).fetchone()
+        translation = connection.execute(
+            """SELECT russian_text, source, approval_state
+               FROM translations WHERE normalized_chinese=?""",
+            (category,),
+        ).fetchone()
+    assert tuple(task) == ("awaiting_translation", proposed_name, 1)
+    assert tuple(translation) == (proposed_name, "vocabulary", "approved")
 
 
 def test_production_route_rejects_disabled_or_cross_account_pair(tmp_path: Path) -> None:
