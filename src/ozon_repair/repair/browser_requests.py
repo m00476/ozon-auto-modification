@@ -86,7 +86,7 @@ class BrowserRequestTransport:
     UPDATE_PATH = "/api/v1/item/update"
     COMPLETE_PATH = "/api/draft_storage/complete"
     ALLOWED_PATHS = (DRAFT_PATH, UPDATE_PATH, COMPLETE_PATH)
-    _ROUTE_PATTERN = "**/api/**"
+    _ROUTE_PATTERN = "**/*"
     _MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
     _SAFE_HEADERS = {
         "content-type",
@@ -112,13 +112,20 @@ class BrowserRequestTransport:
 
         async def handler(route: Any, request: Any) -> None:
             method = str(request.method).upper()
-            path = urlsplit(str(request.url)).path
             if method not in self._MUTATING_METHODS:
                 await route.continue_()
                 return
-            if method != "POST" or path not in self.ALLOWED_PATHS:
+            request_url = str(request.url)
+            parsed_url = urlsplit(request_url)
+            origin = f"{parsed_url.scheme}://{parsed_url.netloc}"
+            path = parsed_url.path
+            if (
+                origin != self._expected_origin
+                or method != "POST"
+                or path not in self.ALLOWED_PATHS
+            ):
                 captured.error = UnexpectedWriteRequest(
-                    f"unapproved seller write request: {method} {path}"
+                    f"unapproved seller write request: {method} {request_url}"
                 )
                 await route.fulfill(status=409, json={"error": "blocked"})
                 return
@@ -147,7 +154,12 @@ class BrowserRequestTransport:
 
         await self._page.route(self._ROUTE_PATTERN, handler)
         try:
-            yield captured
+            try:
+                yield captured
+            except Exception as error:
+                if captured.error is not None:
+                    raise captured.error from error
+                raise
         finally:
             await self._page.unroute(self._ROUTE_PATTERN, handler)
         if captured.error is not None:

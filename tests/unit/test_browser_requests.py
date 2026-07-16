@@ -71,7 +71,7 @@ class FakePage:
         headers: dict[str, str] | None = None,
     ) -> FakeRoute:
         request = FakeRequest(
-            url=f"https://seller.ozon.ru{path}",
+            url=path if "://" in path else f"https://seller.ozon.ru{path}",
             method=method,
             headers=headers
             or {
@@ -166,20 +166,92 @@ async def test_capture_rejects_unknown_seller_write() -> None:
 
 
 @pytest.mark.asyncio
-async def test_capture_blocks_unapproved_patch_without_network() -> None:
+async def test_capture_blocks_same_origin_write_outside_api_routes() -> None:
     page = FakePage()
     transport = BrowserRequestTransport(page)
 
-    with pytest.raises(UnexpectedWriteRequest, match="PATCH"):
+    with pytest.raises(UnexpectedWriteRequest, match="/graphql"):
+        async with transport.capture_templates(item_id="5481494754"):
+            route = await page.emit_post("/graphql", {"query": "mutation"})
+
+    assert route.fulfilled == {"status": 409, "json": {"error": "blocked"}}
+    assert route.continued is False
+    assert page.remote_write_calls == []
+    assert page.removed_routes[-1][0] == "**/*"
+
+
+@pytest.mark.asyncio
+async def test_capture_blocks_cross_origin_allowed_path() -> None:
+    page = FakePage()
+    transport = BrowserRequestTransport(page)
+
+    with pytest.raises(UnexpectedWriteRequest, match="evil.example"):
+        async with transport.capture_templates(
+            item_id="5481494754"
+        ) as captured:
+            route = await page.emit_post(
+                "https://evil.example/api/v1/item/update",
+                {"name": "Original"},
+            )
+
+    assert captured.requests == []
+    assert route.fulfilled == {"status": 409, "json": {"error": "blocked"}}
+    assert route.continued is False
+    assert page.remote_write_calls == []
+    assert page.fetch_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+async def test_capture_blocks_unapproved_mutating_methods_without_network(
+    method: str,
+) -> None:
+    page = FakePage()
+    transport = BrowserRequestTransport(page)
+
+    with pytest.raises(UnexpectedWriteRequest, match=method):
         async with transport.capture_templates(item_id="5481494754"):
             route = await page.emit_request(
-                "PATCH",
+                method,
                 "/api/unknown/write",
                 {"name": "Original"},
             )
 
     assert route.fulfilled == {"status": 409, "json": {"error": "blocked"}}
+    assert route.continued is False
     assert page.remote_write_calls == []
+
+
+@pytest.mark.asyncio
+async def test_capture_continues_non_mutating_requests() -> None:
+    page = FakePage()
+    transport = BrowserRequestTransport(page)
+
+    async with transport.capture_templates(item_id="5481494754") as captured:
+        route = await page.emit_request("GET", "/graphql", {})
+
+    assert captured.requests == []
+    assert route.fulfilled is None
+    assert route.continued is True
+
+
+@pytest.mark.asyncio
+async def test_capture_error_takes_precedence_over_body_exception() -> None:
+    page = FakePage()
+    transport = BrowserRequestTransport(page)
+
+    with pytest.raises(UnexpectedWriteRequest, match="PATCH") as caught:
+        async with transport.capture_templates(item_id="5481494754"):
+            route = await page.emit_request(
+                "PATCH",
+                "/api/unknown/write",
+                {"x": 1},
+            )
+            raise RuntimeError("surrounding click/wait failed")
+
+    assert isinstance(caught.value.__cause__, RuntimeError)
+    assert page.routes == []
+    assert route.continued is False
 
 
 @pytest.mark.asyncio
