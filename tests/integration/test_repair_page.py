@@ -70,6 +70,7 @@ def local_edit_server(
     update_ack_item_id: str = "item-1",
     emit_draft_on_submit: bool = True,
     emit_unknown_write: bool = False,
+    emit_tail_unknown_write: bool = False,
     update_response_delay: float = 0.0,
     complete_response_delay: float = 0.0,
 ) -> Iterator[tuple[str, dict[str, object]]]:
@@ -81,6 +82,8 @@ def local_edit_server(
         "complete_calls": 0,
         "unknown_calls": 0,
         "server_writes": [],
+        "tail_waiting": threading.Event(),
+        "tail_release": threading.Event(),
     }
 
     @app.get("/app/products/{item_id}/edit/general-info", response_class=HTMLResponse)
@@ -126,11 +129,32 @@ def local_edit_server(
             headers: {'content-type': 'application/json', 'x-o3-company-id': 'company-1'},
             body: JSON.stringify({guid: 'draft-1'}),
           });
+          if (__EMIT_TAIL_UNKNOWN__) {
+            await fetch('/control/tail-release');
+            await fetch('/api/unknown/write', {
+              method: 'POST',
+              headers: {'content-type': 'application/json', 'x-o3-company-id': 'company-1'},
+              body: JSON.stringify({item_id: 'item-1'}),
+            });
+          }
         });
         </script>"""
         page = page.replace("__TITLE__", str(state["draft_title"]))
         page = page.replace("__EMIT_DRAFT__", json.dumps(emit_draft_on_submit))
-        return page.replace("__EMIT_UNKNOWN__", json.dumps(emit_unknown_write))
+        page = page.replace("__EMIT_UNKNOWN__", json.dumps(emit_unknown_write))
+        return page.replace(
+            "__EMIT_TAIL_UNKNOWN__", json.dumps(emit_tail_unknown_write)
+        )
+
+    @app.get("/control/tail-release")
+    async def wait_for_tail_release() -> dict[str, object]:
+        tail_waiting = state["tail_waiting"]
+        tail_release = state["tail_release"]
+        assert isinstance(tail_waiting, threading.Event)
+        assert isinstance(tail_release, threading.Event)
+        tail_waiting.set()
+        await asyncio.to_thread(tail_release.wait, 2.0)
+        return {}
 
     @app.post("/api/draft_storage/update")
     async def draft_update(request: Request) -> dict[str, object]:
@@ -364,6 +388,58 @@ async def test_local_edit_page_blocks_unknown_write_before_replay() -> None:
                     company_id="company-1",
                 )
 
+            assert state["unknown_calls"] == 0
+            assert state["server_writes"] == []
+        await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_local_edit_page_blocks_controlled_tail_write_before_replay() -> None:
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page()
+        checkpoints: list[str] = []
+        with local_edit_server(emit_tail_unknown_write=True) as (base_url, state):
+            def transport_factory(
+                target_page: object, *, expected_origin: str
+            ) -> BrowserRequestTransport:
+                return BrowserRequestTransport(
+                    target_page,
+                    expected_origin=expected_origin,
+                    capture_quiet_interval=0.2,
+                    capture_drain_timeout=1.0,
+                )
+
+            worker = RepairWorker(
+                page=page,
+                verify_company=lambda company_id: asyncio.sleep(0),
+                seller_base_url=base_url,
+                request_transport_factory=transport_factory,
+                on_draft_saved=lambda evidence: checkpoints.append("draft"),
+                on_submission_started=lambda evidence: checkpoints.append("submission"),
+            )
+            submit_task = asyncio.create_task(
+                worker.submit(
+                    item_id="item-1",
+                    expected_old_name="Original",
+                    new_name="Новый заголовок",
+                    company_id="company-1",
+                )
+            )
+            tail_waiting = state["tail_waiting"]
+            tail_release = state["tail_release"]
+            assert isinstance(tail_waiting, threading.Event)
+            assert isinstance(tail_release, threading.Event)
+            assert await asyncio.wait_for(
+                asyncio.to_thread(tail_waiting.wait, 1.0),
+                timeout=2.0,
+            )
+            tail_release.set()
+
+            with pytest.raises(PageChanged, match="template is invalid"):
+                await submit_task
+
+            assert checkpoints == []
             assert state["unknown_calls"] == 0
             assert state["server_writes"] == []
         await browser.close()

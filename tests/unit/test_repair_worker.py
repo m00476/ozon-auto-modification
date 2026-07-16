@@ -2,7 +2,10 @@ import copy
 
 import pytest
 
-from ozon_repair.repair.browser_requests import BrowserRequestTransport
+from ozon_repair.repair.browser_requests import (
+    BrowserRequestTransport,
+    UnexpectedWriteRequest,
+)
 from ozon_repair.repair.worker import (
     ConcurrentEdit,
     InvalidTitle,
@@ -197,6 +200,26 @@ async def test_worker_classifies_missing_capture_response_as_safe_page_change(wo
         await RepairWorker(**worker_deps).submit_validated_fixture()
 
     assert worker_deps.page.submit_clicks == 1
+    assert worker_deps.page.replayed_paths == []
+    assert worker_deps.page.replayed_payloads == []
+    assert worker_deps.page.current_name == "Original"
+
+
+@pytest.mark.asyncio
+async def test_worker_never_replays_or_checkpoints_after_tail_write(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.capture_exit_error = UnexpectedWriteRequest(
+        "unapproved seller write request: POST https://seller.test/api/unknown/tail"
+    )
+    checkpoints: list[str] = []
+
+    with pytest.raises(PageChanged, match="template is invalid"):
+        await RepairWorker(
+            **worker_deps,
+            on_draft_saved=lambda evidence: checkpoints.append("draft"),
+            on_submission_started=lambda evidence: checkpoints.append("submission"),
+        ).submit_validated_fixture()
+
+    assert checkpoints == []
     assert worker_deps.page.replayed_paths == []
     assert worker_deps.page.replayed_payloads == []
     assert worker_deps.page.current_name == "Original"

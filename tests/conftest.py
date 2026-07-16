@@ -487,6 +487,7 @@ class FakeEditPage:
         self.final_listener_count = 0
         self.submit_clicks = 0
         self.waiters_ready_before_click = False
+        self.capture_exit_error: UnexpectedWriteRequest | None = None
         self.replayed_paths: list[str] = []
         self.replayed_payloads: list[dict[str, object]] = []
         self.validated_paths: list[str] = []
@@ -550,6 +551,8 @@ class FakeBrowserRequestTransport:
     async def capture_templates(self, *, item_id: str):  # type: ignore[no-untyped-def]
         captured = CapturedTemplates()
         yield captured
+        if self._page.capture_exit_error is not None:
+            raise self._page.capture_exit_error
         headers = {
             "content-type": "application/json",
             "x-o3-company-id": "company-1",

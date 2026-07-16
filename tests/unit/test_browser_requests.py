@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -6,6 +7,7 @@ import pytest
 from ozon_repair.repair.browser_requests import (
     BrowserRequestTransport,
     CapturedBrowserRequest,
+    CaptureDrainTimeout,
     CapturedTemplates,
     ResponseContractMismatch,
     UnexpectedWriteRequest,
@@ -21,12 +23,24 @@ class FakeRequest:
 
 
 class FakeRoute:
-    def __init__(self, request: FakeRequest) -> None:
+    def __init__(
+        self,
+        request: FakeRequest,
+        *,
+        fulfill_started: asyncio.Event | None = None,
+        allow_fulfill: asyncio.Event | None = None,
+    ) -> None:
         self.request = request
         self.fulfilled: dict[str, object] | None = None
         self.continued = False
+        self._fulfill_started = fulfill_started
+        self._allow_fulfill = allow_fulfill
 
     async def fulfill(self, **kwargs: object) -> None:
+        if self._fulfill_started is not None:
+            self._fulfill_started.set()
+        if self._allow_fulfill is not None:
+            await self._allow_fulfill.wait()
         self.fulfilled = dict(kwargs)
 
     async def continue_(self) -> None:
@@ -40,6 +54,12 @@ class FakePage:
         self.removed_routes: list[tuple[str, Any]] = []
         self.remote_write_calls: list[str] = []
         self.fulfilled_paths: list[str] = []
+        self.block_fulfill = False
+        self.fulfill_started = asyncio.Event()
+        self.allow_fulfill = asyncio.Event()
+        self.close_calls = 0
+        self.closed = False
+        self.close_error: Exception | None = None
         self.fetch_calls: list[dict[str, object]] = []
         self.fetch_responses: dict[str, dict[str, object]] = {
             "/api/draft_storage/update": {"ok": True, "status": 200, "body": {}},
@@ -62,6 +82,12 @@ class FakePage:
         self.removed_routes.append((pattern, handler))
         self.routes.remove((pattern, handler))
 
+    async def close(self) -> None:
+        self.close_calls += 1
+        if self.close_error is not None:
+            raise self.close_error
+        self.closed = True
+
     async def emit_request(
         self,
         method: str,
@@ -81,7 +107,11 @@ class FakePage:
             },
             post_data_json=payload,
         )
-        route = FakeRoute(request)
+        route = FakeRoute(
+            request,
+            fulfill_started=self.fulfill_started if self.block_fulfill else None,
+            allow_fulfill=self.allow_fulfill if self.block_fulfill else None,
+        )
         if self.routes:
             await self.routes[-1][1](route, request)
             if route.fulfilled is not None:
@@ -294,6 +324,153 @@ async def test_capture_removes_route_when_action_raises() -> None:
 
     assert page.routes == []
     assert len(page.removed_routes) == 1
+
+
+@pytest.mark.asyncio
+async def test_capture_waits_for_in_flight_mutating_handler_before_unroute() -> None:
+    page = FakePage()
+    page.block_fulfill = True
+    transport = BrowserRequestTransport(
+        page,
+        capture_quiet_interval=0.01,
+        capture_drain_timeout=0.5,
+    )
+    write_tasks: list[asyncio.Task[FakeRoute]] = []
+
+    async def capture_once() -> None:
+        async with transport.capture_templates(item_id="5481494754"):
+            write_tasks.append(
+                asyncio.create_task(
+                    page.emit_post(
+                        BrowserRequestTransport.UPDATE_PATH,
+                        {"item_id": "5481494754", "name": "Original"},
+                    )
+                )
+            )
+            await page.fulfill_started.wait()
+
+    capture_task = asyncio.create_task(capture_once())
+    await page.fulfill_started.wait()
+    await asyncio.sleep(0)
+
+    assert page.removed_routes == []
+    assert capture_task.done() is False
+
+    page.allow_fulfill.set()
+    await capture_task
+    await write_tasks[0]
+
+    assert len(page.removed_routes) == 1
+    assert page.routes == []
+
+
+@pytest.mark.asyncio
+async def test_capture_blocks_tail_unknown_write_inside_quiet_window() -> None:
+    page = FakePage()
+    transport = BrowserRequestTransport(
+        page,
+        capture_quiet_interval=0.05,
+        capture_drain_timeout=0.5,
+    )
+    tail_routes: list[FakeRoute] = []
+
+    async def emit_tail_write() -> None:
+        await asyncio.sleep(0)
+        tail_routes.append(
+            await page.emit_post("/api/unknown/tail-write", {"item_id": "5481494754"})
+        )
+
+    with pytest.raises(UnexpectedWriteRequest, match="tail-write"):
+        async with transport.capture_templates(item_id="5481494754"):
+            await page.emit_post(
+                BrowserRequestTransport.UPDATE_PATH,
+                {"item_id": "5481494754", "name": "Original"},
+            )
+            await page.emit_post(
+                BrowserRequestTransport.COMPLETE_PATH,
+                {"guid": "draft-1"},
+            )
+            tail_task = asyncio.create_task(emit_tail_write())
+
+    await tail_task
+    assert tail_routes[0].fulfilled == {
+        "status": 409,
+        "json": {"error": "blocked"},
+    }
+    assert page.remote_write_calls == []
+    assert page.routes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_capture_drain_timeout_retires_page_or_keeps_guard(
+    close_fails: bool,
+) -> None:
+    page = FakePage()
+    page.block_fulfill = True
+    if close_fails:
+        page.close_error = RuntimeError("close failed")
+    transport = BrowserRequestTransport(
+        page,
+        capture_quiet_interval=0.01,
+        capture_drain_timeout=0.02,
+    )
+    write_tasks: list[asyncio.Task[FakeRoute]] = []
+
+    with pytest.raises(UnexpectedWriteRequest) as caught:
+        async with transport.capture_templates(item_id="5481494754"):
+            write_tasks.append(
+                asyncio.create_task(
+                    page.emit_post(
+                        BrowserRequestTransport.UPDATE_PATH,
+                        {"item_id": "5481494754", "name": "Original"},
+                    )
+                )
+            )
+            await page.fulfill_started.wait()
+
+    assert isinstance(caught.value, CaptureDrainTimeout)
+    assert page.close_calls == 1
+    assert page.closed is not close_fails
+    assert page.removed_routes == []
+    assert len(page.routes) == 1
+    assert page.remote_write_calls == []
+
+    page.allow_fulfill.set()
+    await write_tasks[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_capture_cancellation_retires_page_or_keeps_guard(
+    close_fails: bool,
+) -> None:
+    page = FakePage()
+    if close_fails:
+        page.close_error = RuntimeError("close failed")
+    transport = BrowserRequestTransport(
+        page,
+        capture_quiet_interval=0.01,
+        capture_drain_timeout=0.5,
+    )
+    entered = asyncio.Event()
+
+    async def capture_until_cancelled() -> None:
+        async with transport.capture_templates(item_id="5481494754"):
+            entered.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(capture_until_cancelled())
+    await entered.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert page.close_calls == 1
+    assert page.closed is not close_fails
+    assert page.removed_routes == []
+    assert len(page.routes) == 1
 
 
 @pytest.mark.asyncio

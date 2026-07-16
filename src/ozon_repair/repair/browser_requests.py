@@ -1,5 +1,6 @@
 """Capture Ozon write templates safely and replay them inside the browser."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -9,6 +10,10 @@ from urllib.parse import SplitResult, urlsplit
 
 class UnexpectedWriteRequest(RuntimeError):
     """A browser request falls outside the verified seller write boundary."""
+
+
+class CaptureDrainTimeout(UnexpectedWriteRequest):
+    """Mutating browser activity did not become quiet before the safety limit."""
 
 
 class ResponseContractMismatch(RuntimeError):
@@ -79,6 +84,30 @@ class CapturedTemplates:
         return matches[0] if matches else None
 
 
+@dataclass
+class _CaptureActivity:
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    in_flight: int = 0
+    generation: int = 0
+    last_activity: float = 0.0
+
+    def body_exited(self, now: float) -> None:
+        self._touch(now)
+
+    def request_started(self, now: float) -> None:
+        self.in_flight += 1
+        self._touch(now)
+
+    def request_finished(self, now: float) -> None:
+        self.in_flight -= 1
+        self._touch(now)
+
+    def _touch(self, now: float) -> None:
+        self.generation += 1
+        self.last_activity = now
+        self.changed.set()
+
+
 class BrowserRequestTransport:
     """Keep page-generated writes blocked until their contracts are verified."""
 
@@ -100,70 +129,154 @@ class BrowserRequestTransport:
         page: Any,
         *,
         expected_origin: str = "https://seller.ozon.ru",
+        capture_quiet_interval: float = 0.5,
+        capture_drain_timeout: float = 5.0,
     ) -> None:
+        if capture_quiet_interval < 0:
+            raise ValueError("capture quiet interval cannot be negative")
+        if capture_drain_timeout <= 0:
+            raise ValueError("capture drain timeout must be positive")
         self._page = page
         self._expected_origin = expected_origin.rstrip("/")
+        self._capture_quiet_interval = capture_quiet_interval
+        self._capture_drain_timeout = capture_drain_timeout
 
     @asynccontextmanager
     async def capture_templates(
         self, *, item_id: str
     ) -> AsyncIterator[CapturedTemplates]:
         captured = CapturedTemplates()
+        loop = asyncio.get_running_loop()
+        activity = _CaptureActivity(last_activity=loop.time())
 
         async def handler(route: Any, request: Any) -> None:
             method = str(request.method).upper()
             if method not in self._MUTATING_METHODS:
                 await route.continue_()
                 return
-            request_url = str(request.url)
-            parsed_url = urlsplit(request_url)
-            origin = self._origin(parsed_url)
-            path = parsed_url.path
-            if (
-                origin != self._expected_origin
-                or method != "POST"
-                or path not in self.ALLOWED_PATHS
-            ):
-                captured.error = UnexpectedWriteRequest(
-                    f"unapproved seller write request: {method} {origin}{path}"
-                )
-                await route.fulfill(status=409, json={"error": "blocked"})
-                return
+            activity.request_started(loop.time())
             try:
-                payload = request.post_data_json
-            except Exception:
-                payload = None
-            if not isinstance(payload, dict):
-                captured.error = UnexpectedWriteRequest(
-                    f"captured {path} payload is not a JSON object"
+                request_url = str(request.url)
+                parsed_url = urlsplit(request_url)
+                origin = self._origin(parsed_url)
+                path = parsed_url.path
+                if (
+                    origin != self._expected_origin
+                    or method != "POST"
+                    or path not in self.ALLOWED_PATHS
+                ):
+                    captured.error = UnexpectedWriteRequest(
+                        f"unapproved seller write request: {method} {origin}{path}"
+                    )
+                    await route.fulfill(status=409, json={"error": "blocked"})
+                    return
+                try:
+                    payload = request.post_data_json
+                except Exception:
+                    payload = None
+                if not isinstance(payload, dict):
+                    captured.error = UnexpectedWriteRequest(
+                        f"captured {path} payload is not a JSON object"
+                    )
+                    await route.fulfill(status=409, json={"error": "blocked"})
+                    return
+                captured.requests.append(
+                    CapturedBrowserRequest(
+                        path=path,
+                        method=method,
+                        headers=self._safe_headers(dict(request.headers)),
+                        payload=payload,
+                    )
                 )
-                await route.fulfill(status=409, json={"error": "blocked"})
-                return
-            captured.requests.append(
-                CapturedBrowserRequest(
-                    path=path,
-                    method=method,
-                    headers=self._safe_headers(dict(request.headers)),
-                    payload=payload,
+                acknowledgement: object = (
+                    [{"item_id": item_id}] if path == self.UPDATE_PATH else {}
                 )
-            )
-            acknowledgement: object = (
-                [{"item_id": item_id}] if path == self.UPDATE_PATH else {}
-            )
-            await route.fulfill(status=200, json=acknowledgement)
+                await route.fulfill(status=200, json=acknowledgement)
+            finally:
+                activity.request_finished(loop.time())
 
         await self._page.route(self._ROUTE_PATTERN, handler)
+        body_error: Exception | None = None
         try:
-            try:
-                yield captured
-            except Exception as error:
-                if captured.error is not None:
-                    raise captured.error from error
-                raise
-        finally:
+            yield captured
+        except asyncio.CancelledError:
+            await self._retire_page()
+            raise
+        except Exception as error:
+            body_error = error
+        except BaseException:
+            await self._retire_page()
+            raise
+
+        activity.body_exited(loop.time())
+        try:
+            await self._drain_capture(activity)
+        except asyncio.CancelledError:
+            await self._retire_page()
+            raise
+        except CaptureDrainTimeout as error:
+            await self._retire_page()
+            if captured.error is not None:
+                raise captured.error from (body_error or error)
+            if body_error is not None:
+                raise error from body_error
+            raise
+
+        try:
             await self._page.unroute(self._ROUTE_PATTERN, handler)
+        except asyncio.CancelledError:
+            await self._retire_page()
+            raise
         if captured.error is not None:
+            if body_error is not None:
+                raise captured.error from body_error
             raise captured.error
+        if body_error is not None:
+            raise body_error
+
+    async def _drain_capture(self, activity: _CaptureActivity) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._capture_drain_timeout
+        while True:
+            now = loop.time()
+            generation = activity.generation
+            quiet_remaining = self._capture_quiet_interval - (
+                now - activity.last_activity
+            )
+            if activity.in_flight == 0 and quiet_remaining <= 0:
+                return
+            remaining = deadline - now
+            if remaining <= 0:
+                raise CaptureDrainTimeout(
+                    "mutating browser requests did not drain before timeout"
+                )
+            wait_timeout = remaining
+            if activity.in_flight == 0:
+                wait_timeout = min(wait_timeout, quiet_remaining)
+            activity.changed.clear()
+            try:
+                await asyncio.wait_for(activity.changed.wait(), wait_timeout)
+            except TimeoutError:
+                now = loop.time()
+                if (
+                    activity.in_flight == 0
+                    and activity.generation == generation
+                    and now - activity.last_activity
+                    >= self._capture_quiet_interval
+                ):
+                    return
+                if now >= deadline:
+                    raise CaptureDrainTimeout(
+                        "mutating browser requests did not drain before timeout"
+                    ) from None
+
+    async def _retire_page(self) -> None:
+        try:
+            await asyncio.shield(self._page.close())
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
 
     def validate_for_replay(
         self,
