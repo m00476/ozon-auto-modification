@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from ozon_repair.repair.worker import (
@@ -160,6 +162,22 @@ async def test_worker_ignores_unrelated_draft_response(worker_deps) -> None:  # 
     worker_deps.page.draft_update_prior_request_payloads = [{"name": "Original"}]
     worker_deps.page.draft_update_request_payload = {
         "draft": {"fields": [{"name": "Новый заголовок"}]}
+    }
+
+    result = await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert result is SubmissionResult.ACCEPTED
+    assert worker_deps.page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_matches_candidate_inside_serialized_draft_values(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.draft_update_request_payload = {
+        "data": {
+            "values": json.dumps(
+                {"name": "Новый заголовок"}, ensure_ascii=False
+            )
+        }
     }
 
     result = await RepairWorker(**worker_deps).submit_validated_fixture()

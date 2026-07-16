@@ -1,6 +1,7 @@
 """Safe, name-only product edits through the Seller browser UI."""
 
 import inspect
+import json
 import re
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
@@ -391,7 +392,15 @@ class RepairWorker:
             )
         if isinstance(payload, list):
             return any(cls._contains_exact_value(value, expected) for value in payload)
-        return payload == expected
+        if payload == expected:
+            return True
+        if isinstance(payload, str) and payload.startswith(("{", "[")):
+            try:
+                decoded = json.loads(payload)
+            except json.JSONDecodeError:
+                return False
+            return cls._contains_exact_value(decoded, expected)
+        return False
 
     @staticmethod
     def _is_draft_response(response: Any) -> bool:
