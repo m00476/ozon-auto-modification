@@ -178,6 +178,26 @@ def test_repository_checkpoints_draft_and_submission_start(tmp_path) -> None:  #
     assert submitting.evidence["submission"]["item_id"] == item.item_id
 
 
+def test_repository_can_start_submission_directly_from_preflight(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    item = repository.claim_canary(run.id)
+
+    repository.record_submission_started(
+        run.id,
+        item.task_id,
+        {"item_id": item.item_id, "changed_paths": ["name"]},
+    )
+
+    submitting = repository.get(run.id).items[0]
+    assert submitting.phase is SubmissionPhase.SUBMITTING
+    assert submitting.draft_saved_at is None
+    assert submitting.submission_started_at is not None
+    assert "draft" not in submitting.evidence
+    assert submitting.evidence["submission"]["item_id"] == item.item_id
+
+
 def test_repository_rejects_sensitive_evidence(tmp_path) -> None:  # type: ignore[no-untyped-def]
     database = _approved_review_database(tmp_path)
     repository = SubmissionRepository(database.factory)

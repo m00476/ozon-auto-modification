@@ -213,7 +213,7 @@ class SubmissionRepository:
         self._transition_phase(
             run_id,
             task_id,
-            expected=SubmissionPhase.DRAFT_SAVED,
+            expected=(SubmissionPhase.PREFLIGHT, SubmissionPhase.DRAFT_SAVED),
             target=SubmissionPhase.SUBMITTING,
             timestamp_column="submission_started_at",
             evidence_key="submission",
@@ -225,7 +225,7 @@ class SubmissionRepository:
         run_id: int,
         task_id: int,
         *,
-        expected: SubmissionPhase,
+        expected: SubmissionPhase | tuple[SubmissionPhase, ...],
         target: SubmissionPhase,
         timestamp_column: str,
         evidence_key: str,
@@ -234,17 +234,22 @@ class SubmissionRepository:
         self._validate_evidence(evidence)
         if timestamp_column not in {"draft_saved_at", "submission_started_at"}:
             raise ValueError("unsupported submission timestamp")
+        expected_phases = expected if isinstance(expected, tuple) else (expected,)
+        if not expected_phases:
+            raise ValueError("expected submission phases cannot be empty")
+        phase_placeholders = ", ".join("?" for _ in expected_phases)
         with closing(self._connection_factory()) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
-                    """SELECT evidence_json FROM submission_run_items
-                       WHERE run_id=? AND task_id=? AND state=? AND phase=?""",
+                    f"""SELECT evidence_json FROM submission_run_items
+                       WHERE run_id=? AND task_id=? AND state=?
+                         AND phase IN ({phase_placeholders})""",
                     (
                         run_id,
                         task_id,
                         SubmissionItemState.PROCESSING,
-                        expected,
+                        *expected_phases,
                     ),
                 ).fetchone()
                 if row is None:
@@ -257,7 +262,8 @@ class SubmissionRepository:
                 cursor = connection.execute(
                     f"""UPDATE submission_run_items
                          SET phase=?, {timestamp_column}=?, evidence_json=?
-                         WHERE run_id=? AND task_id=? AND state=? AND phase=?""",
+                         WHERE run_id=? AND task_id=? AND state=?
+                           AND phase IN ({phase_placeholders})""",
                     (
                         target,
                         now,
@@ -270,7 +276,7 @@ class SubmissionRepository:
                         run_id,
                         task_id,
                         SubmissionItemState.PROCESSING,
-                        expected,
+                        *expected_phases,
                     ),
                 )
                 if cursor.rowcount != 1:
