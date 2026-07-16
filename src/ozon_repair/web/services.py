@@ -4,7 +4,7 @@ import asyncio
 import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Protocol
 from zoneinfo import ZoneInfo
@@ -195,12 +195,16 @@ class LocalSubmissionService:
     sessions: BrowserSessionManager | None = None
     observer: object | None = None
     redact: Callable[[str], str] = str
+    _account_locks: dict[int, asyncio.Lock] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     async def submit_canary(
         self, target: ScanTarget, review_batch_id: int
     ) -> SubmissionRunDetail:
-        service = await self._service_for(target)
-        return await service.submit_canary(target, review_batch_id)
+        async with self._account_lock(target.account_id):
+            service = await self._service_for(target)
+            return await service.submit_canary(target, review_batch_id)
 
     async def confirm_and_continue(
         self, run_id: int, reviewer_name: str
@@ -208,9 +212,13 @@ class LocalSubmissionService:
         detail = self.repository.get(run_id)
         if detail.run.state is not SubmissionState.AWAITING_CANARY_CONFIRMATION:
             raise SubmissionConflict("Canary is not awaiting confirmation")
-        target = ScanTarget(detail.run.account_id, detail.run.shop_id)
-        service = await self._service_for(target)
-        return await service.confirm_and_continue(run_id, reviewer_name)
+        async with self._account_lock(detail.run.account_id):
+            detail = self.repository.get(run_id)
+            if detail.run.state is not SubmissionState.AWAITING_CANARY_CONFIRMATION:
+                raise SubmissionConflict("Canary is not awaiting confirmation")
+            target = ScanTarget(detail.run.account_id, detail.run.shop_id)
+            service = await self._service_for(target)
+            return await service.confirm_and_continue(run_id, reviewer_name)
 
     def request_stop(self, run_id: int) -> SubmissionRunDetail:
         self.repository.request_stop(run_id)
@@ -221,6 +229,13 @@ class LocalSubmissionService:
 
     def recover_interrupted(self) -> int:
         return self.repository.recover_interrupted()
+
+    def _account_lock(self, account_id: int) -> asyncio.Lock:
+        lock = self._account_locks.get(account_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._account_locks[account_id] = lock
+        return lock
 
     async def _service_for(self, target: ScanTarget) -> SubmissionService:
         account = self.accounts.get_account(target.account_id)
