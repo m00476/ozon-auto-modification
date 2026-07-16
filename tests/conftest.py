@@ -451,9 +451,13 @@ class FakeSubmitButton:
                     {},
                 )
             )
-        self._page.emit(
-            FakeResponse("https://seller.test/api/v1/item/update", self._page.update_response)
-        )
+        if self._page.emit_update_on_submit:
+            self._page.emit(
+                FakeResponse(
+                    "https://seller.test/api/v1/item/update",
+                    self._page.update_response,
+                )
+            )
         self._page.emit(
             FakeResponse(
                 "https://seller.test/api/draft_storage/complete",
@@ -477,6 +481,7 @@ class FakeEditPage:
         self.name_key_presses: list[str] = []
         self.name_selection_all = False
         self.emit_draft_on_submit = True
+        self.emit_update_on_submit = True
         self.draft_update_request_payload: dict[str, object] = {"name": "Original"}
         self.event_order: list[str] = []
         self.final_listener_count = 0

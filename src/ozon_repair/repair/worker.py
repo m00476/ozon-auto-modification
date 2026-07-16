@@ -157,9 +157,15 @@ class RepairWorker:
                 *replay_requests,
                 company_id=company_id,
             )
+        except PageChanged:
+            raise
         except (ContractMismatch, UnexpectedWriteRequest) as error:
             raise PageChanged(
                 "captured submission template is invalid"
+            ) from error
+        except Exception as error:
+            raise PageChanged(
+                "submission template capture failed"
             ) from error
 
         if patched_draft_request is not None:

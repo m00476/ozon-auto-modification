@@ -187,3 +187,16 @@ async def test_worker_rejects_invalid_local_update_ack_before_replay(worker_deps
     assert worker_deps.page.waiters_ready_before_click is True
     assert worker_deps.page.replayed_paths == []
     assert worker_deps.page.current_name == "Original"
+
+
+@pytest.mark.asyncio
+async def test_worker_classifies_missing_capture_response_as_safe_page_change(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.emit_update_on_submit = False
+
+    with pytest.raises(PageChanged, match="submission template capture failed"):
+        await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert worker_deps.page.submit_clicks == 1
+    assert worker_deps.page.replayed_paths == []
+    assert worker_deps.page.replayed_payloads == []
+    assert worker_deps.page.current_name == "Original"
