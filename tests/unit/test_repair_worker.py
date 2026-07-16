@@ -104,6 +104,9 @@ async def test_worker_updates_imask_component_before_native_fallback(worker_deps
 
     assert result is SubmissionResult.ACCEPTED
     assert worker_deps.page.masked_set_values == ["Новый заголовок"]
+    assert "component._onAccept()" in (
+        worker_deps.page.masked_evaluation_expressions[0]
+    )
     assert worker_deps.page.controlled_set_values == []
     assert worker_deps.page.current_name == "Новый заголовок"
     assert worker_deps.page.submit_clicks == 1

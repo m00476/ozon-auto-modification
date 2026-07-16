@@ -222,11 +222,16 @@ class RepairWorker:
             """(element, value) => {
                 const component = element.__vue__;
                 const mask = component && component.maskRef;
-                if (!mask || typeof mask.value !== 'string') {
+                if (
+                    !mask
+                    || typeof mask.value !== 'string'
+                    || typeof component._onAccept !== 'function'
+                ) {
                     return false;
                 }
                 element.focus();
                 mask.value = value;
+                component._onAccept();
                 return mask.value === value && element.value === value;
             }""",
             value,
