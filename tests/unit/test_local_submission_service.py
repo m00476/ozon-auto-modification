@@ -13,6 +13,8 @@ from ozon_repair.submissions.models import (
 )
 from ozon_repair.web.services import LocalSubmissionService
 
+CONCURRENCY_TIMEOUT_SECONDS = 1.0
+
 
 def _detail(
     state: SubmissionState = SubmissionState.AWAITING_CANARY_CONFIRMATION,
@@ -118,6 +120,15 @@ def _local_service(
     return service
 
 
+async def _cancel_pending(
+    tasks: list[asyncio.Task[SubmissionRunDetail]],
+) -> None:
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 @pytest.mark.asyncio
 async def test_invalid_confirmation_stops_before_browser_or_account_access() -> None:
     service = LocalSubmissionService(
@@ -137,27 +148,34 @@ async def test_same_account_submissions_do_not_overlap() -> None:
     service = _local_service(factory)
     first_target = ScanTarget(1, 11)
     second_target = ScanTarget(1, 12)
+    tasks: list[asyncio.Task[SubmissionRunDetail]] = []
 
-    first = asyncio.create_task(service.submit_canary(first_target, 1))
-    await first_core.entered.wait()
+    try:
+        async with asyncio.timeout(CONCURRENCY_TIMEOUT_SECONDS):
+            first = asyncio.create_task(service.submit_canary(first_target, 1))
+            tasks.append(first)
+            await first_core.entered.wait()
 
-    second_started = asyncio.Event()
+            second_started = asyncio.Event()
 
-    async def submit_second() -> SubmissionRunDetail:
-        second_started.set()
-        return await service.submit_canary(second_target, 2)
+            async def submit_second() -> SubmissionRunDetail:
+                second_started.set()
+                return await service.submit_canary(second_target, 2)
 
-    second = asyncio.create_task(submit_second())
-    await second_started.wait()
-    targets_before_release = list(factory.targets)
+            second = asyncio.create_task(submit_second())
+            tasks.append(second)
+            await second_started.wait()
+            targets_before_release = list(factory.targets)
 
-    first_core.release.set()
-    await first
-    await second_core.entered.wait()
-    second_core.release.set()
-    await second
-    assert targets_before_release == [first_target]
-    assert factory.targets == [first_target, second_target]
+            first_core.release.set()
+            await first
+            await second_core.entered.wait()
+            second_core.release.set()
+            await second
+            assert targets_before_release == [first_target]
+            assert factory.targets == [first_target, second_target]
+    finally:
+        await _cancel_pending(tasks)
 
 
 @pytest.mark.asyncio
@@ -166,17 +184,23 @@ async def test_different_account_submissions_can_overlap() -> None:
     second_core = GatedCore()
     factory = CoreFactory(first_core, second_core)
     service = _local_service(factory)
+    tasks: list[asyncio.Task[SubmissionRunDetail]] = []
 
-    first = asyncio.create_task(service.submit_canary(ScanTarget(1, 11), 1))
-    second = asyncio.create_task(service.submit_canary(ScanTarget(2, 21), 2))
+    try:
+        async with asyncio.timeout(CONCURRENCY_TIMEOUT_SECONDS):
+            first = asyncio.create_task(service.submit_canary(ScanTarget(1, 11), 1))
+            second = asyncio.create_task(service.submit_canary(ScanTarget(2, 21), 2))
+            tasks.extend((first, second))
 
-    await first_core.entered.wait()
-    await second_core.entered.wait()
-    assert factory.targets == [ScanTarget(1, 11), ScanTarget(2, 21)]
+            await first_core.entered.wait()
+            await second_core.entered.wait()
+            assert factory.targets == [ScanTarget(1, 11), ScanTarget(2, 21)]
 
-    first_core.release.set()
-    second_core.release.set()
-    await asyncio.gather(first, second)
+            first_core.release.set()
+            second_core.release.set()
+            await asyncio.gather(first, second)
+    finally:
+        await _cancel_pending(tasks)
 
 
 @pytest.mark.asyncio
@@ -185,27 +209,34 @@ async def test_submission_exception_releases_account_lock() -> None:
     second_core = GatedCore()
     factory = CoreFactory(first_core, second_core)
     service = _local_service(factory)
+    tasks: list[asyncio.Task[SubmissionRunDetail]] = []
 
-    first = asyncio.create_task(service.submit_canary(ScanTarget(1, 11), 1))
-    await first_core.entered.wait()
+    try:
+        async with asyncio.timeout(CONCURRENCY_TIMEOUT_SECONDS):
+            first = asyncio.create_task(service.submit_canary(ScanTarget(1, 11), 1))
+            tasks.append(first)
+            await first_core.entered.wait()
 
-    second_started = asyncio.Event()
+            second_started = asyncio.Event()
 
-    async def submit_second() -> SubmissionRunDetail:
-        second_started.set()
-        return await service.submit_canary(ScanTarget(1, 12), 2)
+            async def submit_second() -> SubmissionRunDetail:
+                second_started.set()
+                return await service.submit_canary(ScanTarget(1, 12), 2)
 
-    second = asyncio.create_task(submit_second())
-    await second_started.wait()
-    targets_before_release = list(factory.targets)
+            second = asyncio.create_task(submit_second())
+            tasks.append(second)
+            await second_started.wait()
+            targets_before_release = list(factory.targets)
 
-    first_core.release.set()
-    with pytest.raises(RuntimeError, match="boom"):
-        await first
-    await second_core.entered.wait()
-    second_core.release.set()
-    await second
-    assert targets_before_release == [ScanTarget(1, 11)]
+            first_core.release.set()
+            with pytest.raises(RuntimeError, match="boom"):
+                await first
+            await second_core.entered.wait()
+            second_core.release.set()
+            await second
+            assert targets_before_release == [ScanTarget(1, 11)]
+    finally:
+        await _cancel_pending(tasks)
 
 
 @pytest.mark.asyncio
@@ -214,27 +245,34 @@ async def test_submission_cancellation_releases_account_lock() -> None:
     second_core = GatedCore()
     factory = CoreFactory(first_core, second_core)
     service = _local_service(factory)
+    tasks: list[asyncio.Task[SubmissionRunDetail]] = []
 
-    first = asyncio.create_task(service.submit_canary(ScanTarget(1, 11), 1))
-    await first_core.entered.wait()
+    try:
+        async with asyncio.timeout(CONCURRENCY_TIMEOUT_SECONDS):
+            first = asyncio.create_task(service.submit_canary(ScanTarget(1, 11), 1))
+            tasks.append(first)
+            await first_core.entered.wait()
 
-    second_started = asyncio.Event()
+            second_started = asyncio.Event()
 
-    async def submit_second() -> SubmissionRunDetail:
-        second_started.set()
-        return await service.submit_canary(ScanTarget(1, 12), 2)
+            async def submit_second() -> SubmissionRunDetail:
+                second_started.set()
+                return await service.submit_canary(ScanTarget(1, 12), 2)
 
-    second = asyncio.create_task(submit_second())
-    await second_started.wait()
-    targets_before_cancel = list(factory.targets)
+            second = asyncio.create_task(submit_second())
+            tasks.append(second)
+            await second_started.wait()
+            targets_before_cancel = list(factory.targets)
 
-    first.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await first
-    await second_core.entered.wait()
-    second_core.release.set()
-    await second
-    assert targets_before_cancel == [ScanTarget(1, 11)]
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            await second_core.entered.wait()
+            second_core.release.set()
+            await second
+            assert targets_before_cancel == [ScanTarget(1, 11)]
+    finally:
+        await _cancel_pending(tasks)
 
 
 @pytest.mark.asyncio
@@ -243,18 +281,29 @@ async def test_queued_confirmation_reloads_state_before_browser_access() -> None
     canary_core = GatedCore()
     factory = CoreFactory(canary_core)
     service = _local_service(factory, repository)
+    tasks: list[asyncio.Task[SubmissionRunDetail]] = []
 
-    canary = asyncio.create_task(service.submit_canary(ScanTarget(1, 11), 1))
-    await canary_core.entered.wait()
-    confirmation = asyncio.create_task(service.confirm_and_continue(7, "Reviewer"))
-    await repository.first_read.wait()
-    repository.detail = _detail(SubmissionState.STOPPED)
+    try:
+        async with asyncio.timeout(CONCURRENCY_TIMEOUT_SECONDS):
+            canary = asyncio.create_task(
+                service.submit_canary(ScanTarget(1, 11), 1)
+            )
+            tasks.append(canary)
+            await canary_core.entered.wait()
+            confirmation = asyncio.create_task(
+                service.confirm_and_continue(7, "Reviewer")
+            )
+            tasks.append(confirmation)
+            await repository.first_read.wait()
+            repository.detail = _detail(SubmissionState.STOPPED)
 
-    canary_core.release.set()
-    await canary
-    with pytest.raises(SubmissionConflict, match="not awaiting"):
-        await confirmation
+            canary_core.release.set()
+            await canary
+            with pytest.raises(SubmissionConflict, match="not awaiting"):
+                await confirmation
 
-    assert repository.get_calls == 2
-    assert factory.targets == [ScanTarget(1, 11)]
-    assert not factory.unexpected_access.is_set()
+            assert repository.get_calls == 2
+            assert factory.targets == [ScanTarget(1, 11)]
+            assert not factory.unexpected_access.is_set()
+    finally:
+        await _cancel_pending(tasks)
