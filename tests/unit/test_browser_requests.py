@@ -202,6 +202,35 @@ async def test_capture_blocks_cross_origin_allowed_path() -> None:
 
 
 @pytest.mark.asyncio
+async def test_capture_redacts_rejected_request_diagnostics() -> None:
+    page = FakePage()
+    transport = BrowserRequestTransport(page)
+
+    with pytest.raises(UnexpectedWriteRequest) as caught:
+        async with transport.capture_templates(item_id="5481494754"):
+            route = await page.emit_post(
+                "https://secret-user:secret-password@evil.example:8443"
+                "/api/v1/item/update?token=must-not-leak#secret-fragment",
+                {"name": "Original"},
+            )
+
+    message = str(caught.value)
+    assert "POST" in message
+    assert "https://evil.example:8443" in message
+    assert BrowserRequestTransport.UPDATE_PATH in message
+    assert "must-not-leak" not in message
+    assert "token=" not in message
+    assert "secret-user" not in message
+    assert "secret-password" not in message
+    assert "secret-fragment" not in message
+    assert "?" not in message
+    assert "#" not in message
+    assert route.fulfilled == {"status": 409, "json": {"error": "blocked"}}
+    assert route.continued is False
+    assert page.remote_write_calls == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
 async def test_capture_blocks_unapproved_mutating_methods_without_network(
     method: str,
@@ -213,7 +242,7 @@ async def test_capture_blocks_unapproved_mutating_methods_without_network(
         async with transport.capture_templates(item_id="5481494754"):
             route = await page.emit_request(
                 method,
-                "/api/unknown/write",
+                BrowserRequestTransport.UPDATE_PATH,
                 {"name": "Original"},
             )
 

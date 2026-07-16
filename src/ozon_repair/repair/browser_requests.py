@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 
 class UnexpectedWriteRequest(RuntimeError):
@@ -117,7 +117,7 @@ class BrowserRequestTransport:
                 return
             request_url = str(request.url)
             parsed_url = urlsplit(request_url)
-            origin = f"{parsed_url.scheme}://{parsed_url.netloc}"
+            origin = self._origin(parsed_url)
             path = parsed_url.path
             if (
                 origin != self._expected_origin
@@ -125,7 +125,7 @@ class BrowserRequestTransport:
                 or path not in self.ALLOWED_PATHS
             ):
                 captured.error = UnexpectedWriteRequest(
-                    f"unapproved seller write request: {method} {request_url}"
+                    f"unapproved seller write request: {method} {origin}{path}"
                 )
                 await route.fulfill(status=409, json={"error": "blocked"})
                 return
@@ -228,7 +228,7 @@ class BrowserRequestTransport:
         company_id: str,
     ) -> None:
         page_url = urlsplit(str(self._page.url))
-        origin = f"{page_url.scheme}://{page_url.netloc}"
+        origin = self._origin(page_url)
         if origin != self._expected_origin:
             raise UnexpectedWriteRequest(f"unexpected browser origin: {origin}")
         if request.method != "POST" or request.path != expected_path:
@@ -268,6 +268,14 @@ class BrowserRequestTransport:
             for key, value in headers.items()
             if key.lower() in cls._SAFE_HEADERS
         }
+
+    @staticmethod
+    def _origin(parsed_url: SplitResult) -> str:
+        hostname = parsed_url.hostname or ""
+        if ":" in hostname:
+            hostname = f"[{hostname}]"
+        port = f":{parsed_url.port}" if parsed_url.port is not None else ""
+        return f"{parsed_url.scheme}://{hostname}{port}"
 
     @classmethod
     def _contains_item_id(cls, payload: object, item_id: str) -> bool:
