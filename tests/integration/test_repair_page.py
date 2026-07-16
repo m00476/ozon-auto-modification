@@ -21,6 +21,8 @@ def local_edit_server(
     update_ack_item_id: str = "item-1",
     emit_draft_on_submit: bool = True,
     emit_unknown_write: bool = False,
+    update_response_delay: float = 0.0,
+    complete_response_delay: float = 0.0,
 ) -> Iterator[tuple[str, dict[str, object]]]:
     app = FastAPI()
     state: dict[str, object] = {
@@ -93,6 +95,8 @@ def local_edit_server(
 
     @app.post("/api/v1/item/update")
     async def update(request: Request) -> list[dict[str, str]]:
+        if update_response_delay:
+            await asyncio.sleep(update_response_delay)
         payload = await request.json()
         state["update_payload"] = payload
         state["draft_title"] = payload["name"]
@@ -107,6 +111,8 @@ def local_edit_server(
 
     @app.post("/api/draft_storage/complete")
     async def complete() -> dict[str, object]:
+        if complete_response_delay:
+            await asyncio.sleep(complete_response_delay)
         state["complete_calls"] = int(state["complete_calls"]) + 1
         state["server_writes"].append(  # type: ignore[union-attr]
             "/api/draft_storage/complete"
@@ -209,6 +215,49 @@ async def test_local_edit_page_submits_without_draft_request() -> None:
                 "/api/v1/item/update",
                 "/api/draft_storage/complete",
             ]
+        await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_local_edit_page_captures_click_before_delayed_replay() -> None:
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page()
+        checkpoints: list[tuple[str, list[str]]] = []
+        with local_edit_server(
+            update_response_delay=0.1,
+            complete_response_delay=0.1,
+        ) as (base_url, state):
+            worker = RepairWorker(
+                page=page,
+                verify_company=lambda company_id: asyncio.sleep(0),
+                seller_base_url=base_url,
+                on_draft_saved=lambda evidence: checkpoints.append(
+                    ("draft", list(state["server_writes"]))  # type: ignore[arg-type]
+                ),
+                on_submission_started=lambda evidence: checkpoints.append(
+                    ("submission", list(state["server_writes"]))  # type: ignore[arg-type]
+                ),
+            )
+
+            result = await worker.submit(
+                item_id="item-1",
+                expected_old_name="Original",
+                new_name="Новый заголовок",
+                company_id="company-1",
+            )
+
+            assert result is SubmissionResult.ACCEPTED
+            assert checkpoints == [
+                ("draft", ["/api/draft_storage/update"]),
+                ("submission", ["/api/draft_storage/update"]),
+            ]
+            assert state["server_writes"] == [
+                "/api/draft_storage/update",
+                "/api/v1/item/update",
+                "/api/draft_storage/complete",
+            ]
+            assert await page.locator("#name").input_value() == "Новый заголовок"
         await browser.close()
 
 
