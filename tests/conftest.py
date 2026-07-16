@@ -410,6 +410,18 @@ class FakeNameInput:
                 self._page.title_is_valid
                 and self._page.current_name not in self._page.invalid_values
             )
+        if "maskRef" in expression:
+            assert isinstance(arg, str)
+            self._page.masked_evaluation_expressions.append(expression)
+            self._page.masked_set_values.append(arg)
+            if not self._page.masked_input_available:
+                return False
+            if self._page.masked_input_fallback_succeeds:
+                self._page.current_name = arg
+                self._page.draft_update_request_payload = {"name": arg}
+                self._page.emit_draft_update()
+                return True
+            return False
         assert "HTMLInputElement.prototype" in expression
         assert isinstance(arg, str)
         self._page.controlled_evaluation_expressions.append(expression)
@@ -478,6 +490,10 @@ class FakeEditPage:
         self.controlled_input_fallback_succeeds = True
         self.controlled_evaluation_expressions: list[str] = []
         self.controlled_set_values: list[str] = []
+        self.masked_input_available = False
+        self.masked_input_fallback_succeeds = True
+        self.masked_evaluation_expressions: list[str] = []
+        self.masked_set_values: list[str] = []
         self.maxlength: str | None = "120"
         self.title_is_valid = True
         self.invalid_values: set[str] = set()

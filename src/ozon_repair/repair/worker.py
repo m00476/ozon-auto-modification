@@ -88,7 +88,10 @@ class RepairWorker:
                 timeout=45_000,
             ) as draft_event:
                 if not await self._replace_name(name_input, new_name):
-                    if not await self._replace_controlled_name(
+                    masked = await self._replace_masked_name(
+                        name_input, new_name
+                    )
+                    if not masked and not await self._replace_controlled_name(
                         name_input, new_name
                     ):
                         await self._replace_name(name_input, current_name)
@@ -207,6 +210,29 @@ class RepairWorker:
             }""",
             value,
         )
+        if not await self._input_value_is_stable(name_input, value):
+            return False
+        await name_input.press("Tab")
+        return await self._input_value_is_stable(name_input, value)
+
+    async def _replace_masked_name(
+        self, name_input: Any, value: str
+    ) -> bool:
+        updated = await name_input.evaluate(
+            """(element, value) => {
+                const component = element.__vue__;
+                const mask = component && component.maskRef;
+                if (!mask || typeof mask.value !== 'string') {
+                    return false;
+                }
+                element.focus();
+                mask.value = value;
+                return mask.value === value && element.value === value;
+            }""",
+            value,
+        )
+        if updated is not True:
+            return False
         if not await self._input_value_is_stable(name_input, value):
             return False
         await name_input.press("Tab")

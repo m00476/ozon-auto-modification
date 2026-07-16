@@ -95,6 +95,21 @@ async def test_worker_uses_controlled_input_fallback_after_keyboard_rewrite(work
 
 
 @pytest.mark.asyncio
+async def test_worker_updates_imask_component_before_native_fallback(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.rewrite_after_blur_once = "Original"
+    worker_deps.page.masked_input_available = True
+    worker_deps.page.draft_update_request_payload = {"name": "Original"}
+
+    result = await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert result is SubmissionResult.ACCEPTED
+    assert worker_deps.page.masked_set_values == ["Новый заголовок"]
+    assert worker_deps.page.controlled_set_values == []
+    assert worker_deps.page.current_name == "Новый заголовок"
+    assert worker_deps.page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
 async def test_worker_stops_when_controlled_input_fallback_is_rewritten(worker_deps) -> None:  # type: ignore[no-untyped-def]
     worker_deps.page.rewrite_after_blur_once = "Original"
     worker_deps.page.controlled_input_fallback_succeeds = False
