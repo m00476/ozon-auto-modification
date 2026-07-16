@@ -73,6 +73,19 @@ async def test_worker_replaces_controlled_title_with_keyboard(worker_deps) -> No
 
 
 @pytest.mark.asyncio
+async def test_worker_replays_verified_requests_after_blocked_ui_templates(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    result = await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert result is SubmissionResult.ACCEPTED
+    assert worker_deps.page.replayed_paths == [
+        "/api/draft_storage/update",
+        "/api/v1/item/update",
+        "/api/draft_storage/complete",
+    ]
+    assert worker_deps.page.ui_remote_write_calls == []
+
+
+@pytest.mark.asyncio
 async def test_worker_stabilizes_keyboard_value_before_blur(worker_deps) -> None:  # type: ignore[no-untyped-def]
     result = await RepairWorker(**worker_deps).submit_validated_fixture()
 

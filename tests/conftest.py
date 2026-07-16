@@ -1,6 +1,7 @@
 import json
 import sqlite3
 from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,6 +11,12 @@ import pytest
 from ozon_repair.db import migrate
 from ozon_repair.domain.models import ProductError
 from ozon_repair.ozon.classifier import TitleErrorClassifier
+from ozon_repair.repair.browser_requests import (
+    BrowserResponse,
+    CapturedBrowserRequest,
+    CapturedTemplates,
+    ReplayResult,
+)
 from ozon_repair.repositories.tasks import TaskRepository
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
@@ -518,6 +525,8 @@ class FakeEditPage:
         self.final_listener_count = 0
         self.submit_clicks = 0
         self.waiters_ready_before_click = False
+        self.replayed_paths: list[str] = []
+        self.ui_remote_write_calls: list[str] = []
         self.visited_paths: list[str] = []
         self.untouched_fields = {
             "price": "100",
@@ -608,6 +617,75 @@ class FakeEditPage:
         assert milliseconds >= 0
 
 
+class FakeBrowserRequestTransport:
+    def __init__(self, page: FakeEditPage, *, expected_origin: str) -> None:
+        self._page = page
+        self._capture_count = 0
+
+    @asynccontextmanager
+    async def capture_templates(self, *, item_id: str):  # type: ignore[no-untyped-def]
+        self._capture_count += 1
+        captured = CapturedTemplates()
+        yield captured
+        headers = {
+            "content-type": "application/json",
+            "x-o3-company-id": "company-1",
+        }
+        if self._capture_count == 1:
+            payload = self._page.draft_update_request_payload
+            if isinstance(payload, dict):
+                captured.requests.append(
+                    CapturedBrowserRequest(
+                        path="/api/draft_storage/update",
+                        method="POST",
+                        headers=headers,
+                        payload=payload,
+                    )
+                )
+        else:
+            captured.requests.extend(
+                (
+                    CapturedBrowserRequest(
+                        path="/api/v1/item/update",
+                        method="POST",
+                        headers=headers,
+                        payload={
+                            "item_id": item_id,
+                            "name": self._page.current_name,
+                        },
+                    ),
+                    CapturedBrowserRequest(
+                        path="/api/draft_storage/complete",
+                        method="POST",
+                        headers=headers,
+                        payload={"guid": "draft-1"},
+                    ),
+                )
+            )
+
+    async def replay_draft(
+        self, request: CapturedBrowserRequest, *, company_id: str
+    ) -> BrowserResponse:
+        assert company_id == "company-1"
+        self._page.replayed_paths.append(request.path)
+        return BrowserResponse(ok=True, status=200, body={})
+
+    async def replay_final(
+        self,
+        update_request: CapturedBrowserRequest,
+        complete_request: CapturedBrowserRequest,
+        *,
+        item_id: str,
+        company_id: str,
+    ) -> ReplayResult:
+        assert item_id == "item-1"
+        assert company_id == "company-1"
+        self._page.replayed_paths.extend(
+            (update_request.path, complete_request.path)
+        )
+        return ReplayResult(update_ack=True, complete_ack=True)
+
+
 @dataclass
 class FakeScreenshotRecorder:
     captures: list[str] = field(default_factory=list)
@@ -640,6 +718,7 @@ class WorkerDeps(Mapping[str, object]):
             "verify_company": self.verify_company,
             "screenshots": self.screenshots,
             "diagnostics": self.diagnostics,
+            "request_transport_factory": FakeBrowserRequestTransport,
         }
 
     def __getitem__(self, key: str) -> object:

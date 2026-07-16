@@ -7,6 +7,16 @@ from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import Any
 
+from ozon_repair.repair.browser_requests import (
+    BrowserRequestTransport,
+    ResponseContractMismatch,
+    UnexpectedWriteRequest,
+)
+from ozon_repair.repair.request_contracts import (
+    ContractMismatch,
+    validate_title_request,
+)
+
 
 class ConcurrentEdit(RuntimeError):
     """The title changed after the task was scanned and must be re-evaluated."""
@@ -33,6 +43,7 @@ class SubmissionResult(StrEnum):
 
 
 CompanyVerifier = Callable[[str], None | Awaitable[None]]
+RequestTransportFactory = Callable[..., BrowserRequestTransport]
 
 
 class RepairWorker:
@@ -46,12 +57,14 @@ class RepairWorker:
         screenshots: Any | None = None,
         diagnostics: Any | None = None,
         seller_base_url: str = "https://seller.ozon.ru",
+        request_transport_factory: RequestTransportFactory = BrowserRequestTransport,
     ) -> None:
         self._page = page
         self._verify_company = verify_company
         self._screenshots = screenshots
         self._diagnostics = diagnostics
         self._seller_base_url = seller_base_url.rstrip("/")
+        self._request_transport_factory = request_transport_factory
 
     async def submit_validated_fixture(self) -> SubmissionResult:
         """Submit the deterministic redacted fixture used by worker tests."""
@@ -70,6 +83,10 @@ class RepairWorker:
         new_name: str,
         company_id: str,
     ) -> SubmissionResult:
+        transport = self._request_transport_factory(
+            self._page,
+            expected_origin=self._seller_base_url,
+        )
         await self._verify_target_company(company_id)
         await self._page.goto(
             f"{self._seller_base_url}/app/products/{item_id}/edit/general-info",
@@ -96,26 +113,29 @@ class RepairWorker:
             return self._is_candidate_draft_response(response, new_name)
 
         try:
-            async with self._page.expect_response(
-                matches_candidate_draft,
-                timeout=45_000,
-            ) as draft_event:
-                collect_draft_observations = True
-                if not await self._replace_name(name_input, new_name):
-                    masked = await self._replace_masked_name(
-                        name_input, new_name
-                    )
-                    if not masked and not await self._replace_controlled_name(
-                        name_input, new_name
+            async with transport.capture_templates(item_id=item_id) as draft_templates:
+                async with self._page.expect_response(
+                    matches_candidate_draft,
+                    timeout=45_000,
+                ) as draft_event:
+                    collect_draft_observations = True
+                    if not await self._replace_name(name_input, new_name):
+                        masked = await self._replace_masked_name(
+                            name_input, new_name
+                        )
+                        if not masked and not await self._replace_controlled_name(
+                            name_input, new_name
+                        ):
+                            await self._replace_name(name_input, current_name)
+                            raise InvalidTitle(
+                                "title input did not retain the exact candidate"
+                            )
+                    if not await name_input.evaluate(
+                        "(element) => element.validity.valid"
                     ):
                         await self._replace_name(name_input, current_name)
-                        raise InvalidTitle(
-                            "title input did not retain the exact candidate"
-                        )
-                if not await name_input.evaluate("(element) => element.validity.valid"):
-                    await self._replace_name(name_input, current_name)
-                    raise InvalidTitle("title is invalid on the live edit page")
-            draft_response = await draft_event.value
+                        raise InvalidTitle("title is invalid on the live edit page")
+                draft_response = await draft_event.value
         except InvalidTitle:
             raise
         except Exception as error:
@@ -138,11 +158,29 @@ class RepairWorker:
         if await name_input.input_value() != new_name:
             await self._replace_name(name_input, current_name)
             raise InvalidTitle("title changed after Ozon draft save")
+        try:
+            draft_request = draft_templates.one(BrowserRequestTransport.DRAFT_PATH)
+            validate_title_request(draft_request.payload, expected=new_name)
+            await transport.replay_draft(draft_request, company_id=company_id)
+        except (ContractMismatch, UnexpectedWriteRequest, ResponseContractMismatch) as error:
+            raise DraftSaveFailed("verified draft replay failed") from error
+
+        await self._page.goto(
+            f"{self._seller_base_url}/app/products/{item_id}/edit/general-info",
+            wait_until="domcontentloaded",
+        )
+        name_input = await self._name_input()
+        await self._wait_for_expected_name(name_input, new_name)
         submit_button = await self._submit_button()
 
-        async with self._page.expect_response(self._is_update_response) as update_event:
-            async with self._page.expect_response(self._is_draft_response) as draft_event:
-                await submit_button.click()
+        async with transport.capture_templates(item_id=item_id) as final_templates:
+            async with self._page.expect_response(
+                self._is_update_response
+            ) as update_event:
+                async with self._page.expect_response(
+                    self._is_draft_response
+                ) as draft_event:
+                    await submit_button.click()
         update_response = await update_event.value
         draft_response = await draft_event.value
 
@@ -152,6 +190,23 @@ class RepairWorker:
             return SubmissionResult.FAILED_UPDATE_ACK
         if not draft_response.ok or await draft_response.json() != {}:
             return SubmissionResult.FAILED_DRAFT_ACK
+        update_request = final_templates.one(BrowserRequestTransport.UPDATE_PATH)
+        complete_request = final_templates.one(BrowserRequestTransport.COMPLETE_PATH)
+        validate_title_request(update_request.payload, expected=new_name)
+        if not self._contains_item_id(update_request.payload, item_id):
+            raise PageChanged("captured item update does not match target")
+        await transport.replay_final(
+            update_request,
+            complete_request,
+            item_id=item_id,
+            company_id=company_id,
+        )
+        await self._page.goto(
+            f"{self._seller_base_url}/app/products/{item_id}/edit/general-info",
+            wait_until="domcontentloaded",
+        )
+        name_input = await self._name_input()
+        await self._wait_for_expected_name(name_input, new_name)
         return SubmissionResult.ACCEPTED
 
     async def _verify_target_company(self, company_id: str) -> None:

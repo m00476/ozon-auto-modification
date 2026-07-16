@@ -5,6 +5,7 @@ import pytest
 from ozon_repair.repair.request_contracts import (
     ContractMismatch,
     patch_title_request,
+    validate_title_request,
 )
 
 
@@ -81,3 +82,26 @@ def test_rejects_missing_duplicate_or_invalid_title(payload: object) -> None:
 def test_rejects_blank_candidate() -> None:
     with pytest.raises(ContractMismatch, match="blank"):
         patch_title_request({"name": "Old"}, expected="Old", proposed="  ")
+
+
+def test_validates_unique_candidate_inside_serialized_values() -> None:
+    payload = {
+        "data": {
+            "values": json.dumps(
+                {"name": "Пеналы", "price": "100"},
+                ensure_ascii=False,
+            )
+        }
+    }
+
+    paths = validate_title_request(payload, expected="Пеналы")
+
+    assert paths == ("data.values.$json.name",)
+
+
+def test_validation_rejects_duplicate_candidate_names() -> None:
+    with pytest.raises(ContractMismatch, match="found 2"):
+        validate_title_request(
+            {"name": "Пеналы", "nested": {"name": "Пеналы"}},
+            expected="Пеналы",
+        )

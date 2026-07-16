@@ -16,6 +16,38 @@ class PatchedRequest:
     changed_paths: tuple[str, ...]
 
 
+def validate_title_request(payload: object, *, expected: str) -> tuple[str, ...]:
+    """Return the path of one exact ``name`` value or fail closed."""
+    if not isinstance(payload, dict):
+        raise ContractMismatch("request payload is not an object")
+    matches: list[str] = []
+
+    def visit(value: object, path: str) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                child = f"{path}.{key}" if path else str(key)
+                if child == "data.values":
+                    if not isinstance(item, str):
+                        raise ContractMismatch("data.values is not serialized JSON")
+                    try:
+                        decoded = json.loads(item)
+                    except json.JSONDecodeError as error:
+                        raise ContractMismatch("data.values is invalid JSON") from error
+                    visit(decoded, "data.values.$json")
+                elif key == "name" and item == expected:
+                    matches.append(child)
+                else:
+                    visit(item, child)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                visit(item, f"{path}[{index}]")
+
+    visit(payload, "")
+    if len(matches) != 1:
+        raise ContractMismatch(f"expected one title value, found {len(matches)}")
+    return tuple(matches)
+
+
 def patch_title_request(
     payload: object,
     *,
