@@ -2,8 +2,10 @@ import asyncio
 import json
 import socket
 import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 import uvicorn
@@ -11,8 +13,55 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse
 from playwright.async_api import async_playwright
 
-from ozon_repair.repair.browser_requests import ResponseContractMismatch
+from ozon_repair.repair.browser_requests import (
+    BrowserRequestTransport,
+    CapturedTemplates,
+    ResponseContractMismatch,
+)
 from ozon_repair.repair.worker import PageChanged, RepairWorker, SubmissionResult
+
+
+class DelayedCaptureTransport(BrowserRequestTransport):
+    """Delay local capture acknowledgements before the production handler fulfills."""
+
+    def __init__(
+        self,
+        page: Any,
+        *,
+        expected_origin: str,
+        delay: float,
+    ) -> None:
+        super().__init__(page, expected_origin=expected_origin)
+        self._capture_delay = delay
+        self.delayed_paths: list[str] = []
+        self.responses_fulfilled = 0
+
+    @asynccontextmanager
+    async def capture_templates(
+        self, *, item_id: str
+    ) -> AsyncIterator[CapturedTemplates]:
+        async with super().capture_templates(item_id=item_id) as templates:
+            async def delay_response(route: Any, request: Any) -> None:
+                method = str(request.method).upper()
+                path = urlsplit(str(request.url)).path
+                if method == "POST" and path in {
+                    self.UPDATE_PATH,
+                    self.COMPLETE_PATH,
+                }:
+                    self.delayed_paths.append(path)
+                    await asyncio.sleep(self._capture_delay)
+                await route.fallback()
+                if method == "POST" and path in {
+                    self.UPDATE_PATH,
+                    self.COMPLETE_PATH,
+                }:
+                    self.responses_fulfilled += 1
+
+            await self._page.route("**/*", delay_response)
+            try:
+                yield templates
+            finally:
+                await self._page.unroute("**/*", delay_response)
 
 
 @contextmanager
@@ -224,20 +273,38 @@ async def test_local_edit_page_captures_click_before_delayed_replay() -> None:
         browser = await playwright.chromium.launch(headless=True)
         page = await browser.new_page()
         checkpoints: list[tuple[str, list[str]]] = []
+        capture_counts: list[int] = []
+        transports: list[DelayedCaptureTransport] = []
         with local_edit_server(
             update_response_delay=0.1,
             complete_response_delay=0.1,
         ) as (base_url, state):
+            def transport_factory(
+                target_page: object, *, expected_origin: str
+            ) -> DelayedCaptureTransport:
+                transport = DelayedCaptureTransport(
+                    target_page,
+                    expected_origin=expected_origin,
+                    delay=0.1,
+                )
+                transports.append(transport)
+                return transport
+
+            def record_draft(evidence: dict[str, object]) -> None:
+                checkpoints.append(("draft", list(state["server_writes"])))  # type: ignore[arg-type]
+                capture_counts.append(transports[0].responses_fulfilled)
+
+            def record_submission(evidence: dict[str, object]) -> None:
+                checkpoints.append(("submission", list(state["server_writes"])))  # type: ignore[arg-type]
+                capture_counts.append(transports[0].responses_fulfilled)
+
             worker = RepairWorker(
                 page=page,
                 verify_company=lambda company_id: asyncio.sleep(0),
                 seller_base_url=base_url,
-                on_draft_saved=lambda evidence: checkpoints.append(
-                    ("draft", list(state["server_writes"]))  # type: ignore[arg-type]
-                ),
-                on_submission_started=lambda evidence: checkpoints.append(
-                    ("submission", list(state["server_writes"]))  # type: ignore[arg-type]
-                ),
+                request_transport_factory=transport_factory,
+                on_draft_saved=record_draft,
+                on_submission_started=record_submission,
             )
 
             result = await worker.submit(
@@ -257,6 +324,22 @@ async def test_local_edit_page_captures_click_before_delayed_replay() -> None:
                 "/api/v1/item/update",
                 "/api/draft_storage/complete",
             ]
+            assert len(transports) == 1
+            assert transports[0].delayed_paths == [
+                BrowserRequestTransport.UPDATE_PATH,
+                BrowserRequestTransport.COMPLETE_PATH,
+            ]
+            assert transports[0].responses_fulfilled == 2
+            assert capture_counts == [2, 2]
+            assert state["draft_payload"] == {"name": "Новый заголовок"}
+            assert state["update_payload"] == {
+                "item_id": "item-1",
+                "name": "Новый заголовок",
+                "price": "100",
+                "dimensions": "10x20x30",
+                "images": "image-1,image-2",
+                "attributes": "colour=blue",
+            }
             assert await page.locator("#name").input_value() == "Новый заголовок"
         await browser.close()
 
