@@ -8,10 +8,10 @@ from ozon_repair.repair.worker import SubmissionResult
 from ozon_repair.repositories.reviews import CandidateReviewRepository
 from ozon_repair.repositories.submissions import SubmissionRepository
 from ozon_repair.submissions.models import SubmissionState
-from ozon_repair.submissions.service import SubmissionService
+from ozon_repair.submissions.service import SubmissionHooks, SubmissionService
 
 
-def _approved_database(tmp_path):  # type: ignore[no-untyped-def]
+def _approved_database(tmp_path, *, task_count: int = 3):  # type: ignore[no-untyped-def]
     factory = create_connection_factory(tmp_path / "repair.sqlite3")
     with closing(factory()) as connection, connection:
         migrate(connection)
@@ -32,7 +32,7 @@ def _approved_database(tmp_path):  # type: ignore[no-untyped-def]
                VALUES ('测试类目', 'Новое название', 'vocabulary', 'approved',
                        'v1', '2026-07-15', '2026-07-15')"""
         ).lastrowid
-        for position in range(1, 4):
+        for position in range(1, task_count + 1):
             connection.execute(
                 """INSERT INTO product_errors
                    (shop_id, item_id, offer_id, current_name, chinese_category,
@@ -66,6 +66,7 @@ class RecordingWorker:
     def __init__(self, failures: dict[str, SubmissionResult] | None = None) -> None:
         self.failures = failures or {}
         self.item_ids: list[str] = []
+        self.hooks: SubmissionHooks | None = None
 
     async def submit(
         self,
@@ -79,7 +80,23 @@ class RecordingWorker:
         assert new_name == "Новое название"
         assert company_id == "company-1"
         self.item_ids.append(item_id)
+        assert self.hooks is not None
+        self.hooks.draft_saved(
+            {"endpoint": "/api/draft_storage/update", "item_id": item_id}
+        )
+        self.hooks.submission_started(
+            {"endpoint": "/api/v1/item/update", "item_id": item_id}
+        )
         return self.failures.get(item_id, SubmissionResult.ACCEPTED)
+
+
+def _worker_factory(worker: RecordingWorker):  # type: ignore[no-untyped-def]
+    def create(target: ScanTarget, hooks: SubmissionHooks) -> RecordingWorker:
+        assert target == ScanTarget(1, 1)
+        worker.hooks = hooks
+        return worker
+
+    return create
 
 
 def _counts(factory) -> tuple[dict[str, int], list[tuple[int, int]]]:  # type: ignore[no-untyped-def]
@@ -105,7 +122,7 @@ async def test_real_repository_pauses_after_one_canary_then_completes(tmp_path) 
     worker = RecordingWorker()
     service = SubmissionService(
         repository=SubmissionRepository(factory),
-        worker_factory=lambda target: worker,
+        worker_factory=_worker_factory(worker),
         company_id_for_target=lambda target: "company-1",
         redact=str,
     )
@@ -135,7 +152,7 @@ async def test_real_repository_stops_before_third_item_after_failed_ack(tmp_path
     worker = RecordingWorker({"item-2": SubmissionResult.FAILED_UPDATE_ACK})
     service = SubmissionService(
         repository=SubmissionRepository(factory),
-        worker_factory=lambda target: worker,
+        worker_factory=_worker_factory(worker),
         company_id_for_target=lambda target: "company-1",
         redact=str,
     )
@@ -151,3 +168,24 @@ async def test_real_repository_stops_before_third_item_after_failed_ack(tmp_path
         {"ready": 1, "submission_failed": 1, "submitted": 1},
         [(1, 1), (2, 1), (3, 0)],
     )
+
+
+@pytest.mark.asyncio
+async def test_canary_hard_stops_after_first_of_sixty_four_tasks(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    factory, batch_id = _approved_database(tmp_path, task_count=64)
+    worker = RecordingWorker()
+    service = SubmissionService(
+        repository=SubmissionRepository(factory),
+        worker_factory=_worker_factory(worker),
+        company_id_for_target=lambda target: "company-1",
+        redact=str,
+    )
+
+    canary = await service.submit_canary(ScanTarget(1, 1), batch_id)
+
+    assert canary.run.state is SubmissionState.AWAITING_CANARY_CONFIRMATION
+    assert worker.item_ids == ["item-1"]
+    statuses, attempts = _counts(factory)
+    assert statuses == {"ready": 63, "submitted": 1}
+    assert attempts[0] == (1, 1)
+    assert attempts[1:] == [(position, 0) for position in range(2, 65)]

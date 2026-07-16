@@ -12,7 +12,7 @@ from ozon_repair.submissions.models import (
     SubmissionRunDetail,
     SubmissionState,
 )
-from ozon_repair.submissions.service import SubmissionService
+from ozon_repair.submissions.service import SubmissionHooks, SubmissionService
 
 NOW = datetime(2026, 7, 15, tzinfo=UTC)
 
@@ -65,6 +65,7 @@ class FakeSubmissionRepository:
         self.claim_next_calls = 0
         self.submitted: list[int] = []
         self.failures: list[tuple[int, bool, TaskStatus]] = []
+        self.events: list[tuple[str, int]] = []
 
     def create(self, target: ScanTarget, review_batch_id: int) -> SubmissionRun:
         assert target == ScanTarget(1, 1)
@@ -73,11 +74,25 @@ class FakeSubmissionRepository:
 
     def claim_canary(self, run_id: int) -> SubmissionItem:
         assert run_id == 1
+        self.events.append(("claim", 1))
         return replace(self.items[0], state=SubmissionItemState.PROCESSING)
+
+    def record_draft_saved(
+        self, run_id: int, task_id: int, evidence: dict[str, object]
+    ) -> None:
+        assert run_id == 1 and evidence["endpoint"] == "/api/draft_storage/update"
+        self.events.append(("draft_saved", task_id))
+
+    def record_submission_started(
+        self, run_id: int, task_id: int, evidence: dict[str, object]
+    ) -> None:
+        assert run_id == 1 and evidence["item_id"] == f"item-{task_id}"
+        self.events.append(("submission_started", task_id))
 
     def record_submitted(self, run_id: int, task_id: int) -> SubmissionRun:
         assert run_id == 1
         self.submitted.append(task_id)
+        self.events.append(("submitted", task_id))
         state = (
             SubmissionState.AWAITING_CANARY_CONFIRMATION
             if task_id == 1
@@ -145,6 +160,7 @@ class FakeWorker:
     def __init__(self, outcomes: dict[int, object]) -> None:
         self.outcomes = outcomes
         self.calls: list[tuple[int, str]] = []
+        self.hooks: SubmissionHooks | None = None
 
     async def submit(
         self,
@@ -161,6 +177,13 @@ class FakeWorker:
         outcome = self.outcomes.get(task_id, SubmissionResult.ACCEPTED)
         if isinstance(outcome, Exception):
             raise outcome
+        assert self.hooks is not None
+        self.hooks.draft_saved(
+            {"endpoint": "/api/draft_storage/update", "status": 200}
+        )
+        self.hooks.submission_started(
+            {"item_id": item_id, "changed_paths": ["name"]}
+        )
         assert isinstance(outcome, SubmissionResult)
         return outcome
 
@@ -168,9 +191,13 @@ class FakeWorker:
 def _service(
     repository: FakeSubmissionRepository, worker: FakeWorker
 ) -> SubmissionService:
+    def worker_factory(target: ScanTarget, hooks: SubmissionHooks) -> FakeWorker:
+        worker.hooks = hooks
+        return worker
+
     return SubmissionService(
         repository=repository,
-        worker_factory=lambda target: worker,
+        worker_factory=worker_factory,
         company_id_for_target=lambda target: "company-1",
         redact=lambda value: value,
     )
@@ -189,6 +216,12 @@ async def test_canary_submits_once_then_pauses() -> None:
     assert worker.calls == [(1, "company-1")]
     assert repository.claim_next_calls == 0
     assert repository.submitted == [1]
+    assert repository.events == [
+        ("claim", 1),
+        ("draft_saved", 1),
+        ("submission_started", 1),
+        ("submitted", 1),
+    ]
 
 
 @pytest.mark.asyncio

@@ -44,6 +44,7 @@ class SubmissionResult(StrEnum):
 
 CompanyVerifier = Callable[[str], None | Awaitable[None]]
 RequestTransportFactory = Callable[..., BrowserRequestTransport]
+ProgressCallback = Callable[[dict[str, object]], None | Awaitable[None]]
 
 
 class RepairWorker:
@@ -58,6 +59,8 @@ class RepairWorker:
         diagnostics: Any | None = None,
         seller_base_url: str = "https://seller.ozon.ru",
         request_transport_factory: RequestTransportFactory = BrowserRequestTransport,
+        on_draft_saved: ProgressCallback | None = None,
+        on_submission_started: ProgressCallback | None = None,
     ) -> None:
         self._page = page
         self._verify_company = verify_company
@@ -65,6 +68,8 @@ class RepairWorker:
         self._diagnostics = diagnostics
         self._seller_base_url = seller_base_url.rstrip("/")
         self._request_transport_factory = request_transport_factory
+        self._on_draft_saved = on_draft_saved
+        self._on_submission_started = on_submission_started
 
     async def submit_validated_fixture(self) -> SubmissionResult:
         """Submit the deterministic redacted fixture used by worker tests."""
@@ -160,10 +165,24 @@ class RepairWorker:
             raise InvalidTitle("title changed after Ozon draft save")
         try:
             draft_request = draft_templates.one(BrowserRequestTransport.DRAFT_PATH)
-            validate_title_request(draft_request.payload, expected=new_name)
-            await transport.replay_draft(draft_request, company_id=company_id)
+            draft_paths = validate_title_request(
+                draft_request.payload, expected=new_name
+            )
+            draft_replay = await transport.replay_draft(
+                draft_request, company_id=company_id
+            )
         except (ContractMismatch, UnexpectedWriteRequest, ResponseContractMismatch) as error:
             raise DraftSaveFailed("verified draft replay failed") from error
+        await self._notify(
+            self._on_draft_saved,
+            {
+                "endpoint": BrowserRequestTransport.DRAFT_PATH,
+                "status": draft_replay.status,
+                "item_id": item_id,
+                "company_id": company_id,
+                "changed_paths": list(draft_paths),
+            },
+        )
 
         await self._page.goto(
             f"{self._seller_base_url}/app/products/{item_id}/edit/general-info",
@@ -192,9 +211,21 @@ class RepairWorker:
             return SubmissionResult.FAILED_DRAFT_ACK
         update_request = final_templates.one(BrowserRequestTransport.UPDATE_PATH)
         complete_request = final_templates.one(BrowserRequestTransport.COMPLETE_PATH)
-        validate_title_request(update_request.payload, expected=new_name)
+        update_paths = validate_title_request(
+            update_request.payload, expected=new_name
+        )
         if not self._contains_item_id(update_request.payload, item_id):
             raise PageChanged("captured item update does not match target")
+        await self._notify(
+            self._on_submission_started,
+            {
+                "endpoint": BrowserRequestTransport.UPDATE_PATH,
+                "complete_endpoint": BrowserRequestTransport.COMPLETE_PATH,
+                "item_id": item_id,
+                "company_id": company_id,
+                "changed_paths": list(update_paths),
+            },
+        )
         await transport.replay_final(
             update_request,
             complete_request,
@@ -211,6 +242,17 @@ class RepairWorker:
 
     async def _verify_target_company(self, company_id: str) -> None:
         result = self._verify_company(company_id)
+        if inspect.isawaitable(result):
+            await result
+
+    @staticmethod
+    async def _notify(
+        callback: ProgressCallback | None,
+        evidence: dict[str, object],
+    ) -> None:
+        if callback is None:
+            return
+        result = callback(evidence)
         if inspect.isawaitable(result):
             await result
 

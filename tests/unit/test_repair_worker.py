@@ -86,6 +86,24 @@ async def test_worker_replays_verified_requests_after_blocked_ui_templates(worke
 
 
 @pytest.mark.asyncio
+async def test_worker_checkpoints_draft_before_final_submission(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    events: list[tuple[str, dict[str, object]]] = []
+
+    result = await RepairWorker(
+        **worker_deps,
+        on_draft_saved=lambda evidence: events.append(("draft", evidence)),
+        on_submission_started=lambda evidence: events.append(
+            ("submission", evidence)
+        ),
+    ).submit_validated_fixture()
+
+    assert result is SubmissionResult.ACCEPTED
+    assert [event[0] for event in events] == ["draft", "submission"]
+    assert events[0][1]["endpoint"] == "/api/draft_storage/update"
+    assert events[1][1]["item_id"] == "item-1"
+
+
+@pytest.mark.asyncio
 async def test_worker_stabilizes_keyboard_value_before_blur(worker_deps) -> None:  # type: ignore[no-untyped-def]
     result = await RepairWorker(**worker_deps).submit_validated_fixture()
 

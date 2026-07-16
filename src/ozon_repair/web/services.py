@@ -33,7 +33,7 @@ from ozon_repair.repositories.submissions import SubmissionConflict, SubmissionR
 from ozon_repair.repositories.tasks import TaskRepository
 from ozon_repair.reviews.service import ApprovedReview, PreparedReview
 from ozon_repair.submissions.models import SubmissionRunDetail, SubmissionState
-from ozon_repair.submissions.service import SubmissionService
+from ozon_repair.submissions.service import SubmissionHooks, SubmissionService
 
 SELLER_LOGIN_PAGE = "https://seller.ozon.ru/app/products/?filter=validation_state_fail"
 
@@ -242,12 +242,17 @@ class LocalSubmissionService:
             current = await observer.observe(page)  # type: ignore[attr-defined]
             verify_company(expected=expected, observed=current)
 
-        worker = RepairWorker(page=page, verify_company=verify_target_company)
-
-        def worker_factory(selected: ScanTarget) -> RepairWorker:
+        def worker_factory(
+            selected: ScanTarget, hooks: SubmissionHooks
+        ) -> RepairWorker:
             if selected != target:
                 raise ScanTargetRejected("submission target changed")
-            return worker
+            return RepairWorker(
+                page=page,
+                verify_company=verify_target_company,
+                on_draft_saved=hooks.draft_saved,
+                on_submission_started=hooks.submission_started,
+            )
 
         def company_id_for_target(selected: ScanTarget) -> str:
             if selected != target:

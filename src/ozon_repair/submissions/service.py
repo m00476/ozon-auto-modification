@@ -1,6 +1,7 @@
 """Sequential orchestration for explicitly enabled Ozon title submission."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Protocol
 
 from ozon_repair.domain.models import ScanTarget, TaskStatus
@@ -19,8 +20,16 @@ from ozon_repair.submissions.models import (
 )
 
 
+@dataclass(frozen=True)
+class SubmissionHooks:
+    draft_saved: Callable[[dict[str, object]], None]
+    submission_started: Callable[[dict[str, object]], None]
+
+
 class WorkerFactory(Protocol):
-    def __call__(self, target: ScanTarget) -> RepairWorker: ...
+    def __call__(
+        self, target: ScanTarget, hooks: SubmissionHooks
+    ) -> RepairWorker: ...
 
 
 class SubmissionService:
@@ -69,7 +78,17 @@ class SubmissionService:
     async def _submit_item(
         self, target: ScanTarget, run_id: int, item: SubmissionItem
     ) -> SubmissionRunDetail:
-        worker = self._worker_factory(target)
+        hooks = SubmissionHooks(
+            draft_saved=lambda evidence: self._repository.record_draft_saved(
+                run_id, item.task_id, evidence
+            ),
+            submission_started=lambda evidence: (
+                self._repository.record_submission_started(
+                    run_id, item.task_id, evidence
+                )
+            ),
+        )
+        worker = self._worker_factory(target, hooks)
         company_id = self._company_id_for_target(target)
         try:
             result = await worker.submit(
