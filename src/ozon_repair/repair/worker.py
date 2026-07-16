@@ -183,6 +183,8 @@ class RepairWorker:
         await name_input.press("Control+A")
         await name_input.press("Backspace")
         await name_input.press_sequentially(value, delay=1)
+        if not await self._input_value_is_stable(name_input, value):
+            return False
         await name_input.press("Tab")
 
         return await self._input_value_is_stable(name_input, value)
@@ -202,10 +204,12 @@ class RepairWorker:
                 descriptor.set.call(element, value);
                 element.dispatchEvent(new Event('input', { bubbles: true }));
                 element.dispatchEvent(new Event('change', { bubbles: true }));
-                element.blur();
             }""",
             value,
         )
+        if not await self._input_value_is_stable(name_input, value):
+            return False
+        await name_input.press("Tab")
         return await self._input_value_is_stable(name_input, value)
 
     async def _input_value_is_stable(

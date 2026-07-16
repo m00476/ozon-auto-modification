@@ -71,6 +71,16 @@ async def test_worker_replaces_controlled_title_with_keyboard(worker_deps) -> No
 
 
 @pytest.mark.asyncio
+async def test_worker_stabilizes_keyboard_value_before_blur(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    result = await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert result is SubmissionResult.ACCEPTED
+    assert worker_deps.page.event_order.index("candidate_read") < (
+        worker_deps.page.event_order.index("draft_ack")
+    )
+
+
+@pytest.mark.asyncio
 async def test_worker_uses_controlled_input_fallback_after_keyboard_rewrite(worker_deps) -> None:  # type: ignore[no-untyped-def]
     worker_deps.page.rewrite_after_blur_once = "Original"
     worker_deps.page.draft_update_request_payload = {"name": "Original"}
@@ -79,6 +89,7 @@ async def test_worker_uses_controlled_input_fallback_after_keyboard_rewrite(work
 
     assert result is SubmissionResult.ACCEPTED
     assert worker_deps.page.controlled_set_values == ["Новый заголовок"]
+    assert "element.blur()" not in worker_deps.page.controlled_evaluation_expressions[0]
     assert worker_deps.page.current_name == "Новый заголовок"
     assert worker_deps.page.submit_clicks == 1
 
@@ -102,7 +113,12 @@ async def test_worker_waits_for_draft_save_before_submit(worker_deps) -> None:  
     result = await RepairWorker(**worker_deps).submit_validated_fixture()
 
     assert result is SubmissionResult.ACCEPTED
-    assert worker_deps.page.event_order == [
+    major_events = [
+        event
+        for event in worker_deps.page.event_order
+        if event != "candidate_read"
+    ]
+    assert major_events == [
         "draft_listener",
         "title_input",
         "draft_ack",

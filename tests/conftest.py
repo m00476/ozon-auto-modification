@@ -397,6 +397,8 @@ class FakeNameInput:
     async def input_value(self) -> str:
         if self._page.name_read_values:
             return self._page.name_read_values.pop(0)
+        if self._page.current_name == "Новый заголовок":
+            self._page.event_order.append("candidate_read")
         return self._page.current_name
 
     async def get_attribute(self, name: str) -> str | None:
@@ -410,6 +412,7 @@ class FakeNameInput:
             )
         assert "HTMLInputElement.prototype" in expression
         assert isinstance(arg, str)
+        self._page.controlled_evaluation_expressions.append(expression)
         self._page.controlled_set_values.append(arg)
         if self._page.controlled_input_fallback_succeeds:
             self._page.current_name = arg
@@ -473,6 +476,7 @@ class FakeEditPage:
         self.current_name = "Original"
         self.name_read_values: list[str] = []
         self.controlled_input_fallback_succeeds = True
+        self.controlled_evaluation_expressions: list[str] = []
         self.controlled_set_values: list[str] = []
         self.maxlength: str | None = "120"
         self.title_is_valid = True
