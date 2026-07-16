@@ -9,6 +9,7 @@ from ozon_repair.repair.browser_requests import (
     CapturedBrowserRequest,
     CaptureDrainTimeout,
     CapturedTemplates,
+    CaptureTeardownError,
     ResponseContractMismatch,
     UnexpectedWriteRequest,
 )
@@ -60,6 +61,10 @@ class FakePage:
         self.close_calls = 0
         self.closed = False
         self.close_error: Exception | None = None
+        self.unroute_error_after_remove: Exception | None = None
+        self.block_unroute_after_remove = False
+        self.unroute_removed = asyncio.Event()
+        self.allow_unroute = asyncio.Event()
         self.fetch_calls: list[dict[str, object]] = []
         self.fetch_responses: dict[str, dict[str, object]] = {
             "/api/draft_storage/update": {"ok": True, "status": 200, "body": {}},
@@ -81,6 +86,11 @@ class FakePage:
     async def unroute(self, pattern: str, handler: Any) -> None:
         self.removed_routes.append((pattern, handler))
         self.routes.remove((pattern, handler))
+        self.unroute_removed.set()
+        if self.block_unroute_after_remove:
+            await self.allow_unroute.wait()
+        if self.unroute_error_after_remove is not None:
+            raise self.unroute_error_after_remove
 
     async def close(self) -> None:
         self.close_calls += 1
@@ -471,6 +481,85 @@ async def test_capture_cancellation_retires_page_or_keeps_guard(
     assert page.closed is not close_fails
     assert page.removed_routes == []
     assert len(page.routes) == 1
+
+
+@pytest.mark.asyncio
+async def test_capture_restores_guard_when_unroute_and_page_close_fail() -> None:
+    page = FakePage()
+    page.unroute_error_after_remove = RuntimeError("unroute failed after removal")
+    page.close_error = RuntimeError("close failed")
+    transport = BrowserRequestTransport(
+        page,
+        capture_quiet_interval=0.01,
+        capture_drain_timeout=0.5,
+    )
+
+    with pytest.raises(UnexpectedWriteRequest) as caught:
+        async with transport.capture_templates(item_id="5481494754"):
+            pass
+
+    assert isinstance(caught.value, CaptureTeardownError)
+    assert page.close_calls == 1
+    assert len(page.routes) == 1
+
+    route = await page.emit_post("/api/unknown/after-unroute", {"x": 1})
+    assert route.fulfilled == {"status": 409, "json": {"error": "blocked"}}
+    assert page.remote_write_calls == []
+
+
+@pytest.mark.asyncio
+async def test_capture_cancellation_during_unroute_restores_guard() -> None:
+    page = FakePage()
+    page.block_unroute_after_remove = True
+    page.close_error = RuntimeError("close failed")
+    transport = BrowserRequestTransport(
+        page,
+        capture_quiet_interval=0.01,
+        capture_drain_timeout=0.5,
+    )
+
+    async def capture_once() -> None:
+        async with transport.capture_templates(item_id="5481494754"):
+            pass
+
+    task = asyncio.create_task(capture_once())
+    await page.unroute_removed.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert page.close_calls == 1
+    assert len(page.routes) == 1
+    route = await page.emit_post("/api/unknown/after-cancel", {"x": 1})
+    assert route.fulfilled == {"status": 409, "json": {"error": "blocked"}}
+    assert page.remote_write_calls == []
+
+
+@pytest.mark.asyncio
+async def test_captured_error_precedes_unroute_teardown_error() -> None:
+    page = FakePage()
+    unroute_error = RuntimeError("unroute failed after removal")
+    page.unroute_error_after_remove = unroute_error
+    page.close_error = RuntimeError("close failed")
+    transport = BrowserRequestTransport(
+        page,
+        capture_quiet_interval=0.01,
+        capture_drain_timeout=0.5,
+    )
+
+    with pytest.raises(UnexpectedWriteRequest, match="original-unknown") as caught:
+        async with transport.capture_templates(item_id="5481494754"):
+            await page.emit_post("/api/original-unknown", {"x": 1})
+
+    teardown_error = caught.value.__cause__
+    assert teardown_error is not None
+    assert isinstance(teardown_error, CaptureTeardownError)
+    assert teardown_error.__cause__ is unroute_error
+    assert len(page.routes) == 1
+    route = await page.emit_post("/api/unknown/after-teardown", {"x": 1})
+    assert route.fulfilled == {"status": 409, "json": {"error": "blocked"}}
+    assert page.remote_write_calls == []
 
 
 @pytest.mark.asyncio

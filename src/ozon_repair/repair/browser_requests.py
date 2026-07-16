@@ -16,6 +16,10 @@ class CaptureDrainTimeout(UnexpectedWriteRequest):
     """Mutating browser activity did not become quiet before the safety limit."""
 
 
+class CaptureTeardownError(UnexpectedWriteRequest):
+    """The capture route could not be removed through the normal safe path."""
+
+
 class ResponseContractMismatch(RuntimeError):
     """Ozon did not acknowledge a replayed request as expected."""
 
@@ -222,15 +226,29 @@ class BrowserRequestTransport:
                 raise error from body_error
             raise
 
+        teardown_error: CaptureTeardownError | None = None
         try:
             await self._page.unroute(self._ROUTE_PATTERN, handler)
         except asyncio.CancelledError:
-            await self._retire_page()
+            await self._retire_or_restore_guard(handler)
             raise
+        except Exception as error:
+            recovery_error = await self._retire_or_restore_guard(handler)
+            message = "capture route teardown failed"
+            cause = error
+            if recovery_error is not None:
+                message = "capture route teardown failed and guard was not restored"
+                cause = recovery_error
+            teardown_error = CaptureTeardownError(message)
+            teardown_error.__cause__ = cause
         if captured.error is not None:
+            if teardown_error is not None:
+                raise captured.error from teardown_error
             if body_error is not None:
                 raise captured.error from body_error
             raise captured.error
+        if teardown_error is not None:
+            raise teardown_error
         if body_error is not None:
             raise body_error
 
@@ -273,10 +291,21 @@ class BrowserRequestTransport:
     async def _retire_page(self) -> None:
         try:
             await asyncio.shield(self._page.close())
-        except asyncio.CancelledError:
-            pass
         except Exception:
             pass
+
+    async def _retire_or_restore_guard(self, handler: Any) -> Exception | None:
+        try:
+            await asyncio.shield(self._page.close())
+            return None
+        except Exception:
+            try:
+                await asyncio.shield(
+                    self._page.route(self._ROUTE_PATTERN, handler)
+                )
+                return None
+            except Exception as restore_error:
+                return restore_error
 
     def validate_for_replay(
         self,
