@@ -1,4 +1,5 @@
 import asyncio
+import json
 import socket
 import threading
 from collections.abc import Iterator
@@ -11,12 +12,15 @@ from fastapi.responses import HTMLResponse
 from playwright.async_api import async_playwright
 
 from ozon_repair.repair.browser_requests import ResponseContractMismatch
-from ozon_repair.repair.worker import RepairWorker, SubmissionResult
+from ozon_repair.repair.worker import PageChanged, RepairWorker, SubmissionResult
 
 
 @contextmanager
 def local_edit_server(
-    *, update_ack_item_id: str = "item-1"
+    *,
+    update_ack_item_id: str = "item-1",
+    emit_draft_on_submit: bool = True,
+    emit_unknown_write: bool = False,
 ) -> Iterator[tuple[str, dict[str, object]]]:
     app = FastAPI()
     state: dict[str, object] = {
@@ -24,12 +28,13 @@ def local_edit_server(
         "draft_title": "Original",
         "update_payload": None,
         "complete_calls": 0,
+        "unknown_calls": 0,
         "server_writes": [],
     }
 
     @app.get("/app/products/{item_id}/edit/general-info", response_class=HTMLResponse)
     async def edit_page(item_id: str) -> str:
-        return """<!doctype html>
+        page = """<!doctype html>
         <label for='name'>名称</label><input id='name' maxlength='120' value='__TITLE__'>
         <label for='price'>Price</label><input id='price' value='100'>
         <label for='dimensions'>Dimensions</label><input id='dimensions' value='10x20x30'>
@@ -37,23 +42,44 @@ def local_edit_server(
         <label for='attributes'>Attributes</label><input id='attributes' value='colour=blue'>
         <button id='submit'>发送进行审核</button>
         <script>
-        document.getElementById('name').addEventListener('change', async () => {
-          await fetch('/api/draft_storage/update', {
-            method: 'POST', headers: {'content-type': 'application/json',
-              'x-o3-company-id': 'company-1'},
-            body: JSON.stringify({name: document.getElementById('name').value})});
-        });
         document.getElementById('submit').addEventListener('click', async () => {
+          const payload = {
+            item_id: 'item-1',
+            name: document.getElementById('name').value,
+            price: document.getElementById('price').value,
+            dimensions: document.getElementById('dimensions').value,
+            images: document.getElementById('images').value,
+            attributes: document.getElementById('attributes').value,
+          };
+          if (__EMIT_UNKNOWN__) {
+            await fetch('/api/unknown/write', {
+              method: 'POST',
+              headers: {'content-type': 'application/json', 'x-o3-company-id': 'company-1'},
+              body: JSON.stringify({item_id: 'item-1'}),
+            });
+          }
+          if (__EMIT_DRAFT__) {
+            await fetch('/api/draft_storage/update', {
+              method: 'POST',
+              headers: {'content-type': 'application/json', 'x-o3-company-id': 'company-1'},
+              body: JSON.stringify({name: document.getElementById('name').value}),
+            });
+          }
           await fetch('/api/v1/item/update', {
-            method: 'POST', headers: {'content-type': 'application/json',
-              'x-o3-company-id': 'company-1'},
-            body: JSON.stringify({item_id: 'item-1',
-              name: document.getElementById('name').value})});
-          await fetch('/api/draft_storage/complete', {method: 'POST',
-            headers: {'content-type': 'application/json',
-              'x-o3-company-id': 'company-1'}, body: '{}'});
+            method: 'POST',
+            headers: {'content-type': 'application/json', 'x-o3-company-id': 'company-1'},
+            body: JSON.stringify(payload),
+          });
+          await fetch('/api/draft_storage/complete', {
+            method: 'POST',
+            headers: {'content-type': 'application/json', 'x-o3-company-id': 'company-1'},
+            body: JSON.stringify({guid: 'draft-1'}),
+          });
         });
-        </script>""".replace("__TITLE__", str(state["draft_title"]))
+        </script>"""
+        page = page.replace("__TITLE__", str(state["draft_title"]))
+        page = page.replace("__EMIT_DRAFT__", json.dumps(emit_draft_on_submit))
+        return page.replace("__EMIT_UNKNOWN__", json.dumps(emit_unknown_write))
 
     @app.post("/api/draft_storage/update")
     async def draft_update(request: Request) -> dict[str, object]:
@@ -67,9 +93,17 @@ def local_edit_server(
 
     @app.post("/api/v1/item/update")
     async def update(request: Request) -> list[dict[str, str]]:
-        state["update_payload"] = await request.json()
+        payload = await request.json()
+        state["update_payload"] = payload
+        state["draft_title"] = payload["name"]
         state["server_writes"].append("/api/v1/item/update")  # type: ignore[union-attr]
         return [{"item_id": update_ack_item_id}]
+
+    @app.post("/api/unknown/write")
+    async def unknown_write() -> dict[str, object]:
+        state["unknown_calls"] = int(state["unknown_calls"]) + 1
+        state["server_writes"].append("/api/unknown/write")  # type: ignore[union-attr]
+        return {}
 
     @app.post("/api/draft_storage/complete")
     async def complete() -> dict[str, object]:
@@ -82,7 +116,9 @@ def local_edit_server(
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    )
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     for _ in range(100):
@@ -123,13 +159,81 @@ async def test_local_edit_page_changes_only_name() -> None:
             assert await page.locator("#images").input_value() == "image-1,image-2"
             assert await page.locator("#attributes").input_value() == "colour=blue"
             assert state["draft_payload"] == {"name": "Новый заголовок"}
-            assert state["update_payload"] == {"item_id": "item-1", "name": "Новый заголовок"}
+            assert state["update_payload"] == {
+                "item_id": "item-1",
+                "name": "Новый заголовок",
+                "price": "100",
+                "dimensions": "10x20x30",
+                "images": "image-1,image-2",
+                "attributes": "colour=blue",
+            }
             assert state["complete_calls"] == 1
             assert state["server_writes"] == [
                 "/api/draft_storage/update",
                 "/api/v1/item/update",
                 "/api/draft_storage/complete",
             ]
+        await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_local_edit_page_submits_without_draft_request() -> None:
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page()
+        checkpoints: list[tuple[str, list[str]]] = []
+        with local_edit_server(emit_draft_on_submit=False) as (base_url, state):
+            worker = RepairWorker(
+                page=page,
+                verify_company=lambda company_id: asyncio.sleep(0),
+                seller_base_url=base_url,
+                on_draft_saved=lambda evidence: checkpoints.append(
+                    ("draft", list(state["server_writes"]))  # type: ignore[arg-type]
+                ),
+                on_submission_started=lambda evidence: checkpoints.append(
+                    ("submission", list(state["server_writes"]))  # type: ignore[arg-type]
+                ),
+            )
+
+            result = await worker.submit(
+                item_id="item-1",
+                expected_old_name="Original",
+                new_name="Новый заголовок",
+                company_id="company-1",
+            )
+
+            assert result is SubmissionResult.ACCEPTED
+            assert checkpoints == [("submission", [])]
+            assert state["draft_payload"] is None
+            assert state["server_writes"] == [
+                "/api/v1/item/update",
+                "/api/draft_storage/complete",
+            ]
+        await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_local_edit_page_blocks_unknown_write_before_replay() -> None:
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page()
+        with local_edit_server(emit_unknown_write=True) as (base_url, state):
+            worker = RepairWorker(
+                page=page,
+                verify_company=lambda company_id: asyncio.sleep(0),
+                seller_base_url=base_url,
+            )
+
+            with pytest.raises(PageChanged, match="template is invalid"):
+                await worker.submit(
+                    item_id="item-1",
+                    expected_old_name="Original",
+                    new_name="Новый заголовок",
+                    company_id="company-1",
+                )
+
+            assert state["unknown_calls"] == 0
+            assert state["server_writes"] == []
         await browser.close()
 
 
