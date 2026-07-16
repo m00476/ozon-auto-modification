@@ -25,7 +25,7 @@ def test_migration_is_idempotent() -> None:
     conn = sqlite3.connect(":memory:")
     migrate(conn)
     migrate(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
 
 
 def test_migrate_v1_adds_review_tables_without_data_loss() -> None:
@@ -55,7 +55,7 @@ def test_migrate_v1_adds_review_tables_without_data_loss() -> None:
         for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
     assert {"candidate_review_batches", "candidate_review_samples"} <= tables
-    assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
     assert connection.execute("SELECT account_code FROM accounts").fetchone()[0] == "account-1"
     assert connection.execute("SELECT display_name FROM shops").fetchone()[0] == "shop-10"
 
