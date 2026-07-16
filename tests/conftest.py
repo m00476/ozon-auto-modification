@@ -402,12 +402,20 @@ class FakeNameInput:
     async def get_attribute(self, name: str) -> str | None:
         return self._page.maxlength if name == "maxlength" else None
 
-    async def evaluate(self, expression: str) -> bool:
-        assert "validity.valid" in expression
-        return (
-            self._page.title_is_valid
-            and self._page.current_name not in self._page.invalid_values
-        )
+    async def evaluate(self, expression: str, arg: object | None = None) -> bool | None:
+        if "validity.valid" in expression:
+            return (
+                self._page.title_is_valid
+                and self._page.current_name not in self._page.invalid_values
+            )
+        assert "HTMLInputElement.prototype" in expression
+        assert isinstance(arg, str)
+        self._page.controlled_set_values.append(arg)
+        if self._page.controlled_input_fallback_succeeds:
+            self._page.current_name = arg
+            self._page.draft_update_request_payload = {"name": arg}
+            self._page.emit_draft_update()
+        return None
 
     async def fill(self, value: str) -> None:
         self._page.current_name = value
@@ -464,6 +472,8 @@ class FakeEditPage:
     def __init__(self) -> None:
         self.current_name = "Original"
         self.name_read_values: list[str] = []
+        self.controlled_input_fallback_succeeds = True
+        self.controlled_set_values: list[str] = []
         self.maxlength: str | None = "120"
         self.title_is_valid = True
         self.invalid_values: set[str] = set()

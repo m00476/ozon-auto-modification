@@ -71,6 +71,33 @@ async def test_worker_replaces_controlled_title_with_keyboard(worker_deps) -> No
 
 
 @pytest.mark.asyncio
+async def test_worker_uses_controlled_input_fallback_after_keyboard_rewrite(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.rewrite_after_blur_once = "Original"
+    worker_deps.page.draft_update_request_payload = {"name": "Original"}
+
+    result = await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert result is SubmissionResult.ACCEPTED
+    assert worker_deps.page.controlled_set_values == ["Новый заголовок"]
+    assert worker_deps.page.current_name == "Новый заголовок"
+    assert worker_deps.page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_stops_when_controlled_input_fallback_is_rewritten(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.rewrite_after_blur_once = "Original"
+    worker_deps.page.controlled_input_fallback_succeeds = False
+    worker_deps.page.draft_update_request_payload = {"name": "Original"}
+
+    with pytest.raises(InvalidTitle, match="exact candidate"):
+        await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert worker_deps.page.controlled_set_values == ["Новый заголовок"]
+    assert worker_deps.page.current_name == "Original"
+    assert worker_deps.page.submit_clicks == 0
+
+
+@pytest.mark.asyncio
 async def test_worker_waits_for_draft_save_before_submit(worker_deps) -> None:  # type: ignore[no-untyped-def]
     result = await RepairWorker(**worker_deps).submit_validated_fixture()
 
@@ -153,8 +180,9 @@ async def test_worker_refuses_title_rewritten_after_draft_save(worker_deps) -> N
 
 
 @pytest.mark.asyncio
-async def test_worker_refuses_value_rewritten_after_blur(worker_deps) -> None:  # type: ignore[no-untyped-def]
+async def test_worker_refuses_value_rewritten_by_both_input_methods(worker_deps) -> None:  # type: ignore[no-untyped-def]
     worker_deps.page.rewrite_after_blur_once = "Old title suffix"
+    worker_deps.page.controlled_input_fallback_succeeds = False
 
     with pytest.raises(InvalidTitle, match="exact candidate"):
         await RepairWorker(**worker_deps).submit_validated_fixture()

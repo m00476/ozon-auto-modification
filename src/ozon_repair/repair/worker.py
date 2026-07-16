@@ -88,8 +88,13 @@ class RepairWorker:
                 timeout=45_000,
             ) as draft_event:
                 if not await self._replace_name(name_input, new_name):
-                    await self._replace_name(name_input, current_name)
-                    raise InvalidTitle("title input did not retain the exact candidate")
+                    if not await self._replace_controlled_name(
+                        name_input, new_name
+                    ):
+                        await self._replace_name(name_input, current_name)
+                        raise InvalidTitle(
+                            "title input did not retain the exact candidate"
+                        )
                 if not await name_input.evaluate("(element) => element.validity.valid"):
                     await self._replace_name(name_input, current_name)
                     raise InvalidTitle("title is invalid on the live edit page")
@@ -180,6 +185,32 @@ class RepairWorker:
         await name_input.press_sequentially(value, delay=1)
         await name_input.press("Tab")
 
+        return await self._input_value_is_stable(name_input, value)
+
+    async def _replace_controlled_name(
+        self, name_input: Any, value: str
+    ) -> bool:
+        await name_input.evaluate(
+            """(element, value) => {
+                const descriptor = Object.getOwnPropertyDescriptor(
+                    HTMLInputElement.prototype, 'value'
+                );
+                if (!descriptor || !descriptor.set) {
+                    throw new Error('native input value setter is unavailable');
+                }
+                element.focus();
+                descriptor.set.call(element, value);
+                element.dispatchEvent(new Event('input', { bubbles: true }));
+                element.dispatchEvent(new Event('change', { bubbles: true }));
+                element.blur();
+            }""",
+            value,
+        )
+        return await self._input_value_is_stable(name_input, value)
+
+    async def _input_value_is_stable(
+        self, name_input: Any, value: str
+    ) -> bool:
         stable_matches = 0
         for _ in range(20):
             if await name_input.input_value() == value:
