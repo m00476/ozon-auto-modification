@@ -6,6 +6,7 @@ import pytest
 from ozon_repair.repair.browser_requests import (
     BrowserRequestTransport,
     CapturedBrowserRequest,
+    CapturedTemplates,
     ResponseContractMismatch,
     UnexpectedWriteRequest,
 )
@@ -61,8 +62,9 @@ class FakePage:
         self.removed_routes.append((pattern, handler))
         self.routes.remove((pattern, handler))
 
-    async def emit_post(
+    async def emit_request(
         self,
+        method: str,
         path: str,
         payload: object,
         *,
@@ -70,7 +72,7 @@ class FakePage:
     ) -> FakeRoute:
         request = FakeRequest(
             url=f"https://seller.ozon.ru{path}",
-            method="POST",
+            method=method,
             headers=headers
             or {
                 "content-type": "application/json",
@@ -87,6 +89,15 @@ class FakePage:
         else:
             self.remote_write_calls.append(path)
         return route
+
+    async def emit_post(
+        self,
+        path: str,
+        payload: object,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> FakeRoute:
+        return await self.emit_request("POST", path, payload, headers=headers)
 
     async def evaluate(self, expression: str, arg: object) -> object:
         assert "credentials: 'same-origin'" in expression
@@ -105,6 +116,19 @@ def request(path: str, payload: dict[str, object]) -> CapturedBrowserRequest:
         },
         payload=payload,
     )
+
+
+def test_captured_templates_optional_accepts_zero_or_one_and_rejects_duplicates(
+) -> None:
+    empty = CapturedTemplates()
+    assert empty.optional(BrowserRequestTransport.DRAFT_PATH) is None
+    draft = request(BrowserRequestTransport.DRAFT_PATH, {"name": "Original"})
+    one = CapturedTemplates([draft])
+    assert one.optional(BrowserRequestTransport.DRAFT_PATH) is draft
+    with pytest.raises(UnexpectedWriteRequest, match="at most one"):
+        CapturedTemplates([draft, draft]).optional(
+            BrowserRequestTransport.DRAFT_PATH
+        )
 
 
 @pytest.mark.asyncio
@@ -139,6 +163,23 @@ async def test_capture_rejects_unknown_seller_write() -> None:
 
     assert page.remote_write_calls == []
     assert page.routes == []
+
+
+@pytest.mark.asyncio
+async def test_capture_blocks_unapproved_patch_without_network() -> None:
+    page = FakePage()
+    transport = BrowserRequestTransport(page)
+
+    with pytest.raises(UnexpectedWriteRequest, match="PATCH"):
+        async with transport.capture_templates(item_id="5481494754"):
+            route = await page.emit_request(
+                "PATCH",
+                "/api/unknown/write",
+                {"name": "Original"},
+            )
+
+    assert route.fulfilled == {"status": 409, "json": {"error": "blocked"}}
+    assert page.remote_write_calls == []
 
 
 @pytest.mark.asyncio
@@ -246,6 +287,29 @@ async def test_replay_rejects_wrong_company_before_fetch() -> None:
     with pytest.raises(UnexpectedWriteRequest, match="company"):
         await BrowserRequestTransport(page).replay_draft(
             bad,
+            company_id="3510821",
+        )
+
+    assert page.fetch_calls == []
+
+
+def test_validate_for_replay_checks_every_request_before_fetch() -> None:
+    page = FakePage()
+    transport = BrowserRequestTransport(page)
+    bad_complete = CapturedBrowserRequest(
+        path=BrowserRequestTransport.COMPLETE_PATH,
+        method="POST",
+        headers={
+            "content-type": "application/json",
+            "x-o3-company-id": "other-company",
+        },
+        payload={"guid": "draft-1"},
+    )
+
+    with pytest.raises(UnexpectedWriteRequest, match="company id"):
+        transport.validate_for_replay(
+            request(BrowserRequestTransport.UPDATE_PATH, {"name": "New"}),
+            bad_complete,
             company_id="3510821",
         )
 

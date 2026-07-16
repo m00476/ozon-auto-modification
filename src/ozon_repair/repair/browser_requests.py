@@ -70,6 +70,14 @@ class CapturedTemplates:
             )
         return matches[0]
 
+    def optional(self, path: str) -> CapturedBrowserRequest | None:
+        matches = [request for request in self.requests if request.path == path]
+        if len(matches) > 1:
+            raise UnexpectedWriteRequest(
+                f"expected at most one captured {path} request, found {len(matches)}"
+            )
+        return matches[0] if matches else None
+
 
 class BrowserRequestTransport:
     """Keep page-generated writes blocked until their contracts are verified."""
@@ -79,6 +87,7 @@ class BrowserRequestTransport:
     COMPLETE_PATH = "/api/draft_storage/complete"
     ALLOWED_PATHS = (DRAFT_PATH, UPDATE_PATH, COMPLETE_PATH)
     _ROUTE_PATTERN = "**/api/**"
+    _MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
     _SAFE_HEADERS = {
         "content-type",
         "x-o3-company-id",
@@ -104,12 +113,12 @@ class BrowserRequestTransport:
         async def handler(route: Any, request: Any) -> None:
             method = str(request.method).upper()
             path = urlsplit(str(request.url)).path
-            if method != "POST":
+            if method not in self._MUTATING_METHODS:
                 await route.continue_()
                 return
-            if path not in self.ALLOWED_PATHS:
+            if method != "POST" or path not in self.ALLOWED_PATHS:
                 captured.error = UnexpectedWriteRequest(
-                    f"unapproved seller write path: {path}"
+                    f"unapproved seller write request: {method} {path}"
                 )
                 await route.fulfill(status=409, json={"error": "blocked"})
                 return
@@ -143,6 +152,18 @@ class BrowserRequestTransport:
             await self._page.unroute(self._ROUTE_PATTERN, handler)
         if captured.error is not None:
             raise captured.error
+
+    def validate_for_replay(
+        self,
+        *requests: CapturedBrowserRequest,
+        company_id: str,
+    ) -> None:
+        for request in requests:
+            if request.path not in self.ALLOWED_PATHS:
+                raise UnexpectedWriteRequest(
+                    f"captured path is not approved: {request.path}"
+                )
+            self._validate_request(request, request.path, company_id)
 
     async def replay_draft(
         self,
