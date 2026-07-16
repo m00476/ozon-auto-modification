@@ -1,3 +1,4 @@
+import copy
 import json
 import sqlite3
 from collections.abc import AsyncIterator, Mapping
@@ -12,10 +13,12 @@ from ozon_repair.db import migrate
 from ozon_repair.domain.models import ProductError
 from ozon_repair.ozon.classifier import TitleErrorClassifier
 from ozon_repair.repair.browser_requests import (
+    BrowserRequestTransport,
     BrowserResponse,
     CapturedBrowserRequest,
     CapturedTemplates,
     ReplayResult,
+    UnexpectedWriteRequest,
 )
 from ozon_repair.repositories.tasks import TaskRepository
 
@@ -337,11 +340,6 @@ def translation_deps() -> TranslationDeps:
     )
 
 
-class FakeRequest:
-    def __init__(self, payload: object | None = None) -> None:
-        self.post_data_json = payload
-
-
 class FakeResponse:
     def __init__(
         self,
@@ -350,25 +348,22 @@ class FakeResponse:
         *,
         ok: bool = True,
         status: int | None = None,
-        request_payload: object | None = None,
     ) -> None:
         self.url = url
         self._payload = payload
         self.ok = ok
         self.status = status if status is not None else (200 if ok else 400)
-        self.request = FakeRequest(request_payload)
 
     async def json(self) -> object:
         return self._payload
 
 
 class FakeResponseExpectation:
-    def __init__(self, page: "FakeEditPage", predicate, *, kind: str) -> None:  # type: ignore[no-untyped-def]
+    def __init__(self, page: "FakeEditPage", predicate) -> None:  # type: ignore[no-untyped-def]
         import asyncio
 
         self._page = page
         self._predicate = predicate
-        self._kind = kind
         self._future: asyncio.Future[FakeResponse] = asyncio.get_running_loop().create_future()
 
     async def __aenter__(self) -> "FakeResponseExpectation":
@@ -381,9 +376,6 @@ class FakeResponseExpectation:
 
     @property
     def value(self):  # type: ignore[no-untyped-def]
-        if self._kind == "draft_update" and self._page.rewrite_after_draft_ack_once:
-            self._page.current_name = self._page.rewrite_after_draft_ack_once
-            self._page.rewrite_after_draft_ack_once = None
         if not self._future.done():
             self._future.set_exception(TimeoutError("matching response was not observed"))
         return self._future
@@ -412,32 +404,7 @@ class FakeNameInput:
         return self._page.maxlength if name == "maxlength" else None
 
     async def evaluate(self, expression: str, arg: object | None = None) -> bool | None:
-        if "validity.valid" in expression:
-            return (
-                self._page.title_is_valid
-                and self._page.current_name not in self._page.invalid_values
-            )
-        if "maskRef" in expression:
-            assert isinstance(arg, str)
-            self._page.masked_evaluation_expressions.append(expression)
-            self._page.masked_set_values.append(arg)
-            if not self._page.masked_input_available:
-                return False
-            if self._page.masked_input_fallback_succeeds:
-                self._page.current_name = arg
-                self._page.draft_update_request_payload = {"name": arg}
-                self._page.emit_draft_update()
-                return True
-            return False
-        assert "HTMLInputElement.prototype" in expression
-        assert isinstance(arg, str)
-        self._page.controlled_evaluation_expressions.append(expression)
-        self._page.controlled_set_values.append(arg)
-        if self._page.controlled_input_fallback_succeeds:
-            self._page.current_name = arg
-            self._page.draft_update_request_payload = {"name": arg}
-            self._page.emit_draft_update()
-        return None
+        raise AssertionError("worker must not evaluate title mutation helpers")
 
     async def fill(self, value: str) -> None:
         self._page.current_name = value
@@ -453,11 +420,6 @@ class FakeNameInput:
         elif key == "Backspace" and self._page.name_selection_all:
             self._page.current_name = ""
             self._page.name_selection_all = False
-        elif key == "Tab" and self._page.rewrite_after_blur_once is not None:
-            self._page.current_name = self._page.rewrite_after_blur_once
-            self._page.rewrite_after_blur_once = None
-        if key == "Tab":
-            self._page.emit_draft_update()
 
     async def press_sequentially(self, value: str, *, delay: int) -> None:
         assert delay >= 0
@@ -476,9 +438,19 @@ class FakeSubmitButton:
             raise AssertionError("worker must wait for visible submit action")
 
     async def click(self) -> None:
-        self._page.waiters_ready_before_click = len(self._page.expectations) == 2
+        self._page.waiters_ready_before_click = (
+            len(self._page.expectations) == 2
+            and self._page.final_listener_count == 2
+        )
         self._page.submit_clicks += 1
         self._page.event_order.append("submit")
+        if self._page.emit_draft_on_submit:
+            self._page.emit(
+                FakeResponse(
+                    "https://seller.test/api/draft_storage/update",
+                    {},
+                )
+            )
         self._page.emit(
             FakeResponse("https://seller.test/api/v1/item/update", self._page.update_response)
         )
@@ -494,16 +466,7 @@ class FakeEditPage:
     def __init__(self) -> None:
         self.current_name = "Original"
         self.name_read_values: list[str] = []
-        self.controlled_input_fallback_succeeds = True
-        self.controlled_evaluation_expressions: list[str] = []
-        self.controlled_set_values: list[str] = []
-        self.masked_input_available = False
-        self.masked_input_fallback_succeeds = True
-        self.masked_evaluation_expressions: list[str] = []
-        self.masked_set_values: list[str] = []
         self.maxlength: str | None = "120"
-        self.title_is_valid = True
-        self.invalid_values: set[str] = set()
         self.missing_name = False
         self.missing_submit = False
         self.update_response: object = [{"item_id": "item-1"}]
@@ -513,26 +476,28 @@ class FakeEditPage:
         self.name_clicks = 0
         self.name_key_presses: list[str] = []
         self.name_selection_all = False
-        self.rewrite_after_blur_once: str | None = None
-        self.rewrite_after_draft_ack_once: str | None = None
-        self.draft_update_ok = True
-        self.draft_update_payload: object = {}
-        self.draft_update_status: int | None = None
-        self.draft_update_redirect_status: int | None = None
-        self.draft_update_request_payload: object = {"name": "Новый заголовок"}
-        self.draft_update_prior_request_payloads: list[object] = []
+        self.emit_draft_on_submit = True
+        self.draft_update_request_payload: dict[str, object] = {"name": "Original"}
         self.event_order: list[str] = []
         self.final_listener_count = 0
         self.submit_clicks = 0
         self.waiters_ready_before_click = False
         self.replayed_paths: list[str] = []
+        self.replayed_payloads: list[dict[str, object]] = []
+        self.validated_paths: list[str] = []
+        self.transport_events: list[str] = []
         self.ui_remote_write_calls: list[str] = []
         self.visited_paths: list[str] = []
         self.untouched_fields = {
-            "price": "100",
-            "dimensions": "10x20x30",
-            "images": "image-1,image-2",
-            "attributes": "colour=blue",
+            "price": {"amount": "100", "currency": "RUB"},
+            "dimensions": {"length": 10, "width": 20, "height": 30},
+            "images": ["image-1", "image-2"],
+            "attributes": [{"id": "colour", "value": "blue"}],
+        }
+        self.update_request_payload: dict[str, object] = {
+            "item_id": "item-1",
+            "name": "Original",
+            **copy.deepcopy(self.untouched_fields),
         }
 
     async def goto(self, path: str, *, wait_until: str) -> None:
@@ -555,56 +520,11 @@ class FakeEditPage:
     def expect_response(  # type: ignore[no-untyped-def]
         self, predicate, *, timeout: int | None = None
     ) -> FakeResponseExpectation:
-        draft = FakeResponse(
-            "https://seller.test/api/draft_storage/update",
-            self.draft_update_payload,
-            ok=self.draft_update_ok,
-            status=self.draft_update_status,
-            request_payload={"name": "Новый заголовок"},
-        )
-        kind = "draft_update" if predicate(draft) else "final"
-        if kind == "draft_update":
-            assert timeout == 45_000
-            self.event_order.append("draft_listener")
-        else:
-            self.final_listener_count += 1
-            if self.final_listener_count == 2:
-                self.event_order.append("final_listeners")
-        return FakeResponseExpectation(self, predicate, kind=kind)
-
-    def emit_draft_update(self) -> None:
-        for payload in self.draft_update_prior_request_payloads:
-            self.emit(
-                FakeResponse(
-                    "https://seller.test/api/draft_storage/update",
-                    {},
-                    request_payload=payload,
-                )
-            )
-        if self.draft_update_redirect_status is not None:
-            self.emit(
-                FakeResponse(
-                    "https://seller.test/api/draft_storage/update",
-                    {},
-                    ok=False,
-                    status=self.draft_update_redirect_status,
-                    request_payload=self.draft_update_request_payload,
-                )
-            )
-        response = FakeResponse(
-            "https://seller.test/api/draft_storage/update",
-            self.draft_update_payload,
-            ok=self.draft_update_ok,
-            status=self.draft_update_status,
-            request_payload=self.draft_update_request_payload,
-        )
-        matched = any(
-            expectation._kind == "draft_update"  # noqa: SLF001
-            for expectation in self.expectations
-        )
-        self.emit(response)
-        if matched:
-            self.event_order.append("draft_ack")
+        assert timeout is None
+        self.final_listener_count += 1
+        if self.final_listener_count == 2:
+            self.event_order.append("final_listeners")
+        return FakeResponseExpectation(self, predicate)
 
     def emit(self, response: FakeResponse) -> None:
         for expectation in self.expectations:
@@ -620,54 +540,61 @@ class FakeEditPage:
 class FakeBrowserRequestTransport:
     def __init__(self, page: FakeEditPage, *, expected_origin: str) -> None:
         self._page = page
-        self._capture_count = 0
 
     @asynccontextmanager
     async def capture_templates(self, *, item_id: str):  # type: ignore[no-untyped-def]
-        self._capture_count += 1
         captured = CapturedTemplates()
         yield captured
         headers = {
             "content-type": "application/json",
             "x-o3-company-id": "company-1",
         }
-        if self._capture_count == 1:
-            payload = self._page.draft_update_request_payload
-            if isinstance(payload, dict):
-                captured.requests.append(
-                    CapturedBrowserRequest(
-                        path="/api/draft_storage/update",
-                        method="POST",
-                        headers=headers,
-                        payload=payload,
-                    )
-                )
-        else:
-            captured.requests.extend(
-                (
-                    CapturedBrowserRequest(
-                        path="/api/v1/item/update",
-                        method="POST",
-                        headers=headers,
-                        payload={
-                            "item_id": item_id,
-                            "name": self._page.current_name,
-                        },
-                    ),
-                    CapturedBrowserRequest(
-                        path="/api/draft_storage/complete",
-                        method="POST",
-                        headers=headers,
-                        payload={"guid": "draft-1"},
-                    ),
+        if self._page.emit_draft_on_submit:
+            captured.requests.append(
+                CapturedBrowserRequest(
+                    path=BrowserRequestTransport.DRAFT_PATH,
+                    method="POST",
+                    headers=headers,
+                    payload=copy.deepcopy(self._page.draft_update_request_payload),
                 )
             )
+        captured.requests.extend(
+            (
+                CapturedBrowserRequest(
+                    path=BrowserRequestTransport.UPDATE_PATH,
+                    method="POST",
+                    headers=headers,
+                    payload=copy.deepcopy(self._page.update_request_payload),
+                ),
+                CapturedBrowserRequest(
+                    path=BrowserRequestTransport.COMPLETE_PATH,
+                    method="POST",
+                    headers=headers,
+                    payload={"guid": "draft-1"},
+                ),
+            )
+        )
+
+    def validate_for_replay(
+        self,
+        *requests: CapturedBrowserRequest,
+        company_id: str,
+    ) -> None:
+        for request in requests:
+            if request.headers.get("x-o3-company-id") != company_id:
+                raise UnexpectedWriteRequest(
+                    "captured company id does not match target"
+                )
+            self._page.validated_paths.append(request.path)
+            self._page.transport_events.append(f"validate:{request.path}")
 
     async def replay_draft(
         self, request: CapturedBrowserRequest, *, company_id: str
     ) -> BrowserResponse:
         assert company_id == "company-1"
         self._page.replayed_paths.append(request.path)
+        self._page.replayed_payloads.append(copy.deepcopy(request.payload))
+        self._page.transport_events.append(f"replay:{request.path}")
         return BrowserResponse(ok=True, status=200, body={})
 
     async def replay_final(
@@ -683,6 +610,18 @@ class FakeBrowserRequestTransport:
         self._page.replayed_paths.extend(
             (update_request.path, complete_request.path)
         )
+        self._page.replayed_payloads.extend(
+            (
+                copy.deepcopy(update_request.payload),
+                copy.deepcopy(complete_request.payload),
+            )
+        )
+        self._page.transport_events.extend(
+            (f"replay:{update_request.path}", f"replay:{complete_request.path}")
+        )
+        patched_name = update_request.payload.get("name")
+        assert isinstance(patched_name, str)
+        self._page.current_name = patched_name
         return ReplayResult(update_ack=True, complete_ack=True)
 
 
