@@ -229,11 +229,14 @@ class BrowserRequestTransport:
         teardown_error: CaptureTeardownError | None = None
         try:
             await self._page.unroute(self._ROUTE_PATTERN, handler)
-        except asyncio.CancelledError:
-            await self._retire_or_restore_guard(handler)
-            raise
+        except asyncio.CancelledError as cancellation:
+            await self._await_unroute_cleanup(
+                handler,
+                cancellation=cancellation,
+            )
+            raise AssertionError("cancelled cleanup returned unexpectedly")
         except Exception as error:
-            recovery_error = await self._retire_or_restore_guard(handler)
+            recovery_error = await self._await_unroute_cleanup(handler)
             message = "capture route teardown failed"
             cause = error
             if recovery_error is not None:
@@ -294,18 +297,81 @@ class BrowserRequestTransport:
         except Exception:
             pass
 
-    async def _retire_or_restore_guard(self, handler: Any) -> Exception | None:
-        try:
-            await asyncio.shield(self._page.close())
-            return None
-        except Exception:
+    async def _await_unroute_cleanup(
+        self,
+        handler: Any,
+        *,
+        cancellation: asyncio.CancelledError | None = None,
+    ) -> Exception | None:
+        cleanup_task = asyncio.create_task(
+            self._restore_guard_or_retire(handler)
+        )
+        pending_cancellation = cancellation
+        cleanup_error: Exception | None = None
+        while True:
             try:
-                await asyncio.shield(
-                    self._page.route(self._ROUTE_PATTERN, handler)
-                )
+                cleanup_error = await asyncio.shield(cleanup_task)
+                break
+            except asyncio.CancelledError as error:
+                if cleanup_task.done():
+                    try:
+                        cleanup_error = cleanup_task.result()
+                    except asyncio.CancelledError as cleanup_cancellation:
+                        if pending_cancellation is None:
+                            pending_cancellation = cleanup_cancellation
+                    except Exception as cleanup_failure:
+                        cleanup_error = cleanup_failure
+                    break
+                if pending_cancellation is None:
+                    pending_cancellation = error
+            except Exception as error:
+                cleanup_error = error
+                break
+        if pending_cancellation is not None:
+            raise pending_cancellation
+        return cleanup_error
+
+    async def _restore_guard_or_retire(self, handler: Any) -> Exception | None:
+        guard_restored = False
+        last_error: Exception | None = None
+        try:
+            await self._page.route(self._ROUTE_PATTERN, handler)
+            guard_restored = True
+        except Exception as error:
+            last_error = error
+
+        try:
+            await self._page.close()
+            return None
+        except Exception as error:
+            last_error = error
+
+        if guard_restored:
+            return None
+
+        try:
+            context = self._page.context
+        except Exception as error:
+            last_error = error
+            context = None
+        if context is not None:
+            try:
+                await context.close()
                 return None
-            except Exception as restore_error:
-                return restore_error
+            except Exception as error:
+                last_error = error
+            try:
+                browser = context.browser
+            except Exception as error:
+                last_error = error
+                browser = None
+            if browser is not None:
+                try:
+                    await browser.close()
+                    return None
+                except Exception as error:
+                    last_error = error
+        return last_error
 
     def validate_for_replay(
         self,

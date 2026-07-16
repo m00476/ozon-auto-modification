@@ -48,9 +48,37 @@ class FakeRoute:
         self.continued = True
 
 
+class FakeBrowser:
+    def __init__(self) -> None:
+        self.close_calls = 0
+        self.closed = False
+        self.close_error: Exception | None = None
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        if self.close_error is not None:
+            raise self.close_error
+        self.closed = True
+
+
+class FakeContext:
+    def __init__(self) -> None:
+        self.browser = FakeBrowser()
+        self.close_calls = 0
+        self.closed = False
+        self.close_error: Exception | None = None
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        if self.close_error is not None:
+            raise self.close_error
+        self.closed = True
+
+
 class FakePage:
     def __init__(self) -> None:
         self.url = "https://seller.ozon.ru/app/products/5481494754/edit/general-info"
+        self.context = FakeContext()
         self.routes: list[tuple[str, Any]] = []
         self.removed_routes: list[tuple[str, Any]] = []
         self.remote_write_calls: list[str] = []
@@ -65,6 +93,12 @@ class FakePage:
         self.block_unroute_after_remove = False
         self.unroute_removed = asyncio.Event()
         self.allow_unroute = asyncio.Event()
+        self.route_calls = 0
+        self.route_error_on_call: int | None = None
+        self.block_route_on_call: int | None = None
+        self.route_recovery_started = asyncio.Event()
+        self.allow_route_recovery = asyncio.Event()
+        self.route_recovery_finished = asyncio.Event()
         self.fetch_calls: list[dict[str, object]] = []
         self.fetch_responses: dict[str, dict[str, object]] = {
             "/api/draft_storage/update": {"ok": True, "status": 200, "body": {}},
@@ -81,6 +115,16 @@ class FakePage:
         }
 
     async def route(self, pattern: str, handler: Any) -> None:
+        self.route_calls += 1
+        current_call = self.route_calls
+        if self.block_route_on_call == current_call:
+            self.route_recovery_started.set()
+            try:
+                await self.allow_route_recovery.wait()
+            finally:
+                self.route_recovery_finished.set()
+        if self.route_error_on_call == current_call:
+            raise RuntimeError("route recovery failed")
         self.routes.append((pattern, handler))
 
     async def unroute(self, pattern: str, handler: Any) -> None:
@@ -122,6 +166,8 @@ class FakePage:
             fulfill_started=self.fulfill_started if self.block_fulfill else None,
             allow_fulfill=self.allow_fulfill if self.block_fulfill else None,
         )
+        if self.closed or self.context.closed or self.context.browser.closed:
+            return route
         if self.routes:
             await self.routes[-1][1](route, request)
             if route.fulfilled is not None:
@@ -560,6 +606,102 @@ async def test_captured_error_precedes_unroute_teardown_error() -> None:
     route = await page.emit_post("/api/unknown/after-teardown", {"x": 1})
     assert route.fulfilled == {"status": 409, "json": {"error": "blocked"}}
     assert page.remote_write_calls == []
+
+
+@pytest.mark.asyncio
+async def test_unroute_failure_retires_context_when_guard_and_page_fail() -> None:
+    page = FakePage()
+    page.unroute_error_after_remove = RuntimeError("unroute failed after removal")
+    page.route_error_on_call = 2
+    page.close_error = RuntimeError("page close failed")
+    transport = BrowserRequestTransport(
+        page,
+        capture_quiet_interval=0.01,
+        capture_drain_timeout=0.5,
+    )
+
+    with pytest.raises(CaptureTeardownError):
+        async with transport.capture_templates(item_id="5481494754"):
+            pass
+
+    assert page.close_calls == 1
+    assert page.context.close_calls == 1
+    assert page.context.closed is True
+    route = await page.emit_post("/api/unknown/after-context-close", {"x": 1})
+    assert route.fulfilled is None
+    assert page.remote_write_calls == []
+
+
+@pytest.mark.asyncio
+async def test_unroute_failure_retires_browser_when_context_close_fails() -> None:
+    page = FakePage()
+    page.unroute_error_after_remove = RuntimeError("unroute failed after removal")
+    page.route_error_on_call = 2
+    page.close_error = RuntimeError("page close failed")
+    page.context.close_error = RuntimeError("context close failed")
+    transport = BrowserRequestTransport(
+        page,
+        capture_quiet_interval=0.01,
+        capture_drain_timeout=0.5,
+    )
+
+    with pytest.raises(CaptureTeardownError):
+        async with transport.capture_templates(item_id="5481494754"):
+            pass
+
+    assert page.context.close_calls == 1
+    assert page.context.browser.close_calls == 1
+    assert page.context.browser.closed is True
+    route = await page.emit_post("/api/unknown/after-browser-close", {"x": 1})
+    assert route.fulfilled is None
+    assert page.remote_write_calls == []
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_waits_for_guard_recovery() -> None:
+    page = FakePage()
+    page.block_unroute_after_remove = True
+    page.block_route_on_call = 2
+    page.close_error = RuntimeError("page close failed")
+    transport = BrowserRequestTransport(
+        page,
+        capture_quiet_interval=0.01,
+        capture_drain_timeout=0.5,
+    )
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, object]] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda loop, context: unhandled.append(context))
+
+    async def capture_once() -> None:
+        async with transport.capture_templates(item_id="5481494754"):
+            pass
+
+    try:
+        task = asyncio.create_task(capture_once())
+        await page.unroute_removed.wait()
+        task.cancel("first-cancel")
+        await page.route_recovery_started.wait()
+        task.cancel("second-cancel")
+        await asyncio.sleep(0)
+        completed_before_recovery = task.done()
+        page.allow_route_recovery.set()
+        await page.route_recovery_finished.wait()
+
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+
+        assert completed_before_recovery is False
+        assert caught.value.args == ("first-cancel",)
+        assert len(page.routes) == 1
+        route = await page.emit_post("/api/unknown/after-double-cancel", {"x": 1})
+        assert route.fulfilled == {"status": 409, "json": {"error": "blocked"}}
+        assert page.remote_write_calls == []
+        await asyncio.sleep(0)
+        assert unhandled == []
+    finally:
+        page.allow_route_recovery.set()
+        loop.set_exception_handler(previous_handler)
 
 
 @pytest.mark.asyncio
