@@ -80,13 +80,26 @@ class RepairWorker:
         )
 
         await self._validate_static_candidate(name_input, new_name)
+        draft_observations: list[str] = []
+        collect_draft_observations = False
+
+        def matches_candidate_draft(response: Any) -> bool:
+            if (
+                collect_draft_observations
+                and self._is_draft_update_response(response)
+                and len(draft_observations) < 4
+            ):
+                draft_observations.append(
+                    self._draft_request_observation(response, new_name)
+                )
+            return self._is_candidate_draft_response(response, new_name)
+
         try:
             async with self._page.expect_response(
-                lambda response: self._is_candidate_draft_response(
-                    response, new_name
-                ),
+                matches_candidate_draft,
                 timeout=45_000,
             ) as draft_event:
+                collect_draft_observations = True
                 if not await self._replace_name(name_input, new_name):
                     masked = await self._replace_masked_name(
                         name_input, new_name
@@ -110,8 +123,13 @@ class RepairWorker:
             except Exception:
                 restored = False
             suffix = "" if restored else "; original title could not be restored"
+            observed = (
+                f"; observed_drafts=[{' | '.join(draft_observations)}]"
+                if draft_observations
+                else "; observed_drafts=[]"
+            )
             raise DraftSaveFailed(
-                f"candidate draft update was not observed{suffix}"
+                f"candidate draft update was not observed{observed}{suffix}"
             ) from error
         if not draft_response.ok:
             await self._replace_name(name_input, current_name)
@@ -317,6 +335,52 @@ class RepairWorker:
         except Exception:
             return False
         return cls._contains_exact_value(payload, candidate)
+
+    @classmethod
+    def _draft_request_observation(cls, response: Any, candidate: str) -> str:
+        status = getattr(response, "status", "unknown")
+        try:
+            payload = response.request.post_data_json
+        except Exception:
+            return f"status={status};payload=unavailable"
+
+        leaves: list[str] = []
+        seen: set[str] = set()
+
+        def add(value: str) -> None:
+            if value not in seen and len(leaves) < 24:
+                seen.add(value)
+                leaves.append(value)
+
+        def visit(value: object, path: str, depth: int) -> None:
+            if len(leaves) >= 24:
+                return
+            if depth > 6:
+                add(f"{path}:truncated")
+            elif isinstance(value, dict):
+                if not value:
+                    add(f"{path or '$'}:object(empty)")
+                for key, item in value.items():
+                    safe_key = re.sub(r"[^A-Za-z0-9_-]", "?", str(key))[:32] or "?"
+                    child = f"{path}.{safe_key}" if path else safe_key
+                    visit(item, child, depth + 1)
+            elif isinstance(value, list):
+                if not value:
+                    add(f"{path or '$'}:list(empty)")
+                for item in value:
+                    visit(item, f"{path}[]" if path else "$[]", depth + 1)
+            elif isinstance(value, str):
+                add(
+                    f"{path or '$'}:str(len={len(value)},"
+                    f"exact={int(value == candidate)},"
+                    f"contains={int(candidate in value)})"
+                )
+            else:
+                add(f"{path or '$'}:{type(value).__name__}")
+
+        visit(payload, "", 0)
+        shape = ",".join(leaves) if leaves else "payload=unavailable"
+        return f"status={status};{shape}"
 
     @classmethod
     def _contains_exact_value(cls, payload: object, expected: str) -> bool:

@@ -170,11 +170,30 @@ async def test_worker_ignores_unrelated_draft_response(worker_deps) -> None:  # 
 
 @pytest.mark.asyncio
 async def test_worker_requires_candidate_in_draft_request(worker_deps) -> None:  # type: ignore[no-untyped-def]
-    worker_deps.page.draft_update_request_payload = {"name": "Original"}
+    worker_deps.page.draft_update_request_payload = {
+        "draft": {
+            "fields": [
+                {
+                    "name": "Original",
+                    "wrapped": "before Новый заголовок after",
+                    "secret": "do-not-record-this",
+                }
+            ]
+        }
+    }
 
-    with pytest.raises(DraftSaveFailed, match="candidate draft update was not observed"):
+    with pytest.raises(DraftSaveFailed) as caught:
         await RepairWorker(**worker_deps).submit_validated_fixture()
 
+    message = str(caught.value)
+    assert "candidate draft update was not observed" in message
+    assert "observed_drafts=" in message
+    assert "draft.fields[].name:str(len=8,exact=0,contains=0)" in message
+    assert "draft.fields[].wrapped:str(len=28,exact=0,contains=1)" in message
+    assert "draft.fields[].secret:str(len=18,exact=0,contains=0)" in message
+    assert "Original" not in message
+    assert "do-not-record-this" not in message
+    assert "Новый заголовок" not in message
     assert worker_deps.page.submit_clicks == 0
     assert worker_deps.page.current_name == "Original"
 
