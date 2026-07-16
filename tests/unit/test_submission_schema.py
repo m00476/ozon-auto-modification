@@ -115,7 +115,7 @@ def test_migration_adds_submission_tables_and_active_shop_guard(tmp_path) -> Non
     factory = create_connection_factory(tmp_path / "repair.sqlite3")
     with closing(factory()) as connection, connection:
         migrate(connection)
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
         names = {
             row[0]
             for row in connection.execute(
@@ -123,6 +123,16 @@ def test_migration_adds_submission_tables_and_active_shop_guard(tmp_path) -> Non
             )
         }
         assert {"submission_runs", "submission_run_items"} <= names
+        item_columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(submission_run_items)")
+        }
+        assert {
+            "phase",
+            "draft_saved_at",
+            "submission_started_at",
+            "evidence_json",
+        } <= item_columns
         _seed_review_batches(connection)
         _insert_run(
             connection,
@@ -189,7 +199,7 @@ def test_v4_preserves_history_and_allows_same_batch_retry(tmp_path) -> None:  # 
 
         migrate(connection)
 
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
         assert tuple(
             connection.execute(
                 """SELECT state, stop_requested, completed_at, last_error_type,
@@ -202,6 +212,13 @@ def test_v4_preserves_history_and_allows_same_batch_retry(tmp_path) -> None:  # 
             "TimeoutError",
             "acknowledgement timeout",
         )
+        assert tuple(
+            connection.execute(
+                """SELECT phase, draft_saved_at, submission_started_at,
+                          evidence_json
+                   FROM submission_run_items WHERE run_id=1 AND task_id=1"""
+            ).fetchone()
+        ) == ("manual_review_required", None, None, "{}")
         assert tuple(
             connection.execute(
                 """SELECT state, started_at, finished_at, error_type, error_message

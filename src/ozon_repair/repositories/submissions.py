@@ -11,6 +11,7 @@ from ozon_repair.domain.models import ScanTarget, TaskStatus
 from ozon_repair.submissions.models import (
     SubmissionItem,
     SubmissionItemState,
+    SubmissionPhase,
     SubmissionRun,
     SubmissionRunDetail,
     SubmissionState,
@@ -168,10 +169,11 @@ class SubmissionRepository:
                     raise SubmissionConflict("Submission task is no longer claimable")
                 cursor = connection.execute(
                     """UPDATE submission_run_items
-                       SET state=?, started_at=?
+                       SET state=?, phase=?, started_at=?
                        WHERE run_id=? AND task_id=? AND state=?""",
                     (
                         SubmissionItemState.PROCESSING,
+                        SubmissionPhase.PREFLIGHT,
                         now,
                         run_id,
                         task_id,
@@ -185,6 +187,117 @@ class SubmissionRepository:
             except Exception:
                 connection.rollback()
                 raise
+
+    def record_draft_saved(
+        self,
+        run_id: int,
+        task_id: int,
+        evidence: dict[str, object],
+    ) -> None:
+        self._transition_phase(
+            run_id,
+            task_id,
+            expected=SubmissionPhase.PREFLIGHT,
+            target=SubmissionPhase.DRAFT_SAVED,
+            timestamp_column="draft_saved_at",
+            evidence_key="draft",
+            evidence=evidence,
+        )
+
+    def record_submission_started(
+        self,
+        run_id: int,
+        task_id: int,
+        evidence: dict[str, object],
+    ) -> None:
+        self._transition_phase(
+            run_id,
+            task_id,
+            expected=SubmissionPhase.DRAFT_SAVED,
+            target=SubmissionPhase.SUBMITTING,
+            timestamp_column="submission_started_at",
+            evidence_key="submission",
+            evidence=evidence,
+        )
+
+    def _transition_phase(
+        self,
+        run_id: int,
+        task_id: int,
+        *,
+        expected: SubmissionPhase,
+        target: SubmissionPhase,
+        timestamp_column: str,
+        evidence_key: str,
+        evidence: dict[str, object],
+    ) -> None:
+        self._validate_evidence(evidence)
+        if timestamp_column not in {"draft_saved_at", "submission_started_at"}:
+            raise ValueError("unsupported submission timestamp")
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    """SELECT evidence_json FROM submission_run_items
+                       WHERE run_id=? AND task_id=? AND state=? AND phase=?""",
+                    (
+                        run_id,
+                        task_id,
+                        SubmissionItemState.PROCESSING,
+                        expected,
+                    ),
+                ).fetchone()
+                if row is None:
+                    raise SubmissionConflict("Submission phase changed before checkpoint")
+                merged = json.loads(row[0])
+                if not isinstance(merged, dict):
+                    raise SubmissionConflict("Submission evidence is invalid")
+                merged[evidence_key] = evidence
+                now = self._clock().isoformat()
+                cursor = connection.execute(
+                    f"""UPDATE submission_run_items
+                         SET phase=?, {timestamp_column}=?, evidence_json=?
+                         WHERE run_id=? AND task_id=? AND state=? AND phase=?""",
+                    (
+                        target,
+                        now,
+                        json.dumps(
+                            merged,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ),
+                        run_id,
+                        task_id,
+                        SubmissionItemState.PROCESSING,
+                        expected,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise SubmissionConflict("Submission phase changed before checkpoint")
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+    @classmethod
+    def _validate_evidence(cls, evidence: object) -> None:
+        banned = {"cookie", "token", "authorization", "csrf", "password"}
+
+        def visit(value: object) -> None:
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    normalized = str(key).casefold()
+                    if any(word in normalized for word in banned):
+                        raise ValueError("sensitive submission evidence is forbidden")
+                    visit(item)
+            elif isinstance(value, list):
+                for item in value:
+                    visit(item)
+
+        if not isinstance(evidence, dict):
+            raise ValueError("submission evidence must be an object")
+        visit(evidence)
 
     def record_submitted(self, run_id: int, task_id: int) -> SubmissionRun:
         with closing(self._connection_factory()) as connection:
@@ -210,10 +323,11 @@ class SubmissionRepository:
                 )
                 cursor = connection.execute(
                     """UPDATE submission_run_items
-                       SET state=?, update_ack=1, draft_ack=1, finished_at=?
+                       SET state=?, phase=?, update_ack=1, draft_ack=1, finished_at=?
                        WHERE run_id=? AND task_id=? AND state=?""",
                     (
                         SubmissionItemState.SUBMITTED,
+                        SubmissionPhase.SUBMITTED,
                         now,
                         run_id,
                         task_id,
@@ -274,18 +388,35 @@ class SubmissionRepository:
                     error_type=error_type,
                     error_message=error_message,
                 )
+                current_phase_row = connection.execute(
+                    """SELECT phase FROM submission_run_items
+                       WHERE run_id=? AND task_id=? AND state=?""",
+                    (run_id, task_id, SubmissionItemState.PROCESSING),
+                ).fetchone()
+                if current_phase_row is None:
+                    raise SubmissionConflict("Submission item changed before failure")
+                current_phase = SubmissionPhase(current_phase_row[0])
+                manual_review = uncertain or current_phase is SubmissionPhase.SUBMITTING
+                failure_phase = (
+                    SubmissionPhase.MANUAL_REVIEW_REQUIRED
+                    if manual_review
+                    else SubmissionPhase.DRAFT_SAVED_NOT_SUBMITTED
+                    if current_phase is SubmissionPhase.DRAFT_SAVED
+                    else SubmissionPhase.FAILED_SAFE
+                )
                 item_state = (
                     SubmissionItemState.UNCERTAIN
-                    if uncertain
+                    if manual_review
                     else SubmissionItemState.FAILED
                 )
                 cursor = connection.execute(
                     """UPDATE submission_run_items
-                       SET state=?, update_ack=?, draft_ack=?, finished_at=?,
+                       SET state=?, phase=?, update_ack=?, draft_ack=?, finished_at=?,
                            error_type=?, error_message=?
                        WHERE run_id=? AND task_id=? AND state=?""",
                     (
                         item_state,
+                        failure_phase,
                         update_ack,
                         draft_ack,
                         now,
@@ -300,7 +431,7 @@ class SubmissionRepository:
                     raise SubmissionConflict("Submission item changed before failure")
                 state = (
                     SubmissionState.STOPPED_UNCERTAIN
-                    if uncertain
+                    if manual_review
                     else SubmissionState.STOPPED
                 )
                 connection.execute(
@@ -395,12 +526,28 @@ class SubmissionRepository:
             try:
                 connection.execute("BEGIN IMMEDIATE")
                 rows = connection.execute(
-                    """SELECT run_id, task_id FROM submission_run_items
+                    """SELECT run_id, task_id, phase FROM submission_run_items
                        WHERE state=? ORDER BY run_id, position""",
                     (SubmissionItemState.PROCESSING,),
                 ).fetchall()
                 now = self._clock().isoformat()
-                for run_id, task_id in rows:
+                for run_id, task_id, phase_value in rows:
+                    phase = SubmissionPhase(phase_value)
+                    if phase is SubmissionPhase.SUBMITTING:
+                        target_phase = SubmissionPhase.MANUAL_REVIEW_REQUIRED
+                        item_state = SubmissionItemState.UNCERTAIN
+                        run_state = SubmissionState.STOPPED_UNCERTAIN
+                        message = "Submission result requires remote review after restart"
+                    elif phase is SubmissionPhase.DRAFT_SAVED:
+                        target_phase = SubmissionPhase.DRAFT_SAVED_NOT_SUBMITTED
+                        item_state = SubmissionItemState.FAILED
+                        run_state = SubmissionState.STOPPED
+                        message = "Draft was saved but final submission did not start"
+                    else:
+                        target_phase = SubmissionPhase.FAILED_SAFE
+                        item_state = SubmissionItemState.FAILED
+                        run_state = SubmissionState.STOPPED
+                        message = "Submission stopped before Ozon draft save"
                     connection.execute(
                         """UPDATE repair_tasks
                            SET status=?, last_error_type=?, last_error_message=?,
@@ -408,7 +555,7 @@ class SubmissionRepository:
                         (
                             TaskStatus.SUBMISSION_FAILED,
                             "InterruptedSubmission",
-                            "Submission result is uncertain after application restart",
+                            message,
                             now,
                             task_id,
                             TaskStatus.PROCESSING,
@@ -416,13 +563,14 @@ class SubmissionRepository:
                     )
                     connection.execute(
                         """UPDATE submission_run_items
-                           SET state=?, finished_at=?, error_type=?, error_message=?
+                           SET state=?, phase=?, finished_at=?, error_type=?, error_message=?
                            WHERE run_id=? AND task_id=? AND state=?""",
                         (
-                            SubmissionItemState.UNCERTAIN,
+                            item_state,
+                            target_phase,
                             now,
                             "InterruptedSubmission",
-                            "Submission result is uncertain after application restart",
+                            message,
                             run_id,
                             task_id,
                             SubmissionItemState.PROCESSING,
@@ -433,11 +581,11 @@ class SubmissionRepository:
                            SET state=?, stop_requested=1, updated_at=?, completed_at=?,
                                last_error_type=?, last_error_message=? WHERE id=?""",
                         (
-                            SubmissionState.STOPPED_UNCERTAIN,
+                            run_state,
                             now,
                             now,
                             "InterruptedSubmission",
-                            "Submission result is uncertain after application restart",
+                            message,
                             run_id,
                         ),
                     )
@@ -453,7 +601,8 @@ class SubmissionRepository:
             rows = connection.execute(
                 """SELECT task_id, position, item_id, offer_id, original_name, proposed_name,
                           state, update_ack, draft_ack, started_at, finished_at,
-                          error_type, error_message
+                          error_type, error_message, phase, draft_saved_at,
+                          submission_started_at, evidence_json
                    FROM submission_run_items WHERE run_id=? ORDER BY position""",
                 (run_id,),
             ).fetchall()
@@ -634,7 +783,8 @@ class SubmissionRepository:
         row = connection.execute(
             """SELECT task_id, position, item_id, offer_id, original_name, proposed_name,
                       state, update_ack, draft_ack, started_at, finished_at,
-                      error_type, error_message
+                      error_type, error_message, phase, draft_saved_at,
+                      submission_started_at, evidence_json
                FROM submission_run_items WHERE run_id=? AND task_id=?""",
             (run_id, task_id),
         ).fetchone()
@@ -659,6 +809,10 @@ class SubmissionRepository:
             finished_at=cls._optional_datetime(row[10]),
             error_type=row[11],
             error_message=row[12],
+            phase=SubmissionPhase(row[13]),
+            draft_saved_at=cls._optional_datetime(row[14]),
+            submission_started_at=cls._optional_datetime(row[15]),
+            evidence=json.loads(row[16]),
         )
 
     @staticmethod

@@ -278,3 +278,34 @@ def migrate(connection: sqlite3.Connection) -> None:
             raise
         finally:
             connection.execute("PRAGMA foreign_keys=ON")
+        version = 4
+    if version < 5:
+        try:
+            connection.executescript(
+                """
+                BEGIN;
+                ALTER TABLE submission_run_items ADD COLUMN phase TEXT NOT NULL
+                    DEFAULT 'pending' CHECK(phase IN (
+                        'pending', 'preflight', 'draft_saved', 'submitting',
+                        'submitted', 'failed_safe', 'draft_saved_not_submitted',
+                        'manual_review_required'
+                    ));
+                ALTER TABLE submission_run_items ADD COLUMN draft_saved_at TEXT;
+                ALTER TABLE submission_run_items
+                    ADD COLUMN submission_started_at TEXT;
+                ALTER TABLE submission_run_items ADD COLUMN evidence_json TEXT
+                    NOT NULL DEFAULT '{}';
+                UPDATE submission_run_items
+                   SET phase = CASE state
+                       WHEN 'pending' THEN 'pending'
+                       WHEN 'submitted' THEN 'submitted'
+                       WHEN 'failed' THEN 'failed_safe'
+                       ELSE 'manual_review_required'
+                   END;
+                PRAGMA user_version=5;
+                COMMIT;
+                """
+            )
+        except Exception:
+            connection.rollback()
+            raise

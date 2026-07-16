@@ -11,7 +11,11 @@ from ozon_repair.repositories.submissions import (
     SubmissionConflict,
     SubmissionRepository,
 )
-from ozon_repair.submissions.models import SubmissionItemState, SubmissionState
+from ozon_repair.submissions.models import (
+    SubmissionItemState,
+    SubmissionPhase,
+    SubmissionState,
+)
 
 
 @dataclass(frozen=True)
@@ -119,6 +123,7 @@ def test_claim_canary_is_atomic_and_increments_attempts(tmp_path) -> None:  # ty
 
     assert item.position == 1
     assert item.state is SubmissionItemState.PROCESSING
+    assert item.phase is SubmissionPhase.PREFLIGHT
     with pytest.raises(SubmissionConflict):
         repository.claim_canary(run.id)
     with closing(database.factory()) as connection:  # type: ignore[operator]
@@ -144,6 +149,47 @@ def test_submitted_canary_pauses_and_confirmation_allows_next(tmp_path) -> None:
     assert running.state is SubmissionState.RUNNING
     assert running.confirmed_by == "马允杰"
     assert second is not None and second.position == 2
+
+
+def test_repository_checkpoints_draft_and_submission_start(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    item = repository.claim_canary(run.id)
+
+    repository.record_draft_saved(
+        run.id,
+        item.task_id,
+        {"endpoint": "/api/draft_storage/update", "status": 200},
+    )
+    draft = repository.get(run.id).items[0]
+    assert draft.phase is SubmissionPhase.DRAFT_SAVED
+    assert draft.draft_saved_at is not None
+    assert draft.evidence["draft"]["status"] == 200
+
+    repository.record_submission_started(
+        run.id,
+        item.task_id,
+        {"item_id": item.item_id, "changed_paths": ["name"]},
+    )
+    submitting = repository.get(run.id).items[0]
+    assert submitting.phase is SubmissionPhase.SUBMITTING
+    assert submitting.submission_started_at is not None
+    assert submitting.evidence["submission"]["item_id"] == item.item_id
+
+
+def test_repository_rejects_sensitive_evidence(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    item = repository.claim_canary(run.id)
+
+    with pytest.raises(ValueError, match="sensitive"):
+        repository.record_draft_saved(
+            run.id,
+            item.task_id,
+            {"cookie": "secret"},
+        )
 
 
 def test_failure_stops_run_and_prevents_new_claim(tmp_path) -> None:  # type: ignore[no-untyped-def]
@@ -214,7 +260,7 @@ def test_stop_request_prevents_claiming_another_item(tmp_path) -> None:  # type:
         repository.claim_next(run.id)
 
 
-def test_recover_interrupted_marks_processing_item_uncertain(tmp_path) -> None:  # type: ignore[no-untyped-def]
+def test_recover_interrupted_preflight_fails_safe(tmp_path) -> None:  # type: ignore[no-untyped-def]
     database = _approved_review_database(tmp_path)
     repository = SubmissionRepository(database.factory)
     run = repository.create(ScanTarget(1, 1), database.batch_id)
@@ -224,10 +270,53 @@ def test_recover_interrupted_marks_processing_item_uncertain(tmp_path) -> None: 
 
     assert recovered == 1
     detail = repository.get(run.id)
-    assert detail.run.state is SubmissionState.STOPPED_UNCERTAIN
-    assert detail.items[0].state is SubmissionItemState.UNCERTAIN
+    assert detail.run.state is SubmissionState.STOPPED
+    assert detail.items[0].state is SubmissionItemState.FAILED
+    assert detail.items[0].phase is SubmissionPhase.FAILED_SAFE
     with closing(database.factory()) as connection:  # type: ignore[operator]
         status = connection.execute(
             "SELECT status FROM repair_tasks WHERE id=?", (canary.task_id,)
         ).fetchone()[0]
     assert status == TaskStatus.SUBMISSION_FAILED
+
+
+@pytest.mark.parametrize(
+    ("phase", "expected_phase", "expected_state", "expected_run"),
+    [
+        (
+            "draft_saved",
+            SubmissionPhase.DRAFT_SAVED_NOT_SUBMITTED,
+            SubmissionItemState.FAILED,
+            SubmissionState.STOPPED,
+        ),
+        (
+            "submitting",
+            SubmissionPhase.MANUAL_REVIEW_REQUIRED,
+            SubmissionItemState.UNCERTAIN,
+            SubmissionState.STOPPED_UNCERTAIN,
+        ),
+    ],
+)
+def test_recover_interrupted_uses_durable_phase(
+    tmp_path,
+    phase: str,
+    expected_phase: SubmissionPhase,
+    expected_state: SubmissionItemState,
+    expected_run: SubmissionState,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    item = repository.claim_canary(run.id)
+    with closing(database.factory()) as connection, connection:  # type: ignore[operator]
+        connection.execute(
+            "UPDATE submission_run_items SET phase=? WHERE run_id=? AND task_id=?",
+            (phase, run.id, item.task_id),
+        )
+
+    assert repository.recover_interrupted() == 1
+
+    detail = repository.get(run.id)
+    assert detail.run.state is expected_run
+    assert detail.items[0].state is expected_state
+    assert detail.items[0].phase is expected_phase
