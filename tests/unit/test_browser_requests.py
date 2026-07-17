@@ -244,6 +244,72 @@ async def test_capture_fulfills_page_write_without_network() -> None:
 
 
 @pytest.mark.asyncio
+async def test_capture_suppresses_exact_ozon_telemetry_then_captures_seller_write(
+) -> None:
+    page = FakePage()
+    transport = BrowserRequestTransport(page)
+
+    async with transport.capture_templates(item_id="5481494754") as captured:
+        telemetry = await page.emit_post(
+            "https://xapi.ozon.ru/api/logs-gateway/input",
+            {"events": [{"name": "submit"}]},
+        )
+        seller = await page.emit_post(
+            BrowserRequestTransport.UPDATE_PATH,
+            {"item_id": "5481494754", "name": "Пеналы"},
+        )
+
+    assert telemetry.fulfilled == {"status": 204}
+    assert telemetry.continued is False
+    assert seller.fulfilled == {
+        "status": 200,
+        "json": [{"item_id": "5481494754"}],
+    }
+    assert captured.paths == (BrowserRequestTransport.UPDATE_PATH,)
+    assert page.remote_write_calls == []
+    assert page.request.fetch_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "url", "message"),
+    [
+        (
+            "POST",
+            "https://xapi.ozon.ru/api/logs-gateway/other",
+            "logs-gateway/other",
+        ),
+        (
+            "POST",
+            "https://evil.example/api/logs-gateway/input",
+            "evil.example",
+        ),
+        (
+            "PUT",
+            "https://xapi.ozon.ru/api/logs-gateway/input",
+            "PUT",
+        ),
+    ],
+)
+async def test_capture_keeps_near_match_telemetry_writes_fail_closed(
+    method: str,
+    url: str,
+    message: str,
+) -> None:
+    page = FakePage()
+    transport = BrowserRequestTransport(page)
+
+    with pytest.raises(UnexpectedWriteRequest, match=message):
+        async with transport.capture_templates(item_id="5481494754"):
+            route = await page.emit_request(method, url, {"event": "submit"})
+
+    assert route.fulfilled == {"status": 409, "json": {"error": "blocked"}}
+    assert route.continued is False
+    assert page.remote_write_calls == []
+    assert page.request.fetch_calls == []
+
+
+@pytest.mark.asyncio
 async def test_capture_rejects_unknown_seller_write() -> None:
     page = FakePage()
     transport = BrowserRequestTransport(page)

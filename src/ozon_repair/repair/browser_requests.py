@@ -125,6 +125,8 @@ class BrowserRequestTransport:
     ALLOWED_PATHS = (DRAFT_PATH, UPDATE_PATH, COMPLETE_PATH)
     _ROUTE_PATTERN = "**/*"
     _MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+    _TELEMETRY_ORIGIN = "https://xapi.ozon.ru"
+    _TELEMETRY_PATH = "/api/logs-gateway/input"
     _SAFE_HEADERS = {
         "content-type",
         "x-o3-company-id",
@@ -221,6 +223,13 @@ class BrowserRequestTransport:
             parsed_url = urlsplit(request_url)
             origin = self._origin(parsed_url)
             path = parsed_url.path
+            if (
+                method == "POST"
+                and origin == self._TELEMETRY_ORIGIN
+                and path == self._TELEMETRY_PATH
+            ):
+                await route.fulfill(status=204)
+                return
             if (
                 origin != self._expected_origin
                 or method != "POST"
