@@ -549,9 +549,12 @@ class SubmissionRepository:
         task_status: TaskStatus = TaskStatus.SUBMISSION_FAILED,
         update_ack: bool | None = None,
         draft_ack: bool | None = None,
+        evidence: dict[str, object] | None = None,
     ) -> SubmissionRun:
         if task_status not in {TaskStatus.PAGE_CHANGED, TaskStatus.SUBMISSION_FAILED}:
             raise ValueError("unsupported submission failure task status")
+        if evidence is not None:
+            self._validate_evidence(evidence)
         with closing(self._connection_factory()) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
@@ -565,13 +568,18 @@ class SubmissionRepository:
                     error_message=error_message,
                 )
                 current_phase_row = connection.execute(
-                    """SELECT phase FROM submission_run_items
+                    """SELECT phase, evidence_json FROM submission_run_items
                        WHERE run_id=? AND task_id=? AND state=?""",
                     (run_id, task_id, SubmissionItemState.PROCESSING),
                 ).fetchone()
                 if current_phase_row is None:
                     raise SubmissionConflict("Submission item changed before failure")
                 current_phase = SubmissionPhase(current_phase_row[0])
+                merged_evidence = json.loads(current_phase_row[1])
+                if not isinstance(merged_evidence, dict):
+                    raise SubmissionConflict("Submission evidence is invalid")
+                if evidence is not None:
+                    merged_evidence.update(evidence)
                 manual_review = uncertain or current_phase is SubmissionPhase.SUBMITTING
                 failure_phase = (
                     SubmissionPhase.MANUAL_REVIEW_REQUIRED
@@ -588,7 +596,7 @@ class SubmissionRepository:
                 cursor = connection.execute(
                     """UPDATE submission_run_items
                        SET state=?, phase=?, update_ack=?, draft_ack=?, finished_at=?,
-                           error_type=?, error_message=?
+                           error_type=?, error_message=?, evidence_json=?
                        WHERE run_id=? AND task_id=? AND state=?""",
                     (
                         item_state,
@@ -598,6 +606,12 @@ class SubmissionRepository:
                         now,
                         error_type,
                         error_message,
+                        json.dumps(
+                            merged_evidence,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ),
                         run_id,
                         task_id,
                         SubmissionItemState.PROCESSING,

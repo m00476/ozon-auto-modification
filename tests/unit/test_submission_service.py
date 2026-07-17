@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 import pytest
 
 from ozon_repair.domain.models import ScanTarget, TaskStatus
+from ozon_repair.repair.input_evidence import InputStabilityFailed
 from ozon_repair.repair.worker import PageChanged, SubmissionResult
 from ozon_repair.submissions.models import (
     SubmissionItem,
@@ -65,6 +66,7 @@ class FakeSubmissionRepository:
         self.claim_next_calls = 0
         self.submitted: list[int] = []
         self.failures: list[tuple[int, bool, TaskStatus]] = []
+        self.failure_evidence: list[dict[str, object] | None] = []
         self.events: list[tuple[str, int]] = []
         self.diagnostics: list[tuple[int, dict[str, object]]] = []
 
@@ -120,6 +122,7 @@ class FakeSubmissionRepository:
         task_status: TaskStatus = TaskStatus.SUBMISSION_FAILED,
         update_ack: bool | None = None,
         draft_ack: bool | None = None,
+        evidence: dict[str, object] | None = None,
     ) -> SubmissionRun:
         assert run_id == 1
         assert error_type
@@ -127,6 +130,7 @@ class FakeSubmissionRepository:
         if error_type == "IncompleteAcknowledgement":
             assert update_ack is not None
         self.failures.append((task_id, uncertain, task_status))
+        self.failure_evidence.append(evidence)
         self.run = replace(
             self.run,
             state=(
@@ -304,6 +308,32 @@ async def test_preclick_page_change_is_definite_failure() -> None:
 
     assert result.run.state is SubmissionState.STOPPED
     assert repository.failures == [(1, False, TaskStatus.PAGE_CHANGED)]
+    assert repository.failure_evidence == [None]
+
+
+@pytest.mark.asyncio
+async def test_input_stability_failure_persists_redacted_preclick_evidence() -> None:
+    repository = FakeSubmissionRepository()
+    safe_evidence = {
+        "submit_clicked": False,
+        "samples": [{"sha256": "0" * 64, "length": 0}],
+    }
+    worker = FakeWorker(
+        {
+            1: InputStabilityFailed(
+                "edited title did not remain stable before submission",
+                evidence=safe_evidence,
+            )
+        }
+    )
+
+    result = await _service(repository, worker).submit_canary(
+        ScanTarget(1, 1), review_batch_id=1
+    )
+
+    assert result.run.state is SubmissionState.STOPPED
+    assert repository.failures == [(1, False, TaskStatus.PAGE_CHANGED)]
+    assert repository.failure_evidence == [{"preclick_input": safe_evidence}]
 
 
 @pytest.mark.asyncio

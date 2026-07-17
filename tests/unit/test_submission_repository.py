@@ -270,6 +270,73 @@ def test_repository_rejects_sensitive_diagnostic_keys_and_values(
         repository.record_diagnostic_evidence(run.id, item.task_id, evidence)
 
 
+def test_safe_failure_persists_preclick_evidence_atomically(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    item = repository.claim_canary(run.id)
+    safe_evidence = {
+        "submit_clicked": False,
+        "required_consecutive_matches": 5,
+        "samples": [
+            {
+                "stage": "after_clear",
+                "length": 0,
+                "sha256": "0" * 64,
+                "equals_original": False,
+                "equals_candidate": False,
+                "is_empty": True,
+                "sample_index": 0,
+                "consecutive_matches": 0,
+            }
+        ],
+    }
+
+    repository.record_failure(
+        run.id,
+        item.task_id,
+        uncertain=False,
+        error_type="InputStabilityFailed",
+        error_message="edited title did not remain stable before submission",
+        task_status=TaskStatus.PAGE_CHANGED,
+        evidence={"preclick_input": safe_evidence},
+    )
+
+    failed = repository.get(run.id).items[0]
+    assert failed.state is SubmissionItemState.FAILED
+    assert failed.phase is SubmissionPhase.FAILED_SAFE
+    assert failed.submission_started_at is None
+    assert failed.evidence["preclick_input"] == safe_evidence
+
+
+def test_sensitive_safe_failure_evidence_rolls_back_every_change(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    item = repository.claim_canary(run.id)
+
+    with pytest.raises(ValueError, match="sensitive"):
+        repository.record_failure(
+            run.id,
+            item.task_id,
+            uncertain=False,
+            error_type="InputStabilityFailed",
+            error_message="title unstable",
+            task_status=TaskStatus.PAGE_CHANGED,
+            evidence={"preclick_input": {"authorization": "secret"}},
+        )
+
+    current = repository.get(run.id).items[0]
+    assert current.state is SubmissionItemState.PROCESSING
+    assert current.phase is SubmissionPhase.PREFLIGHT
+    assert current.evidence == {}
+    with closing(database.factory()) as connection:  # type: ignore[operator]
+        task = connection.execute(
+            "SELECT status, attempts FROM repair_tasks WHERE id=?", (item.task_id,)
+        ).fetchone()
+    assert tuple(task) == (TaskStatus.PROCESSING, 1)
+
+
 def test_rearm_verified_safe_canary_restores_only_failed_first_task(tmp_path) -> None:  # type: ignore[no-untyped-def]
     database = _approved_review_database(tmp_path)
     repository = SubmissionRepository(database.factory)

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from ozon_repair.domain.models import ScanTarget, TaskStatus
+from ozon_repair.repair.input_evidence import InputStabilityFailed
 from ozon_repair.repair.worker import (
     ConcurrentEdit,
     InvalidTitle,
@@ -114,6 +115,16 @@ class SubmissionService:
                 new_name=item.proposed_name,
                 company_id=company_id,
                 offer_id=item.offer_id,
+            )
+        except InputStabilityFailed as error:
+            self._repository.record_failure(
+                run_id,
+                item.task_id,
+                uncertain=False,
+                error_type=type(error).__name__,
+                error_message=self._redact(str(error)),
+                task_status=TaskStatus.PAGE_CHANGED,
+                evidence={"preclick_input": error.evidence},
             )
         except (ConcurrentEdit, InvalidTitle, PageChanged) as error:
             self._repository.record_failure(
