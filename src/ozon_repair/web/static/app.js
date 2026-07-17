@@ -16,6 +16,10 @@ const submissionItems=document.querySelector('#submission-items');
 const submissionCanary=document.querySelector('[data-submission="canary"]');
 const submissionConfirm=document.querySelector('[data-submission="confirm"]');
 const submissionStop=document.querySelector('[data-submission="stop"]');
+const sellerApiShadowButton=document.querySelector('[data-seller-api-shadow="scan"]');
+const sellerApiShadowStatus=document.querySelector('#seller-api-shadow-status');
+const sellerApiShadowSummary=document.querySelector('#seller-api-shadow-summary');
+const sellerApiShadowErrors=document.querySelector('#seller-api-shadow-errors');
 let candidateGeneration=0;
 let candidateRequestsInFlight=0;
 let shopGeneration=0;
@@ -63,6 +67,50 @@ function emptyState(container,message){
   empty.className='empty-state';
   empty.textContent=message;
   container.replaceChildren(empty);
+}
+
+function clearSellerApiShadow(message='账号或店铺已切换，请重新执行官方 API 影子扫描。'){
+  sellerApiShadowStatus.textContent=message;
+  emptyState(sellerApiShadowSummary,'尚无官方 API 影子扫描结果。');
+  emptyState(sellerApiShadowErrors,'尚无规范化错误证据。');
+}
+
+function renderSellerApiShadow(detail){
+  const run=detail?.run||{};
+  const errors=Array.isArray(detail?.errors)?detail.errors:[];
+  sellerApiShadowStatus.textContent='官方 API 影子运行 '
+    +String(run.id??'—')+'：'+String(run.state??'未知');
+  const metrics=document.createElement('dl');
+  metrics.className='shadow-metrics';
+  [
+    ['列表商品',run.list_item_count],
+    ['详情商品',run.info_item_count],
+    ['明确错误商品',run.explicit_error_item_count],
+    ['状态兜底商品',run.status_fallback_item_count],
+    ['明确错误对象',run.total_error_count],
+    ['仍有下一页',run.has_next_page?'是':'否'],
+  ].forEach(([label,value])=>{
+    const item=document.createElement('div');
+    const term=document.createElement('dt');
+    const description=document.createElement('dd');
+    term.textContent=String(label);
+    description.textContent=value===null||value===undefined?'—':String(value);
+    item.append(term,description);
+    metrics.append(item);
+  });
+  sellerApiShadowSummary.replaceChildren(metrics);
+  if(!errors.length){
+    emptyState(sellerApiShadowErrors,'本次扫描没有规范化错误证据。');
+    return;
+  }
+  sellerApiShadowErrors.replaceChildren(table([
+    {key:'product_id',label:'商品 ID'},
+    {key:'source',label:'证据来源'},
+    {key:'code',label:'错误代码'},
+    {key:'field',label:'字段'},
+    {key:'message',label:'错误信息'},
+    {key:'status',label:'状态'},
+  ],errors,'source'));
 }
 
 function clearCandidatePreview(message='候选预览已清除，请重新生成。'){
@@ -345,17 +393,44 @@ async function loadAccounts(){
 }
 
 accountSelect.onchange=()=>{
+  clearSellerApiShadow();
   invalidateCandidatePreview('账号已切换，候选预览已清除。');
   invalidateReview('账号已切换，抽样审核已清除。');
   clearSubmissionState('账号已切换，提交状态已清除。');
   loadShops();
 };
 shopSelect.onchange=()=>{
+  clearSellerApiShadow();
   invalidateCandidatePreview('店铺已切换，候选预览已清除。');
   invalidateReview('店铺已切换，抽样审核已清除。');
   clearSubmissionState('店铺已切换，提交状态已清除。');
 };
 loadAccounts();
+
+sellerApiShadowButton.onclick=async()=>{
+  const target=selectedTarget();
+  if(!target)return;
+  if(!window.confirm(
+    '该操作只读取官方 Ozon Seller API，最多 100 个商品，不会修改或提交商品。确认继续？'
+  ))return;
+  sellerApiShadowButton.disabled=true;
+  sellerApiShadowStatus.textContent='正在读取官方 Seller API，只读且不会提交商品…';
+  emptyState(sellerApiShadowSummary,'正在等待扫描摘要。');
+  emptyState(sellerApiShadowErrors,'正在等待规范化错误证据。');
+  try{
+    const detail=await api('/api/seller-api-shadow-scans','POST',{
+      account_id:target.accountId,
+      shop_id:target.shopId,
+      limit:100,
+      confirmed:true,
+    });
+    renderSellerApiShadow(detail);
+  }catch{
+    clearSellerApiShadow('官方 API 影子扫描失败；未修改或提交 Ozon 商品。');
+  }finally{
+    sellerApiShadowButton.disabled=false;
+  }
+};
 
 try{reviewerName.value=localStorage.getItem(reviewerStorageKey)||''}catch{}
 reviewerName.addEventListener('input',()=>{

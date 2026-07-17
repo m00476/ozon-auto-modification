@@ -65,6 +65,19 @@ def test_dashboard_exposes_candidate_generation_and_read_only_preview(tmp_path) 
     assert all("批准" not in text and "提交" not in text for text in candidate_controls)
 
 
+def test_dashboard_exposes_separate_official_api_shadow_scan(tmp_path) -> None:
+    response = TestClient(create_app(AppSettings(data_dir=tmp_path))).get("/")
+
+    assert response.status_code == 200
+    assert 'data-seller-api-shadow="scan"' in response.text
+    assert "官方 API 影子扫描（只读，最多 100 个）" in response.text
+    assert "不会修改或提交 Ozon" in response.text
+    assert "不会生成候选标题" in response.text
+    assert 'id="seller-api-shadow-status"' in response.text
+    assert 'id="seller-api-shadow-summary"' in response.text
+    assert 'id="seller-api-shadow-errors"' in response.text
+
+
 def test_candidate_preview_script_uses_explicit_target_and_safe_dom_rendering() -> None:
     script = (
         Path(__file__).parents[2]

@@ -50,6 +50,22 @@
       </div>
     </section>
 
+    <section class="seller-api-shadow" aria-labelledby="seller-api-shadow-title">
+      <div class="section-heading">
+        <h2 id="seller-api-shadow-title">官方 Seller API 影子扫描</h2>
+        <strong class="readonly-strip" role="status">只读隔离区</strong>
+      </div>
+      <p class="review-help">最多读取 100 个错误商品，仅保存到独立影子表；不会修改或提交 Ozon，也不会生成候选标题。</p>
+      <button type="button" data-seller-api-shadow="scan">官方 API 影子扫描（只读，最多 100 个）</button>
+      <p id="seller-api-shadow-status" class="shadow-status" aria-live="polite">请选择账号和店铺后开始只读扫描。</p>
+      <div id="seller-api-shadow-summary" class="shadow-summary" aria-live="polite">
+        <p class="empty-state">尚无官方 API 影子扫描结果。</p>
+      </div>
+      <div id="seller-api-shadow-errors" class="preview-region" aria-live="polite">
+        <p class="empty-state">尚无规范化错误证据。</p>
+      </div>
+    </section>
+
     <section class="candidate-preview" aria-labelledby="candidate-preview-title">
       <div class="section-heading">
         <h2 id="candidate-preview-title">候选标题预览</h2>
