@@ -10,11 +10,12 @@ from urllib.parse import urlsplit
 import pytest
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from playwright.async_api import async_playwright
 
 from ozon_repair.repair.browser_requests import (
     BrowserRequestTransport,
+    CapturedBrowserRequest,
     CapturedTemplates,
     ResponseContractMismatch,
 )
@@ -73,6 +74,7 @@ def local_edit_server(
     emit_tail_unknown_write: bool = False,
     update_response_delay: float = 0.0,
     complete_response_delay: float = 0.0,
+    redirect_update_status: int | None = None,
 ) -> Iterator[tuple[str, dict[str, object]]]:
     app = FastAPI()
     state: dict[str, object] = {
@@ -81,6 +83,8 @@ def local_edit_server(
         "update_payload": None,
         "complete_calls": 0,
         "unknown_calls": 0,
+        "trap_calls": 0,
+        "received_cookie": None,
         "server_writes": [],
         "tail_waiting": threading.Event(),
         "tail_release": threading.Event(),
@@ -159,6 +163,7 @@ def local_edit_server(
     @app.post("/api/draft_storage/update")
     async def draft_update(request: Request) -> dict[str, object]:
         payload = await request.json()
+        state["received_cookie"] = request.cookies.get("ozon-session")
         state["draft_payload"] = payload
         state["draft_title"] = payload["name"]
         state["server_writes"].append(  # type: ignore[union-attr]
@@ -166,15 +171,25 @@ def local_edit_server(
         )
         return {}
 
-    @app.post("/api/v1/item/update")
-    async def update(request: Request) -> list[dict[str, str]]:
+    @app.post("/api/v1/item/update", response_model=None)
+    async def update(request: Request) -> object:
         if update_response_delay:
             await asyncio.sleep(update_response_delay)
         payload = await request.json()
         state["update_payload"] = payload
         state["draft_title"] = payload["name"]
         state["server_writes"].append("/api/v1/item/update")  # type: ignore[union-attr]
+        if redirect_update_status is not None:
+            return RedirectResponse(
+                "/api/redirect-trap",
+                status_code=redirect_update_status,
+            )
         return [{"item_id": update_ack_item_id}]
+
+    @app.post("/api/redirect-trap")
+    async def redirect_trap() -> dict[str, object]:
+        state["trap_calls"] = int(state["trap_calls"]) + 1
+        return {}
 
     @app.post("/api/unknown/write")
     async def unknown_write() -> dict[str, object]:
@@ -470,4 +485,120 @@ async def test_wrong_update_ack_never_completes_submission() -> None:
                 "/api/v1/item/update",
             ]
             assert state["complete_calls"] == 0
+        await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_context_cookie_replay_bypasses_persistent_page_guard() -> None:
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        context = await browser.new_context()
+        with local_edit_server() as (base_url, state):
+            await context.add_cookies(
+                [
+                    {
+                        "name": "ozon-session",
+                        "value": "cookie-from-browser-context",
+                        "url": base_url,
+                    }
+                ]
+            )
+            page = await context.new_page()
+            await page.goto(f"{base_url}/app/products/item-1/edit/general-info")
+            transport = BrowserRequestTransport(
+                page,
+                expected_origin=base_url,
+                capture_quiet_interval=0.01,
+            )
+            async with transport.capture_templates(item_id="item-1"):
+                pass
+
+            blocked_status = await page.evaluate(
+                """async () => {
+                  const response = await fetch('/api/unknown/write', {
+                    method: 'POST',
+                    headers: {'content-type': 'application/json'},
+                    body: JSON.stringify({item_id: 'item-1'}),
+                  });
+                  return response.status;
+                }"""
+            )
+            response = await transport.replay_draft(
+                CapturedBrowserRequest(
+                    path=BrowserRequestTransport.DRAFT_PATH,
+                    method="POST",
+                    headers={
+                        "content-type": "application/json",
+                        "x-o3-company-id": "company-1",
+                    },
+                    payload={"name": "Новый заголовок"},
+                ),
+                company_id="company-1",
+            )
+            blocked_again_status = await page.evaluate(
+                """async () => {
+                  const response = await fetch('/api/unknown/write', {
+                    method: 'POST',
+                    headers: {'content-type': 'application/json'},
+                    body: JSON.stringify({item_id: 'item-1'}),
+                  });
+                  return response.status;
+                }"""
+            )
+
+            assert response.ok is True
+            assert blocked_status == 409
+            assert blocked_again_status == 409
+            assert state["received_cookie"] == "cookie-from-browser-context"
+            assert state["unknown_calls"] == 0
+            assert state["server_writes"] == [BrowserRequestTransport.DRAFT_PATH]
+        await context.close()
+        await browser.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redirect_status", [307, 308])
+async def test_context_replay_never_follows_approved_endpoint_redirect(
+    redirect_status: int,
+) -> None:
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page()
+        with local_edit_server(
+            redirect_update_status=redirect_status,
+        ) as (base_url, state):
+            await page.goto(f"{base_url}/app/products/item-1/edit/general-info")
+            transport = BrowserRequestTransport(
+                page,
+                expected_origin=base_url,
+                capture_quiet_interval=0.01,
+            )
+            async with transport.capture_templates(item_id="item-1"):
+                pass
+            headers = {
+                "content-type": "application/json",
+                "x-o3-company-id": "company-1",
+            }
+
+            with pytest.raises(ResponseContractMismatch):
+                await transport.replay_final(
+                    CapturedBrowserRequest(
+                        path=BrowserRequestTransport.UPDATE_PATH,
+                        method="POST",
+                        headers=headers,
+                        payload={"item_id": "item-1", "name": "Новый заголовок"},
+                    ),
+                    CapturedBrowserRequest(
+                        path=BrowserRequestTransport.COMPLETE_PATH,
+                        method="POST",
+                        headers=headers,
+                        payload={"guid": "draft-1"},
+                    ),
+                    item_id="item-1",
+                    company_id="company-1",
+                )
+
+            assert state["trap_calls"] == 0
+            assert state["complete_calls"] == 0
+            assert state["server_writes"] == [BrowserRequestTransport.UPDATE_PATH]
         await browser.close()

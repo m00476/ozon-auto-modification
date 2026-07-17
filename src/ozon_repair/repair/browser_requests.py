@@ -1,6 +1,7 @@
 """Capture Ozon write templates safely and replay them inside the browser."""
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -14,10 +15,6 @@ class UnexpectedWriteRequest(RuntimeError):
 
 class CaptureDrainTimeout(UnexpectedWriteRequest):
     """Mutating browser activity did not become quiet before the safety limit."""
-
-
-class CaptureTeardownError(UnexpectedWriteRequest):
-    """The capture route could not be removed through the normal safe path."""
 
 
 class ResponseContractMismatch(RuntimeError):
@@ -112,6 +109,13 @@ class _CaptureActivity:
         self.changed.set()
 
 
+@dataclass
+class _ActiveCapture:
+    item_id: str
+    templates: CapturedTemplates
+    activity: _CaptureActivity
+
+
 class BrowserRequestTransport:
     """Keep page-generated writes blocked until their contracts are verified."""
 
@@ -135,6 +139,7 @@ class BrowserRequestTransport:
         expected_origin: str = "https://seller.ozon.ru",
         capture_quiet_interval: float = 0.5,
         capture_drain_timeout: float = 5.0,
+        api_request: Any | None = None,
     ) -> None:
         if capture_quiet_interval < 0:
             raise ValueError("capture quiet interval cannot be negative")
@@ -144,6 +149,9 @@ class BrowserRequestTransport:
         self._expected_origin = expected_origin.rstrip("/")
         self._capture_quiet_interval = capture_quiet_interval
         self._capture_drain_timeout = capture_drain_timeout
+        self._api_request = api_request if api_request is not None else page.request
+        self._guard_installed = False
+        self._active_capture: _ActiveCapture | None = None
 
     @asynccontextmanager
     async def capture_templates(
@@ -152,108 +160,101 @@ class BrowserRequestTransport:
         captured = CapturedTemplates()
         loop = asyncio.get_running_loop()
         activity = _CaptureActivity(last_activity=loop.time())
-
-        async def handler(route: Any, request: Any) -> None:
-            method = str(request.method).upper()
-            if method not in self._MUTATING_METHODS:
-                await route.continue_()
-                return
-            activity.request_started(loop.time())
-            try:
-                request_url = str(request.url)
-                parsed_url = urlsplit(request_url)
-                origin = self._origin(parsed_url)
-                path = parsed_url.path
-                if (
-                    origin != self._expected_origin
-                    or method != "POST"
-                    or path not in self.ALLOWED_PATHS
-                ):
-                    captured.error = UnexpectedWriteRequest(
-                        f"unapproved seller write request: {method} {origin}{path}"
-                    )
-                    await route.fulfill(status=409, json={"error": "blocked"})
-                    return
-                try:
-                    payload = request.post_data_json
-                except Exception:
-                    payload = None
-                if not isinstance(payload, dict):
-                    captured.error = UnexpectedWriteRequest(
-                        f"captured {path} payload is not a JSON object"
-                    )
-                    await route.fulfill(status=409, json={"error": "blocked"})
-                    return
-                captured.requests.append(
-                    CapturedBrowserRequest(
-                        path=path,
-                        method=method,
-                        headers=self._safe_headers(dict(request.headers)),
-                        payload=payload,
-                    )
-                )
-                acknowledgement: object = (
-                    [{"item_id": item_id}] if path == self.UPDATE_PATH else {}
-                )
-                await route.fulfill(status=200, json=acknowledgement)
-            finally:
-                activity.request_finished(loop.time())
-
-        await self._page.route(self._ROUTE_PATTERN, handler)
+        active = _ActiveCapture(
+            item_id=item_id,
+            templates=captured,
+            activity=activity,
+        )
+        await self._ensure_guard()
+        if self._active_capture is not None:
+            raise UnexpectedWriteRequest("a template capture is already active")
+        self._active_capture = active
         body_error: Exception | None = None
         try:
-            yield captured
-        except asyncio.CancelledError:
-            await self._retire_page()
-            raise
-        except Exception as error:
-            body_error = error
-        except BaseException:
-            await self._retire_page()
-            raise
+            try:
+                yield captured
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                body_error = error
 
-        activity.body_exited(loop.time())
-        try:
-            await self._drain_capture(activity)
-        except asyncio.CancelledError:
-            await self._retire_page()
-            raise
-        except CaptureDrainTimeout as error:
-            await self._retire_page()
+            activity.body_exited(loop.time())
+            try:
+                await self._drain_capture(activity)
+            except asyncio.CancelledError:
+                raise
+            except CaptureDrainTimeout as error:
+                if captured.error is not None:
+                    raise captured.error from (body_error or error)
+                if body_error is not None:
+                    raise error from body_error
+                raise
             if captured.error is not None:
-                raise captured.error from (body_error or error)
+                if body_error is not None:
+                    raise captured.error from body_error
+                raise captured.error
             if body_error is not None:
-                raise error from body_error
-            raise
+                raise body_error
+        finally:
+            self._active_capture = None
 
-        teardown_error: CaptureTeardownError | None = None
+    async def _ensure_guard(self) -> None:
+        if self._guard_installed:
+            return
+        await self._page.route(self._ROUTE_PATTERN, self._handle_route)
+        self._guard_installed = True
+
+    async def _handle_route(self, route: Any, request: Any) -> None:
+        method = str(request.method).upper()
+        if method not in self._MUTATING_METHODS:
+            await route.continue_()
+            return
+        active = self._active_capture
+        if active is None:
+            await route.fulfill(status=409, json={"error": "blocked"})
+            return
+
+        loop = asyncio.get_running_loop()
+        active.activity.request_started(loop.time())
         try:
-            await self._page.unroute(self._ROUTE_PATTERN, handler)
-        except asyncio.CancelledError as cancellation:
-            await self._await_unroute_cleanup(
-                handler,
-                cancellation=cancellation,
+            request_url = str(request.url)
+            parsed_url = urlsplit(request_url)
+            origin = self._origin(parsed_url)
+            path = parsed_url.path
+            if (
+                origin != self._expected_origin
+                or method != "POST"
+                or path not in self.ALLOWED_PATHS
+            ):
+                active.templates.error = UnexpectedWriteRequest(
+                    f"unapproved seller write request: {method} {origin}{path}"
+                )
+                await route.fulfill(status=409, json={"error": "blocked"})
+                return
+            try:
+                payload = request.post_data_json
+            except Exception:
+                payload = None
+            if not isinstance(payload, dict):
+                active.templates.error = UnexpectedWriteRequest(
+                    f"captured {path} payload is not a JSON object"
+                )
+                await route.fulfill(status=409, json={"error": "blocked"})
+                return
+            active.templates.requests.append(
+                CapturedBrowserRequest(
+                    path=path,
+                    method=method,
+                    headers=self._safe_headers(dict(request.headers)),
+                    payload=payload,
+                )
             )
-            raise AssertionError("cancelled cleanup returned unexpectedly")
-        except Exception as error:
-            recovery_error = await self._await_unroute_cleanup(handler)
-            message = "capture route teardown failed"
-            cause = error
-            if recovery_error is not None:
-                message = "capture route teardown failed and guard was not restored"
-                cause = recovery_error
-            teardown_error = CaptureTeardownError(message)
-            teardown_error.__cause__ = cause
-        if captured.error is not None:
-            if teardown_error is not None:
-                raise captured.error from teardown_error
-            if body_error is not None:
-                raise captured.error from body_error
-            raise captured.error
-        if teardown_error is not None:
-            raise teardown_error
-        if body_error is not None:
-            raise body_error
+            acknowledgement: object = (
+                [{"item_id": active.item_id}] if path == self.UPDATE_PATH else {}
+            )
+            await route.fulfill(status=200, json=acknowledgement)
+        finally:
+            active.activity.request_finished(loop.time())
 
     async def _drain_capture(self, activity: _CaptureActivity) -> None:
         loop = asyncio.get_running_loop()
@@ -290,88 +291,6 @@ class BrowserRequestTransport:
                     raise CaptureDrainTimeout(
                         "mutating browser requests did not drain before timeout"
                     ) from None
-
-    async def _retire_page(self) -> None:
-        try:
-            await asyncio.shield(self._page.close())
-        except Exception:
-            pass
-
-    async def _await_unroute_cleanup(
-        self,
-        handler: Any,
-        *,
-        cancellation: asyncio.CancelledError | None = None,
-    ) -> Exception | None:
-        cleanup_task = asyncio.create_task(
-            self._restore_guard_or_retire(handler)
-        )
-        pending_cancellation = cancellation
-        cleanup_error: Exception | None = None
-        while True:
-            try:
-                cleanup_error = await asyncio.shield(cleanup_task)
-                break
-            except asyncio.CancelledError as error:
-                if cleanup_task.done():
-                    try:
-                        cleanup_error = cleanup_task.result()
-                    except asyncio.CancelledError as cleanup_cancellation:
-                        if pending_cancellation is None:
-                            pending_cancellation = cleanup_cancellation
-                    except Exception as cleanup_failure:
-                        cleanup_error = cleanup_failure
-                    break
-                if pending_cancellation is None:
-                    pending_cancellation = error
-            except Exception as error:
-                cleanup_error = error
-                break
-        if pending_cancellation is not None:
-            raise pending_cancellation
-        return cleanup_error
-
-    async def _restore_guard_or_retire(self, handler: Any) -> Exception | None:
-        guard_restored = False
-        last_error: Exception | None = None
-        try:
-            await self._page.route(self._ROUTE_PATTERN, handler)
-            guard_restored = True
-        except Exception as error:
-            last_error = error
-
-        try:
-            await self._page.close()
-            return None
-        except Exception as error:
-            last_error = error
-
-        if guard_restored:
-            return None
-
-        try:
-            context = self._page.context
-        except Exception as error:
-            last_error = error
-            context = None
-        if context is not None:
-            try:
-                await context.close()
-                return None
-            except Exception as error:
-                last_error = error
-            try:
-                browser = context.browser
-            except Exception as error:
-                last_error = error
-                browser = None
-            if browser is not None:
-                try:
-                    await browser.close()
-                    return None
-                except Exception as error:
-                    last_error = error
-        return last_error
 
     def validate_for_replay(
         self,
@@ -447,27 +366,28 @@ class BrowserRequestTransport:
             raise UnexpectedWriteRequest("captured request contains forbidden headers")
 
     async def _fetch(self, request: CapturedBrowserRequest) -> BrowserResponse:
-        result = await self._page.evaluate(
-            """async ({path, method, headers, payload}) => {
-              const response = await fetch(path, {
-                method,
-                credentials: 'same-origin',
-                headers,
-                body: JSON.stringify(payload),
-              });
-              const text = await response.text();
-              let body = null;
-              try { body = text ? JSON.parse(text) : null; } catch (_) {}
-              return {ok: response.ok, status: response.status, body};
-            }""",
-            {
-                "path": request.path,
-                "method": request.method,
-                "headers": request.headers,
-                "payload": request.payload,
-            },
+        response = await self._api_request.fetch(
+            f"{self._expected_origin}{request.path}",
+            method=request.method,
+            headers=self._safe_headers(request.headers),
+            data=request.payload,
+            fail_on_status_code=False,
+            max_redirects=0,
+            max_retries=0,
         )
-        return BrowserResponse.from_mapping(result)
+        try:
+            text = await response.text()
+            try:
+                body = json.loads(text) if text else None
+            except (json.JSONDecodeError, TypeError):
+                body = None
+            ok = response.ok
+            status = response.status
+            if not isinstance(ok, bool) or not isinstance(status, int):
+                raise ResponseContractMismatch("browser response metadata is invalid")
+            return BrowserResponse(ok=ok, status=status, body=body)
+        finally:
+            await response.dispose()
 
     @classmethod
     def _safe_headers(cls, headers: dict[str, str]) -> dict[str, str]:
