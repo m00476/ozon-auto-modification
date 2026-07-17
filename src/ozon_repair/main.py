@@ -34,6 +34,10 @@ from ozon_repair.ozon.transport import RateLimited, ServerUnavailable
 from ozon_repair.repositories.accounts import AccountRepository
 from ozon_repair.repositories.candidates import CandidateRepository
 from ozon_repair.repositories.reviews import CandidateReviewRepository
+from ozon_repair.repositories.seller_api_shadow import (
+    SellerApiShadowConflict,
+    SellerApiShadowRepository,
+)
 from ozon_repair.repositories.submissions import SubmissionConflict, SubmissionRepository
 from ozon_repair.repositories.translations import VocabularyConflict
 from ozon_repair.reviews.service import (
@@ -41,6 +45,15 @@ from ozon_repair.reviews.service import (
     CandidateReviewService,
 )
 from ozon_repair.security.redaction import RedactingFilter, Redactor
+from ozon_repair.security.secrets import KeyringSecretStore
+from ozon_repair.seller_api.client import SellerApiClient
+from ozon_repair.seller_api.credentials import SellerApiCredentialResolver
+from ozon_repair.seller_api.scanner import OfficialProductScanner
+from ozon_repair.seller_api.service import (
+    SellerApiShadowFailed,
+    SellerApiShadowRejected,
+    SellerApiShadowScanService,
+)
 from ozon_repair.submissions.models import SubmissionRunDetail
 from ozon_repair.web.services import (
     AccountService,
@@ -108,6 +121,13 @@ class SubmissionConfirmationRequest(BaseModel):
     confirmed: Literal[True]
 
 
+class SellerApiShadowRequest(BaseModel):
+    account_id: int = Field(ge=1)
+    shop_id: int = Field(ge=1)
+    limit: int = Field(ge=1, le=100)
+    confirmed: Literal[True]
+
+
 @dataclass(frozen=True)
 class AppDependencies:
     accounts: AccountService | None = None
@@ -118,14 +138,22 @@ class AppDependencies:
     candidates: CandidateService | None = None
     reviews: ReviewService | None = None
     submissions: SubmissionControlService | None = None
+    seller_api_shadow: SellerApiShadowScanService | object | None = None
 
 
 def build_production_dependencies(settings: AppSettings) -> AppDependencies:
     factory = create_connection_factory(settings.data_dir / "repair.sqlite3")
     with closing(factory()) as connection, connection:
         migrate(connection)
-    accounts = LocalAccountService(AccountRepository(factory))
     account_repository = AccountRepository(factory)
+    accounts = LocalAccountService(account_repository)
+    seller_api_shadow = SellerApiShadowScanService(
+        accounts=account_repository,
+        repository=SellerApiShadowRepository(factory),
+        credentials=SellerApiCredentialResolver(KeyringSecretStore()),
+        client_factory=SellerApiClient,
+        scanner_factory=OfficialProductScanner,
+    )
     return AppDependencies(
         accounts=accounts,
         login=LocalLoginService(account_repository),
@@ -133,6 +161,7 @@ def build_production_dependencies(settings: AppSettings) -> AppDependencies:
         query=LocalQueryService(factory, settings.schedule_time),
         candidates=CandidateGenerationService(CandidateRepository(factory)),
         reviews=CandidateReviewService(CandidateReviewRepository(factory)),
+        seller_api_shadow=seller_api_shadow,
         submissions=(
             LocalSubmissionService(
                 repository=SubmissionRepository(factory),
@@ -162,6 +191,9 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             candidates=dependencies.candidates or production.candidates,
             reviews=dependencies.reviews or production.reviews,
             submissions=dependencies.submissions or production.submissions,
+            seller_api_shadow=(
+                dependencies.seller_api_shadow or production.seller_api_shadow
+            ),
         )
     redactor = Redactor(dependencies.known_secrets)
     logger = logging.getLogger("ozon_repair.web")
@@ -277,9 +309,16 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     @app.exception_handler(CandidateReviewConflict)
     @app.exception_handler(SubmissionConflict)
     @app.exception_handler(VocabularyConflict)
+    @app.exception_handler(SellerApiShadowRejected)
+    @app.exception_handler(SellerApiShadowConflict)
     async def safe_runtime_error(_: Request, exc: Exception):
         logger.error("runtime error: %s", exc)
         return JSONResponse({"error": redactor.redact(str(exc))}, status_code=409)
+
+    @app.exception_handler(SellerApiShadowFailed)
+    async def safe_seller_api_error(_: Request, exc: SellerApiShadowFailed):
+        logger.error("Seller API shadow scan failed: %s", exc)
+        return JSONResponse({"error": redactor.redact(str(exc))}, status_code=502)
 
     @app.exception_handler(RateLimited)
     async def safe_rate_limit_error(_: Request, exc: RateLimited):
@@ -337,6 +376,16 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         if action == "reverify":
             return await dependencies.login.reverify(account_id)  # type: ignore[union-attr]
         raise HTTPException(404, "unknown login action")
+
+    @app.post("/api/seller-api-shadow-scans")
+    async def seller_api_shadow_scan(payload: SellerApiShadowRequest):
+        return await dependencies.seller_api_shadow.scan(  # type: ignore[union-attr]
+            ScanTarget(payload.account_id, payload.shop_id), limit=payload.limit
+        )
+
+    @app.get("/api/seller-api-shadow-scans/{run_id}")
+    async def seller_api_shadow_detail(run_id: int = ApiPath(ge=1)):
+        return dependencies.seller_api_shadow.get(run_id)  # type: ignore[union-attr]
 
     @app.post("/api/control/candidates")
     async def generate_candidates(
