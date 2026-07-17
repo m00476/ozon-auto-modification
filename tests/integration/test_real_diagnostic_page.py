@@ -11,6 +11,7 @@ from fastapi.responses import HTMLResponse
 from playwright.async_api import async_playwright
 
 from ozon_repair.repair.contract_observer import RealContractObserver
+from ozon_repair.repair.input_evidence import InputStabilityFailed
 from ozon_repair.repair.real_diagnostic import (
     RealSubmissionOutcomeUnknown,
     RealTitleSubmitter,
@@ -27,7 +28,11 @@ NEW_TITLE = "Пеналы"
 
 
 @contextmanager
-def diagnostic_page_server(*, persist_update: bool = True) -> Iterator[tuple[str, dict]]:
+def diagnostic_page_server(
+    *,
+    persist_update: bool = True,
+    rewrite_title_after_input: bool = False,
+) -> Iterator[tuple[str, dict]]:
     app = FastAPI()
     state: dict[str, object] = {
         "title": OLD_TITLE,
@@ -66,9 +71,15 @@ def diagnostic_page_server(*, persist_update: bool = True) -> Iterator[tuple[str
             window.categoryInteractions = 0;
             window.submitClicks = 0;
             const category = document.getElementById('category');
+            const nameInput = document.getElementById('name');
             setTimeout(() => category.value = '文具 > 笔盒 > 铅笔盒', 200);
             category.addEventListener('focus', () => window.categoryInteractions += 1);
             category.addEventListener('click', () => window.categoryInteractions += 1);
+            if ({str(rewrite_title_after_input).lower()}) {{
+              nameInput.addEventListener('input', () => {{
+                setTimeout(() => nameInput.value = '{OLD_TITLE}', 0);
+              }});
+            }}
             document.getElementById('submit').addEventListener('click', async () => {{
               window.submitClicks += 1;
               const title = document.getElementById('name').value;
@@ -185,6 +196,42 @@ async def test_real_page_edits_title_once_and_observes_redacted_contract() -> No
             assert request_paths == [path for path, _ in state["writes"]]
             SubmissionRepository._validate_evidence(evidence[0])
             assert "authorization" not in str(evidence[0]).casefold()
+        await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_unstable_real_input_never_clicks_or_posts() -> None:
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        context = await browser.new_context()
+        page = await context.new_page()
+        with diagnostic_page_server(rewrite_title_after_input=True) as (
+            base_url,
+            state,
+        ):
+            submitter = RealTitleSubmitter(
+                page=page,
+                verify_company=verify_company,
+                observer_factory=lambda observed_page: RealContractObserver(
+                    observed_page, expected_origin=base_url
+                ),
+                seller_base_url=base_url,
+                result_wait_ms=0,
+            )
+
+            with pytest.raises(InputStabilityFailed) as raised:
+                await submitter.run(
+                    item_id=ITEM_ID,
+                    offer_id=OFFER_ID,
+                    expected_old_name=OLD_TITLE,
+                    new_name=NEW_TITLE,
+                    company_id="3510821",
+                )
+
+            assert raised.value.evidence["submit_clicked"] is False
+            assert await page.evaluate("window.categoryInteractions") == 0
+            assert await page.evaluate("window.submitClicks") == 0
+            assert state["writes"] == []
         await browser.close()
 
 

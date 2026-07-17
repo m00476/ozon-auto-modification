@@ -4,6 +4,7 @@ from dataclasses import replace
 import pytest
 
 from ozon_repair.repair.contract_observer import ContractSample
+from ozon_repair.repair.input_evidence import InputStabilityFailed
 from ozon_repair.repair.real_diagnostic import (
     ProductSnapshot,
     ProductSnapshotReader,
@@ -57,6 +58,8 @@ class NameInput:
         assert state == "visible"
 
     async def input_value(self) -> str:
+        if self.page.input_values:
+            return self.page.input_values.pop(0)
         return self.page.title
 
     async def get_attribute(self, name: str) -> str | None:
@@ -113,6 +116,7 @@ class Page:
         self.context = context or Context()
         self.url = "about:blank"
         self.title = OLD_TITLE
+        self.input_values: list[str] = []
         self.selection_all = False
         self.name_clicks = 0
         self.name_key_presses: list[str] = []
@@ -256,6 +260,36 @@ async def test_real_submitter_edits_then_clicks_exactly_once_without_tab() -> No
     assert page.submit_clicks == 1
     assert page.context.verification_pages[0].closed is True
     assert observed[0]["outcome"] == "accepted"
+    assert result.input_evidence["submit_clicked"] is True
+    assert result.input_evidence["samples"][-1]["consecutive_matches"] == 5
+
+
+@pytest.mark.asyncio
+async def test_unstable_controlled_title_stops_before_click_with_redacted_evidence() -> None:
+    page = Page()
+    page.input_values = ["", "Пеналы", *([OLD_TITLE] * 100)]
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(snapshot()),
+        observer_factory=Observer,
+    )
+
+    with pytest.raises(InputStabilityFailed) as raised:
+        await submitter.run(**TARGET)
+
+    evidence = raised.value.evidence
+    assert evidence["submit_clicked"] is False
+    assert evidence["failure_reason"] == (
+        "edited title did not remain stable before submission"
+    )
+    assert evidence["samples"][0]["stage"] == "after_clear"
+    assert evidence["samples"][1]["stage"] == "after_typing"
+    assert OLD_TITLE not in str(evidence)
+    assert "Пеналы" not in str(evidence)
+    assert page.submit_clicks == 0
+    assert page.category_clicks == 0
+    assert "Tab" not in page.name_key_presses
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,7 @@ from ozon_repair.repair.contract_observer import (
     ContractSample,
     RealContractObserver,
 )
+from ozon_repair.repair.input_evidence import InputStabilityFailed, InputTrace
 from ozon_repair.repair.worker import (
     ConcurrentEdit,
     InvalidTitle,
@@ -47,6 +48,7 @@ class RealDiagnosticResult:
     after: ProductSnapshot
     contract: ContractSample
     changed_fields: tuple[str, ...]
+    input_evidence: dict[str, object]
 
 
 class ProductSnapshotReader:
@@ -217,11 +219,29 @@ class RealTitleSubmitter:
         observer = self._observer_factory(self._page)
         click_error: BaseException | None = None
         async with observer.observe() as contract:
+            trace = InputTrace(original=expected_old_name, candidate=new_name)
             await name_input.click()
             await name_input.press("Control+A")
             await name_input.press("Backspace")
+            trace.add(
+                "after_clear",
+                await name_input.input_value(),
+                sample_index=0,
+                consecutive_matches=0,
+            )
             await name_input.press_sequentially(new_name, delay=20)
-            await self._wait_for_stable_value(name_input, new_name)
+            trace.add(
+                "after_typing",
+                await name_input.input_value(),
+                sample_index=0,
+                consecutive_matches=0,
+            )
+            input_evidence = await self._wait_for_stable_value(
+                name_input,
+                trace=trace,
+                item_id=item_id,
+                offer_id=offer_id,
+            )
             await self._notify(
                 self._on_submission_started,
                 {
@@ -232,6 +252,7 @@ class RealTitleSubmitter:
                     "click_count": 1,
                 },
             )
+            input_evidence["submit_clicked"] = True
             try:
                 await submit_button.click()
             except BaseException as error:
@@ -263,6 +284,7 @@ class RealTitleSubmitter:
             offer_id=offer_id,
             company_id=company_id,
             outcome="accepted",
+            input_evidence=input_evidence,
         )
         if verification_error is not None or after is None:
             await self._raise_uncertain(
@@ -301,7 +323,13 @@ class RealTitleSubmitter:
                 cause=click_error,
             )
         await self._notify(self._on_diagnostic_observed, evidence)
-        return RealDiagnosticResult(before, after, contract, changed_fields)
+        return RealDiagnosticResult(
+            before,
+            after,
+            contract,
+            changed_fields,
+            input_evidence,
+        )
 
     @staticmethod
     def _validate_preflight(
@@ -321,17 +349,45 @@ class RealTitleSubmitter:
         if normalized != new_name:
             raise InvalidTitle("title has surrounding whitespace")
 
-    async def _wait_for_stable_value(self, name_input: Any, expected: str) -> None:
+    async def _wait_for_stable_value(
+        self,
+        name_input: Any,
+        *,
+        trace: InputTrace,
+        item_id: str,
+        offer_id: str,
+    ) -> dict[str, object]:
         stable = 0
-        for _ in range(100):
-            if await name_input.input_value() == expected:
+        for sample_index in range(1, 101):
+            value = await name_input.input_value()
+            if value == trace.candidate:
                 stable += 1
-                if stable == 5:
-                    return
             else:
                 stable = 0
+            trace.add(
+                "stability_sample",
+                value,
+                sample_index=sample_index,
+                consecutive_matches=stable,
+            )
+            if stable == trace.required_consecutive_matches:
+                return trace.evidence(
+                    item_id=item_id,
+                    offer_id=offer_id,
+                    submit_clicked=False,
+                    failure_reason=None,
+                )
             await self._page.wait_for_timeout(100)
-        raise PageChanged("edited title did not remain stable before submission")
+        message = "edited title did not remain stable before submission"
+        raise InputStabilityFailed(
+            message,
+            evidence=trace.evidence(
+                item_id=item_id,
+                offer_id=offer_id,
+                submit_clicked=False,
+                failure_reason=message,
+            ),
+        )
 
     async def _verify_target_company(self, company_id: str) -> None:
         result = self._verify_company(company_id)
@@ -372,6 +428,7 @@ class RealTitleSubmitter:
         offer_id: str,
         company_id: str,
         outcome: str,
+        input_evidence: dict[str, object],
     ) -> dict[str, object]:
         verification: dict[str, object] = {"before": asdict(before)}
         if after is not None:
@@ -384,6 +441,7 @@ class RealTitleSubmitter:
             },
             "click_count": 1,
             "outcome": outcome,
+            "preclick_input": input_evidence,
             "contract": contract.to_evidence(),
             "verification": verification,
         }
