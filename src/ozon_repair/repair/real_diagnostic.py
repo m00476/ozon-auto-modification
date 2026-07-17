@@ -52,6 +52,17 @@ class RealDiagnosticResult:
 class ProductSnapshotReader:
     """Read the exact protected fields shown by the Seller edit page."""
 
+    INPUT_NAMES = {
+        "offer_id": "offerId",
+        "title": "name",
+        "category": "descriptionCategoryId",
+        "price": "price",
+        "original_price": "oldPrice",
+        "length": "depth",
+        "width": "width",
+        "height": "height",
+        "weight": "weight",
+    }
     LABELS = {
         "offer_id": "货号",
         "title": "名称",
@@ -69,26 +80,40 @@ class ProductSnapshotReader:
             raise PageChanged("product page item does not match target")
         values: dict[str, str] = {}
         for field_name, label in self.LABELS.items():
-            values[field_name] = await self._read_labeled_value(page, label)
+            values[field_name] = await self._read_value(
+                page,
+                input_name=self.INPUT_NAMES[field_name],
+                label=label,
+            )
         body = await page.locator("body").inner_text()
         moderation = self._moderation(str(body))
         return ProductSnapshot(item_id=item_id, moderation=moderation, **values)
 
     @staticmethod
-    async def _read_labeled_value(page: Any, label: str) -> str:
+    async def _read_value(page: Any, *, input_name: str, label: str) -> str:
+        locator = None
         try:
-            locator = page.get_by_label(label, exact=True)
+            candidate = page.locator(f'input[name="{input_name}"]')
+            if await candidate.count() == 1:
+                locator = candidate
+        except Exception:
+            locator = None
+        try:
+            if locator is None:
+                locator = page.get_by_label(label, exact=True)
             await locator.wait_for(state="visible")
+        except Exception as error:
+            raise PageChanged(f"required product field is unavailable: {label}") from error
+        for _ in range(50):
             try:
                 value = await locator.input_value()
             except Exception:
                 value = await locator.inner_text()
-        except Exception as error:
-            raise PageChanged(f"required product field is unavailable: {label}") from error
-        normalized = str(value).strip()
-        if not normalized:
-            raise PageChanged(f"required product field is empty: {label}")
-        return normalized
+            normalized = str(value).strip()
+            if normalized:
+                return normalized
+            await page.wait_for_timeout(100)
+        raise PageChanged(f"required product field is empty: {label}")
 
     @staticmethod
     def _moderation(body: str) -> str:

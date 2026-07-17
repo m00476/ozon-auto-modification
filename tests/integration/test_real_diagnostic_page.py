@@ -42,22 +42,31 @@ def diagnostic_page_server(*, persist_update: bool = True) -> Iterator[tuple[str
         return f"""<!doctype html>
         <html><body>
           {moderation}
-          <label for='offer'>货号</label><input id='offer' value='{OFFER_ID}' readonly>
-          <label for='name'>名称</label><input id='name' value='{state["title"]}'>
-          <label for='category'>类别和类型</label>
-          <input id='category' value='文具 > 笔盒 > 铅笔盒' readonly>
-          <label for='price'>您的价格</label><input id='price' value='19,86' readonly>
-          <label for='original-price'>折扣前价格</label>
-          <input id='original-price' value='39,72' readonly>
-          <label for='length'>包装长度，毫米</label><input id='length' value='260' readonly>
-          <label for='width'>包装宽度，毫米</label><input id='width' value='100' readonly>
-          <label for='height'>包装高度，毫米</label><input id='height' value='30' readonly>
-          <label for='weight'>含包装重量，克</label><input id='weight' value='165' readonly>
+          <label for='offer'>货号 *</label>
+          <input id='offer' name='offerId' value='{OFFER_ID}' readonly>
+          <label for='name'>名称</label>
+          <input id='name' name='name' value='{state["title"]}'>
+          <label for='category'>类目和类型 *</label>
+          <input id='category' name='descriptionCategoryId'
+                 value='' readonly>
+          <label for='price'>您的价格，¥ *</label>
+          <input id='price' name='price' value='19.86' readonly>
+          <label for='original-price'>折扣前价格，¥</label>
+          <input id='original-price' name='oldPrice' value='39.72' readonly>
+          <label for='length'>包装长度，毫米 *</label>
+          <input id='length' name='depth' value='260' readonly>
+          <label for='width'>包装宽度，毫米 *</label>
+          <input id='width' name='width' value='100' readonly>
+          <label for='height'>包装高度，毫米 *</label>
+          <input id='height' name='height' value='30' readonly>
+          <label for='weight'>含包装重量，克 *</label>
+          <input id='weight' name='weight' value='165' readonly>
           <button id='submit'>发送进行审核</button>
           <script>
             window.categoryInteractions = 0;
             window.submitClicks = 0;
             const category = document.getElementById('category');
+            setTimeout(() => category.value = '文具 > 笔盒 > 铅笔盒', 200);
             category.addEventListener('focus', () => window.categoryInteractions += 1);
             category.addEventListener('click', () => window.categoryInteractions += 1);
             document.getElementById('submit').addEventListener('click', async () => {{
