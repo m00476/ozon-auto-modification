@@ -1,3 +1,4 @@
+import json
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -405,6 +406,264 @@ def test_rearm_refuses_item_that_reached_submission_checkpoint(tmp_path) -> None
             observed_remote_title=item.original_name,
             confirmed_by="马允杰",
         )
+
+
+def _run16_contract_events(item_id: str) -> list[dict[str, object]]:
+    def event(
+        sequence: int,
+        kind: str,
+        path: str,
+        *,
+        status: int | None = None,
+        item_ids: list[str] | None = None,
+        title_paths: list[str] | None = None,
+    ) -> dict[str, object]:
+        return {
+            "sequence": sequence,
+            "kind": kind,
+            "method": "POST",
+            "path": path,
+            "status": status,
+            "safe_headers": {},
+            "payload_kind": "object",
+            "payload_keys": [],
+            "title_paths": title_paths or [],
+            "item_ids": item_ids or [],
+        }
+
+    return [
+        event(
+            1,
+            "request",
+            "/api/v1/item/update",
+            item_ids=[item_id],
+            title_paths=["name"],
+        ),
+        event(2, "request", "/api/draft_storage/complete"),
+        event(3, "response", "/api/v1/item/update", status=200, item_ids=[item_id]),
+        event(4, "response", "/api/draft_storage/complete", status=200),
+    ]
+
+
+def _uncertain_verified_canary(tmp_path):  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(
+        database.factory,
+        clock=lambda: datetime(2026, 7, 17, 8, 0, tzinfo=UTC),
+    )
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    item = repository.claim_canary(run.id)
+    repository.record_submission_started(
+        run.id,
+        item.task_id,
+        {"item_id": item.item_id, "changed_paths": ["title"]},
+    )
+    before = {
+        "item_id": item.item_id,
+        "offer_id": item.offer_id,
+        "title": item.original_name,
+        "category": "文具 > 笔盒 > 铅笔盒",
+        "price": "19,86",
+        "original_price": "39,72",
+        "length": "260",
+        "width": "100",
+        "height": "30",
+        "weight": "165",
+        "moderation": "before_submission",
+    }
+    after = {**before, "title": item.proposed_name}
+    samples = [
+        {
+            "stage": "after_clear",
+            "equals_candidate": False,
+            "consecutive_matches": 0,
+        },
+        {
+            "stage": "after_typing",
+            "equals_candidate": True,
+            "consecutive_matches": 0,
+        },
+        *[
+            {
+                "stage": "stability_check",
+                "equals_candidate": True,
+                "consecutive_matches": count,
+            }
+            for count in range(1, 6)
+        ],
+    ]
+    repository.record_diagnostic_evidence(
+        run.id,
+        item.task_id,
+        {
+            "target": {
+                "company_id": "company-1",
+                "item_id": item.item_id,
+                "offer_id": item.offer_id,
+            },
+            "click_count": 1,
+            "outcome": "uncertain",
+            "preclick_input": {
+                "submit_clicked": True,
+                "required_consecutive_matches": 5,
+                "samples": samples,
+            },
+            "contract": {"events": _run16_contract_events(item.item_id)},
+            "verification": {
+                "before": before,
+                "after": after,
+                "changed_fields": ["title"],
+            },
+        },
+    )
+    repository.record_failure(
+        run.id,
+        item.task_id,
+        uncertain=True,
+        error_type="RealSubmissionOutcomeUnknown",
+        error_message="remote moderation state is not explicit",
+    )
+    return database, repository, run, item
+
+
+def _mutate_reconciliation_case(database, run_id: int, task_id: int, case: str) -> None:  # type: ignore[no-untyped-def]
+    with closing(database.factory()) as connection, connection:  # type: ignore[operator]
+        if case == "second_item_started":
+            connection.execute(
+                """UPDATE submission_run_items
+                   SET state=?, started_at='2026-07-17T08:00:00+00:00'
+                   WHERE run_id=? AND position=2""",
+                (SubmissionItemState.PROCESSING, run_id),
+            )
+            return
+        if case == "wrong_item_state":
+            connection.execute(
+                """UPDATE submission_run_items SET state=?, phase=?
+                   WHERE run_id=? AND task_id=?""",
+                (
+                    SubmissionItemState.FAILED,
+                    SubmissionPhase.FAILED_SAFE,
+                    run_id,
+                    task_id,
+                ),
+            )
+            return
+
+        raw = connection.execute(
+            """SELECT evidence_json FROM submission_run_items
+               WHERE run_id=? AND task_id=?""",
+            (run_id, task_id),
+        ).fetchone()[0]
+        evidence = json.loads(raw)
+        diagnostic = evidence["diagnostic"]
+        if case == "missing_update_ack":
+            diagnostic["contract"]["events"] = [
+                event
+                for event in diagnostic["contract"]["events"]
+                if not (
+                    event["path"] == "/api/v1/item/update"
+                    and event["kind"] == "response"
+                )
+            ]
+        elif case == "missing_complete_ack":
+            diagnostic["contract"]["events"] = [
+                event
+                for event in diagnostic["contract"]["events"]
+                if not (
+                    event["path"] == "/api/draft_storage/complete"
+                    and event["kind"] == "response"
+                )
+            ]
+        elif case == "protected_field_drift":
+            diagnostic["verification"]["after"]["category"] = "different"
+        elif case == "unstable_input":
+            diagnostic["preclick_input"]["samples"][-1]["consecutive_matches"] = 4
+        connection.execute(
+            """UPDATE submission_run_items SET evidence_json=?
+               WHERE run_id=? AND task_id=?""",
+            (
+                json.dumps(evidence, ensure_ascii=False, separators=(",", ":")),
+                run_id,
+                task_id,
+            ),
+        )
+
+
+def test_reconcile_verified_canary_success_is_atomic_and_pauses(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database, repository, run, item = _uncertain_verified_canary(tmp_path)
+
+    reconciled = repository.reconcile_verified_canary_success(
+        run_id=run.id,
+        task_id=item.task_id,
+        item_id=item.item_id,
+        offer_id=item.offer_id,
+        observed_remote_title=item.proposed_name,
+        confirmed_by="马允杰",
+        title_error_absent=True,
+        remote_status_note="准备出售/库存不足",
+    )
+
+    assert reconciled.state is SubmissionState.AWAITING_CANARY_CONFIRMATION
+    assert reconciled.stop_requested is False
+    assert reconciled.confirmed_by is None
+    detail = repository.get(run.id)
+    assert detail.items[0].state is SubmissionItemState.SUBMITTED
+    assert detail.items[0].phase is SubmissionPhase.SUBMITTED
+    assert detail.items[0].update_ack is True
+    assert detail.items[0].draft_ack is True
+    assert (
+        detail.items[0].evidence["manual_success_reconciliation"]["confirmed_by"]
+        == "马允杰"
+    )
+    assert all(
+        other.state is SubmissionItemState.PENDING for other in detail.items[1:]
+    )
+    with closing(database.factory()) as connection:  # type: ignore[operator]
+        tasks = connection.execute(
+            "SELECT id,status,attempts,submitted_at FROM repair_tasks ORDER BY id"
+        ).fetchall()
+    assert tuple(tasks[0][1:3]) == (TaskStatus.SUBMITTED, 1)
+    assert tasks[0][3] is not None
+    assert all(
+        tuple(row[1:3]) == (TaskStatus.READY, 0) and row[3] is None
+        for row in tasks[1:]
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "remote_title_mismatch",
+        "title_error_still_present",
+        "missing_update_ack",
+        "missing_complete_ack",
+        "protected_field_drift",
+        "unstable_input",
+        "second_item_started",
+        "wrong_item_state",
+    ],
+)
+def test_reconcile_verified_canary_rejects_incomplete_proof(
+    tmp_path, case: str
+) -> None:  # type: ignore[no-untyped-def]
+    database, repository, run, item = _uncertain_verified_canary(tmp_path)
+    _mutate_reconciliation_case(database, run.id, item.task_id, case)
+
+    with pytest.raises(SubmissionConflict):
+        repository.reconcile_verified_canary_success(
+            run_id=run.id,
+            task_id=item.task_id,
+            item_id=item.item_id,
+            offer_id=item.offer_id,
+            observed_remote_title=(
+                "different" if case == "remote_title_mismatch" else item.proposed_name
+            ),
+            confirmed_by="马允杰",
+            title_error_absent=case != "title_error_still_present",
+            remote_status_note="准备出售/库存不足",
+        )
+
+    assert repository.get(run.id).run.state is SubmissionState.STOPPED_UNCERTAIN
 
 
 def test_failure_stops_run_and_prevents_new_claim(tmp_path) -> None:  # type: ignore[no-untyped-def]

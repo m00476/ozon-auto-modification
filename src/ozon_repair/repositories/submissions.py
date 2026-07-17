@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 
 from ozon_repair.domain.models import ScanTarget, TaskStatus
+from ozon_repair.repair.diagnostic_acceptance import contract_acknowledgements
 from ozon_repair.submissions.models import (
     SubmissionItem,
     SubmissionItemState,
@@ -471,6 +472,259 @@ class SubmissionRepository:
                 if item_cursor.rowcount != 1 or task_cursor.rowcount != 1:
                     raise SubmissionConflict("Safe canary recovery target changed")
                 connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+    def reconcile_verified_canary_success(
+        self,
+        *,
+        run_id: int,
+        task_id: int,
+        item_id: str,
+        offer_id: str,
+        observed_remote_title: str,
+        confirmed_by: str,
+        title_error_absent: bool,
+        remote_status_note: str,
+    ) -> SubmissionRun:
+        reviewer = " ".join(confirmed_by.split())
+        status_note = " ".join(remote_status_note.split())
+        if not reviewer or len(reviewer) > 128:
+            raise SubmissionConflict("Canary reconciliation reviewer is invalid")
+        if not status_note or len(status_note) > 256:
+            raise SubmissionConflict("Canary reconciliation status note is invalid")
+        if not title_error_absent:
+            raise SubmissionConflict("Canary title error is still present")
+
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    """SELECT sr.state, sr.shop_id, sr.canary_task_id,
+                              sr.stop_requested, sr.confirmed_by,
+                              sr.canary_confirmed_at,
+                              sri.state, sri.phase, sri.item_id, sri.offer_id,
+                              sri.proposed_name, sri.evidence_json,
+                              sri.submission_started_at, sri.update_ack,
+                              sri.draft_ack,
+                              rt.status, rt.attempts, rt.submitted_at
+                       FROM submission_runs AS sr
+                       JOIN submission_run_items AS sri ON sri.run_id=sr.id
+                       JOIN repair_tasks AS rt ON rt.id=sri.task_id
+                       WHERE sr.id=? AND sri.task_id=?""",
+                    (run_id, task_id),
+                ).fetchone()
+                if row is None:
+                    raise SubmissionConflict("Canary reconciliation target is missing")
+                expected_state = (
+                    row[0] == SubmissionState.STOPPED_UNCERTAIN
+                    and row[2] == task_id
+                    and row[3] == 1
+                    and row[4] is None
+                    and row[5] is None
+                    and row[6] == SubmissionItemState.UNCERTAIN
+                    and row[7] == SubmissionPhase.MANUAL_REVIEW_REQUIRED
+                    and row[8] == item_id
+                    and row[9] == offer_id
+                    and row[12] is not None
+                    and row[13] is None
+                    and row[14] is None
+                    and row[15] == TaskStatus.SUBMISSION_FAILED
+                    and row[16] == 1
+                    and row[17] is None
+                )
+                if not expected_state:
+                    raise SubmissionConflict(
+                        "Submission item is not a reconcilable uncertain canary"
+                    )
+                proposed_name = str(row[10])
+                if observed_remote_title != proposed_name:
+                    raise SubmissionConflict(
+                        "Remote title does not match the approved candidate"
+                    )
+
+                active = connection.execute(
+                    """SELECT 1 FROM submission_runs
+                       WHERE shop_id=? AND id<>? AND state IN (?, ?, ?, ?)""",
+                    (
+                        row[1],
+                        run_id,
+                        SubmissionState.CANARY_RUNNING,
+                        SubmissionState.AWAITING_CANARY_CONFIRMATION,
+                        SubmissionState.RUNNING,
+                        SubmissionState.STOP_REQUESTED,
+                    ),
+                ).fetchone()
+                if active is not None:
+                    raise SubmissionConflict(
+                        "Another submission run is active for this shop"
+                    )
+
+                changed_other_items = connection.execute(
+                    """SELECT count(*)
+                       FROM submission_run_items AS sri
+                       JOIN repair_tasks AS rt ON rt.id=sri.task_id
+                       WHERE sri.run_id=? AND sri.task_id<>? AND NOT (
+                           sri.state=? AND sri.started_at IS NULL
+                           AND sri.finished_at IS NULL
+                           AND sri.draft_saved_at IS NULL
+                           AND sri.submission_started_at IS NULL
+                           AND sri.update_ack IS NULL AND sri.draft_ack IS NULL
+                           AND rt.status=? AND rt.attempts=0
+                           AND rt.submitted_at IS NULL
+                       )""",
+                    (
+                        run_id,
+                        task_id,
+                        SubmissionItemState.PENDING,
+                        TaskStatus.READY,
+                    ),
+                ).fetchone()[0]
+                if changed_other_items:
+                    raise SubmissionConflict(
+                        "Another item in the canary run has already started"
+                    )
+
+                evidence = json.loads(row[11])
+                if not isinstance(evidence, dict):
+                    raise SubmissionConflict("Submission evidence is invalid")
+                diagnostic = evidence.get("diagnostic")
+                if not isinstance(diagnostic, dict):
+                    raise SubmissionConflict("Diagnostic evidence is missing")
+                if diagnostic.get("click_count") != 1:
+                    raise SubmissionConflict("Diagnostic click proof is invalid")
+
+                input_evidence = diagnostic.get("preclick_input")
+                if not isinstance(input_evidence, dict):
+                    raise SubmissionConflict("Input stability evidence is missing")
+                samples = input_evidence.get("samples")
+                required = input_evidence.get("required_consecutive_matches")
+                if (
+                    input_evidence.get("submit_clicked") is not True
+                    or not isinstance(required, int)
+                    or required < 1
+                    or not isinstance(samples, list)
+                    or not samples
+                    or not isinstance(samples[-1], dict)
+                    or samples[-1].get("equals_candidate") is not True
+                    or samples[-1].get("consecutive_matches") != required
+                ):
+                    raise SubmissionConflict("Input stability proof is invalid")
+
+                verification = diagnostic.get("verification")
+                if not isinstance(verification, dict):
+                    raise SubmissionConflict("Remote verification evidence is missing")
+                before = verification.get("before")
+                after = verification.get("after")
+                if not isinstance(before, dict) or not isinstance(after, dict):
+                    raise SubmissionConflict("Remote snapshots are invalid")
+                if (
+                    before.get("item_id") != item_id
+                    or after.get("item_id") != item_id
+                    or before.get("offer_id") != offer_id
+                    or after.get("offer_id") != offer_id
+                    or after.get("title") != proposed_name
+                    or verification.get("changed_fields") != ["title"]
+                ):
+                    raise SubmissionConflict("Remote title proof is invalid")
+                protected_fields = (
+                    "offer_id",
+                    "category",
+                    "price",
+                    "original_price",
+                    "length",
+                    "width",
+                    "height",
+                    "weight",
+                )
+                if any(before.get(name) != after.get(name) for name in protected_fields):
+                    raise SubmissionConflict("Protected product fields changed")
+
+                contract = diagnostic.get("contract")
+                events = contract.get("events") if isinstance(contract, dict) else None
+                if not isinstance(events, list):
+                    raise SubmissionConflict("Submission contract evidence is missing")
+                acknowledgements = contract_acknowledgements(events, item_id=item_id)
+                if not acknowledgements.accepted:
+                    raise SubmissionConflict(
+                        "Required submission acknowledgements are incomplete"
+                    )
+
+                now = self._clock().isoformat()
+                evidence["manual_success_reconciliation"] = {
+                    "confirmed_by": reviewer,
+                    "confirmed_at": now,
+                    "remote_title": observed_remote_title,
+                    "title_error_absent": True,
+                    "remote_status_note": status_note,
+                    "outcome": "verified_success",
+                }
+                self._validate_evidence(evidence)
+                encoded_evidence = json.dumps(
+                    evidence,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+
+                item_cursor = connection.execute(
+                    """UPDATE submission_run_items
+                       SET state=?, phase=?, update_ack=1, draft_ack=1,
+                           finished_at=?, error_type=NULL, error_message=NULL,
+                           evidence_json=?
+                       WHERE run_id=? AND task_id=? AND state=? AND phase=?
+                         AND update_ack IS NULL AND draft_ack IS NULL""",
+                    (
+                        SubmissionItemState.SUBMITTED,
+                        SubmissionPhase.SUBMITTED,
+                        now,
+                        encoded_evidence,
+                        run_id,
+                        task_id,
+                        SubmissionItemState.UNCERTAIN,
+                        SubmissionPhase.MANUAL_REVIEW_REQUIRED,
+                    ),
+                )
+                task_cursor = connection.execute(
+                    """UPDATE repair_tasks
+                       SET status=?, submitted_at=?, last_error_type=NULL,
+                           last_error_message=NULL, updated_at=?
+                       WHERE id=? AND item_id=? AND status=? AND attempts=1
+                         AND submitted_at IS NULL""",
+                    (
+                        TaskStatus.SUBMITTED,
+                        now,
+                        now,
+                        task_id,
+                        item_id,
+                        TaskStatus.SUBMISSION_FAILED,
+                    ),
+                )
+                run_cursor = connection.execute(
+                    """UPDATE submission_runs
+                       SET state=?, stop_requested=0, updated_at=?,
+                           completed_at=NULL, last_error_type=NULL,
+                           last_error_message=NULL
+                       WHERE id=? AND state=? AND canary_task_id=?
+                         AND stop_requested=1 AND confirmed_by IS NULL
+                         AND canary_confirmed_at IS NULL""",
+                    (
+                        SubmissionState.AWAITING_CANARY_CONFIRMATION,
+                        now,
+                        run_id,
+                        SubmissionState.STOPPED_UNCERTAIN,
+                        task_id,
+                    ),
+                )
+                if (
+                    item_cursor.rowcount != 1
+                    or task_cursor.rowcount != 1
+                    or run_cursor.rowcount != 1
+                ):
+                    raise SubmissionConflict("Canary reconciliation target changed")
+                connection.commit()
+                return self._load_run(connection, run_id)
             except Exception:
                 connection.rollback()
                 raise
