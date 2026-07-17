@@ -49,23 +49,54 @@ class FakeRoute:
 
 
 class FakeAPIResponse:
-    def __init__(self, *, ok: bool, status: int, text: str) -> None:
+    def __init__(
+        self,
+        *,
+        ok: bool,
+        status: int,
+        text: str,
+        text_error: Exception | None = None,
+        dispose_error: Exception | None = None,
+        text_started: asyncio.Event | None = None,
+        text_gate: asyncio.Event | None = None,
+        dispose_started: asyncio.Event | None = None,
+        dispose_gate: asyncio.Event | None = None,
+    ) -> None:
         self.ok = ok
         self.status = status
         self._text = text
+        self._text_error = text_error
+        self._dispose_error = dispose_error
+        self._text_started = text_started
+        self._text_gate = text_gate
+        self._dispose_started = dispose_started
+        self._dispose_gate = dispose_gate
         self.dispose_calls = 0
 
     async def text(self) -> str:
+        if self._text_started is not None:
+            self._text_started.set()
+        if self._text_gate is not None:
+            await self._text_gate.wait()
+        if self._text_error is not None:
+            raise self._text_error
         return self._text
 
     async def dispose(self) -> None:
         self.dispose_calls += 1
+        if self._dispose_started is not None:
+            self._dispose_started.set()
+        if self._dispose_gate is not None:
+            await self._dispose_gate.wait()
+        if self._dispose_error is not None:
+            raise self._dispose_error
 
 
 class FakeAPIRequestContext:
     def __init__(self) -> None:
         self.fetch_calls: list[dict[str, object]] = []
         self.responses: list[FakeAPIResponse] = []
+        self.response_override: FakeAPIResponse | None = None
         self.fetch_responses: dict[str, tuple[bool, int, str]] = {
             "/api/draft_storage/update": (True, 200, "{}"),
             "/api/v1/item/update": (
@@ -78,11 +109,22 @@ class FakeAPIRequestContext:
 
     async def fetch(self, url: str, **kwargs: object) -> FakeAPIResponse:
         self.fetch_calls.append({"url": url, **kwargs})
+        if self.response_override is not None:
+            self.responses.append(self.response_override)
+            return self.response_override
         path = url.removeprefix("https://seller.ozon.ru")
         ok, status, text = self.fetch_responses[path]
         response = FakeAPIResponse(ok=ok, status=status, text=text)
         self.responses.append(response)
         return response
+
+
+class TextFailure(RuntimeError):
+    pass
+
+
+class DisposeFailure(RuntimeError):
+    pass
 
 
 class FakePage:
@@ -596,6 +638,113 @@ async def test_replay_uses_injected_api_request_and_disposes_non_json_response(
     assert api_request.responses[0].dispose_calls == 1
     assert page.request.fetch_calls == []
     assert page.evaluate_calls == []
+
+
+@pytest.mark.asyncio
+async def test_replay_preserves_text_failure_when_dispose_also_fails() -> None:
+    page = FakePage()
+    api_request = FakeAPIRequestContext()
+    response = FakeAPIResponse(
+        ok=True,
+        status=200,
+        text="",
+        text_error=TextFailure("text failed"),
+        dispose_error=DisposeFailure("dispose failed"),
+    )
+    api_request.response_override = response
+
+    with pytest.raises(TextFailure, match="text failed") as caught:
+        await BrowserRequestTransport(
+            page,
+            api_request=api_request,
+        ).replay_draft(
+            request(BrowserRequestTransport.DRAFT_PATH, {"name": "Пеналы"}),
+            company_id="3510821",
+        )
+
+    assert response.dispose_calls == 1
+    assert any("dispose failed" in note for note in caught.value.__notes__)
+
+
+@pytest.mark.asyncio
+async def test_replay_repeated_cancellation_waits_for_dispose() -> None:
+    page = FakePage()
+    api_request = FakeAPIRequestContext()
+    text_started = asyncio.Event()
+    text_gate = asyncio.Event()
+    dispose_started = asyncio.Event()
+    dispose_gate = asyncio.Event()
+    response = FakeAPIResponse(
+        ok=True,
+        status=200,
+        text="{}",
+        text_started=text_started,
+        text_gate=text_gate,
+        dispose_started=dispose_started,
+        dispose_gate=dispose_gate,
+    )
+    api_request.response_override = response
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, object]] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda loop, context: unhandled.append(context))
+
+    async def replay() -> None:
+        await BrowserRequestTransport(
+            page,
+            api_request=api_request,
+        ).replay_draft(
+            request(BrowserRequestTransport.DRAFT_PATH, {"name": "Пеналы"}),
+            company_id="3510821",
+        )
+
+    try:
+        task = asyncio.create_task(replay())
+        await text_started.wait()
+        task.cancel("first-cancel")
+        await dispose_started.wait()
+        task.cancel("second-cancel")
+        task.cancel("third-cancel")
+        await asyncio.sleep(0)
+        completed_before_dispose = task.done()
+        dispose_gate.set()
+
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+
+        assert completed_before_dispose is False
+        assert caught.value.args == ("first-cancel",)
+        assert response.dispose_calls == 1
+        await asyncio.sleep(0)
+        assert unhandled == []
+    finally:
+        dispose_gate.set()
+        text_gate.set()
+        loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.asyncio
+async def test_replay_propagates_dispose_failure_when_body_succeeds() -> None:
+    page = FakePage()
+    api_request = FakeAPIRequestContext()
+    response = FakeAPIResponse(
+        ok=True,
+        status=200,
+        text="{}",
+        dispose_error=DisposeFailure("dispose failed"),
+    )
+    api_request.response_override = response
+
+    with pytest.raises(DisposeFailure, match="dispose failed"):
+        await BrowserRequestTransport(
+            page,
+            api_request=api_request,
+        ).replay_draft(
+            request(BrowserRequestTransport.DRAFT_PATH, {"name": "Пеналы"}),
+            company_id="3510821",
+        )
+
+    assert response.dispose_calls == 1
 
 
 @pytest.mark.asyncio

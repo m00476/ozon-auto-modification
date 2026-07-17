@@ -375,6 +375,8 @@ class BrowserRequestTransport:
             max_redirects=0,
             max_retries=0,
         )
+        result: BrowserResponse | None = None
+        primary_error: BaseException | None = None
         try:
             text = await response.text()
             try:
@@ -385,9 +387,39 @@ class BrowserRequestTransport:
             status = response.status
             if not isinstance(ok, bool) or not isinstance(status, int):
                 raise ResponseContractMismatch("browser response metadata is invalid")
-            return BrowserResponse(ok=ok, status=status, body=body)
-        finally:
-            await response.dispose()
+            result = BrowserResponse(ok=ok, status=status, body=body)
+        except BaseException as error:
+            primary_error = error
+
+        dispose_task = asyncio.create_task(response.dispose())
+        pending_cancellation: asyncio.CancelledError | None = None
+        while not dispose_task.done():
+            try:
+                await asyncio.shield(dispose_task)
+            except asyncio.CancelledError as error:
+                if not dispose_task.cancelled() and pending_cancellation is None:
+                    pending_cancellation = error
+            except BaseException:
+                break
+
+        dispose_error: BaseException | None = None
+        try:
+            dispose_task.result()
+        except BaseException as error:
+            dispose_error = error
+
+        error_to_raise = primary_error or pending_cancellation
+        if error_to_raise is not None:
+            if dispose_error is not None:
+                error_to_raise.add_note(
+                    f"response disposal failed: {dispose_error!r}"
+                )
+            raise error_to_raise
+        if dispose_error is not None:
+            raise dispose_error
+        if result is None:
+            raise AssertionError("response body completed without a result")
+        return result
 
     @classmethod
     def _safe_headers(cls, headers: dict[str, str]) -> dict[str, str]:
