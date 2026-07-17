@@ -18,6 +18,9 @@ def test_migration_creates_required_tables() -> None:
         "runs",
         "candidate_review_batches",
         "candidate_review_samples",
+        "seller_api_shadow_runs",
+        "seller_api_shadow_products",
+        "seller_api_shadow_errors",
     } <= tables
 
 
@@ -25,12 +28,15 @@ def test_migration_is_idempotent() -> None:
     conn = sqlite3.connect(":memory:")
     migrate(conn)
     migrate(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
 
 
 def test_migrate_v1_adds_review_tables_without_data_loss() -> None:
     connection = sqlite3.connect(":memory:")
     migrate(connection)
+    connection.execute("DROP TABLE IF EXISTS seller_api_shadow_errors")
+    connection.execute("DROP TABLE IF EXISTS seller_api_shadow_products")
+    connection.execute("DROP TABLE IF EXISTS seller_api_shadow_runs")
     connection.execute("DROP TABLE IF EXISTS submission_run_items")
     connection.execute("DROP TABLE IF EXISTS submission_runs")
     connection.execute("DROP TABLE IF EXISTS candidate_review_samples")
@@ -55,7 +61,7 @@ def test_migrate_v1_adds_review_tables_without_data_loss() -> None:
         for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
     assert {"candidate_review_batches", "candidate_review_samples"} <= tables
-    assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
     assert connection.execute("SELECT account_code FROM accounts").fetchone()[0] == "account-1"
     assert connection.execute("SELECT display_name FROM shops").fetchone()[0] == "shop-10"
 

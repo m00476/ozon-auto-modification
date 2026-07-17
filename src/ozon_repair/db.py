@@ -309,3 +309,76 @@ def migrate(connection: sqlite3.Connection) -> None:
         except Exception:
             connection.rollback()
             raise
+        version = 5
+    if version < 6:
+        try:
+            connection.executescript(
+                """
+                BEGIN;
+                CREATE TABLE seller_api_shadow_runs (
+                    id INTEGER PRIMARY KEY,
+                    account_id INTEGER NOT NULL REFERENCES accounts(id),
+                    shop_id INTEGER NOT NULL REFERENCES shops(id),
+                    state TEXT NOT NULL
+                        CHECK(state IN ('running', 'completed', 'failed')),
+                    requested_limit INTEGER NOT NULL
+                        CHECK(requested_limit BETWEEN 1 AND 100),
+                    list_item_count INTEGER NOT NULL DEFAULT 0,
+                    info_item_count INTEGER NOT NULL DEFAULT 0,
+                    explicit_error_item_count INTEGER NOT NULL DEFAULT 0,
+                    status_fallback_item_count INTEGER NOT NULL DEFAULT 0,
+                    total_error_count INTEGER NOT NULL DEFAULT 0,
+                    has_next_page INTEGER NOT NULL DEFAULT 0
+                        CHECK(has_next_page IN (0, 1)),
+                    raw_snapshot_json TEXT,
+                    raw_snapshot_sha256 TEXT,
+                    started_at TEXT NOT NULL,
+                    completed_at TEXT,
+                    error_type TEXT,
+                    error_message TEXT
+                );
+                CREATE UNIQUE INDEX seller_api_shadow_runs_active_account_idx
+                    ON seller_api_shadow_runs(account_id) WHERE state='running';
+                CREATE TABLE seller_api_shadow_products (
+                    run_id INTEGER NOT NULL
+                        REFERENCES seller_api_shadow_runs(id) ON DELETE CASCADE,
+                    product_id TEXT NOT NULL,
+                    offer_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    sku TEXT,
+                    description_category_id TEXT,
+                    type_id TEXT,
+                    error_source TEXT NOT NULL
+                        CHECK(error_source IN ('errors', 'statuses')),
+                    PRIMARY KEY(run_id, product_id),
+                    UNIQUE(run_id, offer_id)
+                );
+                CREATE TABLE seller_api_shadow_errors (
+                    run_id INTEGER NOT NULL,
+                    product_id TEXT NOT NULL,
+                    position INTEGER NOT NULL CHECK(position > 0),
+                    source TEXT NOT NULL CHECK(source IN ('errors', 'statuses')),
+                    code TEXT,
+                    field TEXT,
+                    attribute_id TEXT,
+                    message TEXT,
+                    short_description TEXT,
+                    status TEXT,
+                    status_failed INTEGER CHECK(status_failed IN (0, 1)),
+                    moderate_status TEXT,
+                    validation_status TEXT,
+                    status_name TEXT,
+                    status_description TEXT,
+                    status_tooltip TEXT,
+                    PRIMARY KEY(run_id, product_id, position),
+                    FOREIGN KEY(run_id, product_id)
+                        REFERENCES seller_api_shadow_products(run_id, product_id)
+                        ON DELETE CASCADE
+                );
+                PRAGMA user_version=6;
+                COMMIT;
+                """
+            )
+        except Exception:
+            connection.rollback()
+            raise
