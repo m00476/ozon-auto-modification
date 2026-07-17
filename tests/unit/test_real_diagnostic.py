@@ -1,0 +1,345 @@
+from contextlib import asynccontextmanager
+from dataclasses import replace
+
+import pytest
+
+from ozon_repair.repair.contract_observer import ContractSample
+from ozon_repair.repair.real_diagnostic import (
+    ProductSnapshot,
+    ProductSnapshotReader,
+    RealSubmissionOutcomeUnknown,
+    RealTitleSubmitter,
+)
+from ozon_repair.repair.worker import PageChanged, SubmissionResult
+
+OLD_TITLE = "Милый бант Котенок Карандаш Сумка Портативная"
+TARGET = {
+    "item_id": "5481494754",
+    "offer_id": "CJB2731A3@#839",
+    "expected_old_name": OLD_TITLE,
+    "new_name": "Пеналы",
+    "company_id": "3510821",
+}
+
+
+def snapshot(*, title: str = OLD_TITLE, moderation: str = "before_submission") -> ProductSnapshot:
+    return ProductSnapshot(
+        item_id="5481494754",
+        offer_id="CJB2731A3@#839",
+        title=title,
+        category="文具 > 笔盒 > 铅笔盒",
+        price="19,86",
+        original_price="39,72",
+        length="260",
+        width="100",
+        height="30",
+        weight="165",
+        moderation=moderation,
+    )
+
+
+class SnapshotReader:
+    def __init__(self, *snapshots: ProductSnapshot) -> None:
+        self.snapshots = list(snapshots)
+
+    async def read(self, page, *, item_id: str) -> ProductSnapshot:  # type: ignore[no-untyped-def]
+        assert page is not None
+        result = self.snapshots.pop(0)
+        assert result.item_id == item_id
+        return result
+
+
+class NameInput:
+    def __init__(self, page: "Page") -> None:
+        self.page = page
+
+    async def wait_for(self, *, state: str) -> None:
+        assert state == "visible"
+
+    async def input_value(self) -> str:
+        return self.page.title
+
+    async def get_attribute(self, name: str) -> str | None:
+        assert name == "maxlength"
+        return "120"
+
+    async def click(self) -> None:
+        self.page.name_clicks += 1
+
+    async def press(self, key: str) -> None:
+        self.page.name_key_presses.append(key)
+        if key == "Control+A":
+            self.page.selection_all = True
+
+    async def press_sequentially(self, value: str, *, delay: int) -> None:
+        assert delay >= 0
+        assert self.page.selection_all is True
+        self.page.title = value
+        self.page.name_typed.append(value)
+
+
+class SubmitButton:
+    def __init__(self, page: "Page") -> None:
+        self.page = page
+
+    async def wait_for(self, *, state: str) -> None:
+        assert state == "visible"
+
+    async def count(self) -> int:
+        return self.page.submit_button_count
+
+    async def click(self) -> None:
+        self.page.submit_clicks += 1
+        self.page.category_clicks += 0
+        if self.page.submit_error is not None:
+            raise self.page.submit_error
+
+
+class Context:
+    def __init__(self) -> None:
+        self.verification_pages: list[Page] = []
+
+    async def new_page(self) -> "Page":
+        page = Page(context=self)
+        self.verification_pages.append(page)
+        return page
+
+
+class Page:
+    def __init__(self, *, context: Context | None = None) -> None:
+        self.context = context or Context()
+        self.url = "about:blank"
+        self.title = OLD_TITLE
+        self.selection_all = False
+        self.name_clicks = 0
+        self.name_key_presses: list[str] = []
+        self.name_typed: list[str] = []
+        self.category_clicks = 0
+        self.submit_clicks = 0
+        self.submit_button_count = 1
+        self.submit_error: Exception | None = None
+        self.closed = False
+
+    async def goto(self, url: str, *, wait_until: str) -> None:
+        assert wait_until == "domcontentloaded"
+        self.url = url
+
+    def get_by_label(self, label: str, *, exact: bool) -> NameInput:
+        assert label == "名称"
+        assert exact is True
+        return NameInput(self)
+
+    def get_by_role(self, role: str, *, name, exact: bool) -> SubmitButton:  # type: ignore[no-untyped-def]
+        assert role == "button"
+        assert name.search("发送进行审核")
+        assert exact is True
+        return SubmitButton(self)
+
+    async def wait_for_timeout(self, milliseconds: int) -> None:
+        assert milliseconds >= 0
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class Observer:
+    def __init__(self, page: Page) -> None:
+        self.page = page
+        self.sample = ContractSample()
+
+    @asynccontextmanager
+    async def observe(self):  # type: ignore[no-untyped-def]
+        yield self.sample
+
+
+async def verify_company(company_id: str) -> None:
+    assert company_id == "3510821"
+
+
+class FieldLocator:
+    def __init__(self, value: str, *, text_only: bool = False) -> None:
+        self.value = value
+        self.text_only = text_only
+
+    async def wait_for(self, *, state: str) -> None:
+        assert state == "visible"
+
+    async def input_value(self) -> str:
+        if self.text_only:
+            raise RuntimeError("not an input")
+        return self.value
+
+    async def inner_text(self) -> str:
+        return self.value
+
+
+class BodyLocator:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    async def inner_text(self) -> str:
+        return self.text
+
+
+class SemanticPage:
+    def __init__(self) -> None:
+        self.url = "https://seller.ozon.ru/app/products/5481494754/edit/general-info"
+        self.fields = {
+            "货号": "CJB2731A3@#839",
+            "名称": "Пеналы",
+            "类别和类型": "文具 > 笔盒 > 铅笔盒",
+            "您的价格": "19,86",
+            "折扣前价格": "39,72",
+            "包装长度，毫米": "260",
+            "包装宽度，毫米": "100",
+            "包装高度，毫米": "30",
+            "含包装重量，克": "165",
+        }
+        self.body = "商品编辑 审核中"
+
+    def get_by_label(self, label: str, *, exact: bool) -> FieldLocator:
+        assert exact is True
+        if label not in self.fields:
+            raise RuntimeError(label)
+        return FieldLocator(self.fields[label], text_only=label == "类别和类型")
+
+    def locator(self, selector: str) -> BodyLocator:
+        assert selector == "body"
+        return BodyLocator(self.body)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_reader_reads_all_protected_fields_and_moderation() -> None:
+    result = await ProductSnapshotReader().read(
+        SemanticPage(), item_id="5481494754"
+    )
+
+    assert result == snapshot(title="Пеналы", moderation="under_review")
+
+
+@pytest.mark.asyncio
+async def test_snapshot_reader_fails_closed_when_required_field_is_missing() -> None:
+    page = SemanticPage()
+    del page.fields["含包装重量，克"]
+
+    with pytest.raises(PageChanged, match="含包装重量"):
+        await ProductSnapshotReader().read(page, item_id="5481494754")
+
+
+@pytest.mark.asyncio
+async def test_real_submitter_edits_then_clicks_exactly_once_without_tab() -> None:
+    page = Page()
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(
+            snapshot(),
+            snapshot(title="Пеналы", moderation="under_review"),
+        ),
+        observer_factory=Observer,
+        on_diagnostic_observed=observed.append,
+    )
+
+    result = await submitter.run(**TARGET)
+
+    assert result.after.title == "Пеналы"
+    assert result.changed_fields == ("moderation", "title")
+    assert page.name_clicks == 1
+    assert page.name_key_presses == ["Control+A"]
+    assert page.name_typed == ["Пеналы"]
+    assert "Tab" not in page.name_key_presses
+    assert page.category_clicks == 0
+    assert page.submit_clicks == 1
+    assert page.context.verification_pages[0].closed is True
+    assert observed[0]["outcome"] == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_submit_adapter_returns_submission_result_after_verified_run() -> None:
+    submitter = RealTitleSubmitter(
+        page=Page(),
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(
+            snapshot(),
+            snapshot(title="Пеналы", moderation="under_review"),
+        ),
+        observer_factory=Observer,
+    )
+
+    assert await submitter.submit(**TARGET) is SubmissionResult.ACCEPTED
+
+
+@pytest.mark.asyncio
+async def test_timeout_after_click_never_clicks_again() -> None:
+    page = Page()
+    page.submit_error = TimeoutError("result timeout")
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(snapshot(), snapshot()),
+        observer_factory=Observer,
+        on_diagnostic_observed=observed.append,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown, match="remote title was not updated"):
+        await submitter.run(**TARGET)
+
+    assert page.submit_clicks == 1
+    assert observed[0]["outcome"] == "uncertain"
+
+
+@pytest.mark.asyncio
+async def test_protected_field_drift_is_uncertain_and_never_retried() -> None:
+    page = Page()
+    changed = replace(
+        snapshot(title="Пеналы", moderation="under_review"),
+        category="Different category",
+    )
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(snapshot(), changed),
+        observer_factory=Observer,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown, match="protected fields changed"):
+        await submitter.run(**TARGET)
+
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_preflight_identity_mismatch_fails_before_edit_or_click() -> None:
+    page = Page()
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(replace(snapshot(), offer_id="wrong-offer")),
+        observer_factory=Observer,
+    )
+
+    with pytest.raises(PageChanged, match="offer does not match target"):
+        await submitter.run(**TARGET)
+
+    assert page.name_clicks == 0
+    assert page.submit_clicks == 0
+
+
+@pytest.mark.asyncio
+async def test_duplicate_submit_actions_fail_before_edit() -> None:
+    page = Page()
+    page.submit_button_count = 2
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(snapshot()),
+        observer_factory=Observer,
+    )
+
+    with pytest.raises(PageChanged, match="exactly one review submission action"):
+        await submitter.run(**TARGET)
+
+    assert page.name_clicks == 0
+    assert page.submit_clicks == 0

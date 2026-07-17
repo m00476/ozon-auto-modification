@@ -1,0 +1,374 @@
+"""One-shot live UI diagnostic for discovering the current Ozon write contract."""
+
+import inspect
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from ozon_repair.repair.contract_observer import (
+    ContractSample,
+    RealContractObserver,
+)
+from ozon_repair.repair.worker import (
+    ConcurrentEdit,
+    InvalidTitle,
+    PageChanged,
+    SubmissionResult,
+)
+
+
+class RealSubmissionOutcomeUnknown(RuntimeError):
+    """A live click occurred but remote state cannot be classified safely."""
+
+    def __init__(self, message: str, *, evidence: dict[str, object]) -> None:
+        super().__init__(message)
+        self.evidence = evidence
+
+
+@dataclass(frozen=True)
+class ProductSnapshot:
+    item_id: str
+    offer_id: str
+    title: str
+    category: str
+    price: str
+    original_price: str
+    length: str
+    width: str
+    height: str
+    weight: str
+    moderation: str
+
+
+@dataclass(frozen=True)
+class RealDiagnosticResult:
+    before: ProductSnapshot
+    after: ProductSnapshot
+    contract: ContractSample
+    changed_fields: tuple[str, ...]
+
+
+class ProductSnapshotReader:
+    """Read the exact protected fields shown by the Seller edit page."""
+
+    LABELS = {
+        "offer_id": "货号",
+        "title": "名称",
+        "category": "类别和类型",
+        "price": "您的价格",
+        "original_price": "折扣前价格",
+        "length": "包装长度，毫米",
+        "width": "包装宽度，毫米",
+        "height": "包装高度，毫米",
+        "weight": "含包装重量，克",
+    }
+
+    async def read(self, page: Any, *, item_id: str) -> ProductSnapshot:
+        if f"/products/{item_id}/" not in str(page.url):
+            raise PageChanged("product page item does not match target")
+        values: dict[str, str] = {}
+        for field_name, label in self.LABELS.items():
+            values[field_name] = await self._read_labeled_value(page, label)
+        body = await page.locator("body").inner_text()
+        moderation = self._moderation(str(body))
+        return ProductSnapshot(item_id=item_id, moderation=moderation, **values)
+
+    @staticmethod
+    async def _read_labeled_value(page: Any, label: str) -> str:
+        try:
+            locator = page.get_by_label(label, exact=True)
+            await locator.wait_for(state="visible")
+            try:
+                value = await locator.input_value()
+            except Exception:
+                value = await locator.inner_text()
+        except Exception as error:
+            raise PageChanged(f"required product field is unavailable: {label}") from error
+        normalized = str(value).strip()
+        if not normalized:
+            raise PageChanged(f"required product field is empty: {label}")
+        return normalized
+
+    @staticmethod
+    def _moderation(body: str) -> str:
+        if any(marker in body for marker in ("审核中", "正在审核", "待审核")):
+            return "under_review"
+        if "发送进行审核" in body:
+            return "before_submission"
+        return "unknown"
+
+
+CompanyVerifier = Callable[[str], None | Awaitable[None]]
+EvidenceCallback = Callable[[dict[str, object]], None | Awaitable[None]]
+ObserverFactory = Callable[[Any], RealContractObserver]
+
+
+class RealTitleSubmitter:
+    """Edit one title through live UI, click once, then reconcile remotely."""
+
+    _PROTECTED_FIELDS = (
+        "offer_id",
+        "category",
+        "price",
+        "original_price",
+        "length",
+        "width",
+        "height",
+        "weight",
+    )
+
+    def __init__(
+        self,
+        *,
+        page: Any,
+        verify_company: CompanyVerifier,
+        snapshot_reader: ProductSnapshotReader | Any | None = None,
+        observer_factory: ObserverFactory = RealContractObserver,
+        on_submission_started: EvidenceCallback | None = None,
+        on_diagnostic_observed: EvidenceCallback | None = None,
+        seller_base_url: str = "https://seller.ozon.ru",
+        result_wait_ms: int = 2_000,
+    ) -> None:
+        if result_wait_ms < 0:
+            raise ValueError("result_wait_ms cannot be negative")
+        self._page = page
+        self._verify_company = verify_company
+        self._snapshot_reader = snapshot_reader or ProductSnapshotReader()
+        self._observer_factory = observer_factory
+        self._on_submission_started = on_submission_started
+        self._on_diagnostic_observed = on_diagnostic_observed
+        self._seller_base_url = seller_base_url.rstrip("/")
+        self._result_wait_ms = result_wait_ms
+
+    async def submit(
+        self,
+        *,
+        item_id: str,
+        expected_old_name: str,
+        new_name: str,
+        company_id: str,
+        offer_id: str = "CJB2731A3@#839",
+    ) -> SubmissionResult:
+        await self.run(
+            item_id=item_id,
+            offer_id=offer_id,
+            expected_old_name=expected_old_name,
+            new_name=new_name,
+            company_id=company_id,
+        )
+        return SubmissionResult.ACCEPTED
+
+    async def run(
+        self,
+        *,
+        item_id: str,
+        offer_id: str,
+        expected_old_name: str,
+        new_name: str,
+        company_id: str,
+    ) -> RealDiagnosticResult:
+        await self._verify_target_company(company_id)
+        edit_url = f"{self._seller_base_url}/app/products/{item_id}/edit/general-info"
+        await self._page.goto(edit_url, wait_until="domcontentloaded")
+        before = await self._snapshot_reader.read(self._page, item_id=item_id)
+        self._validate_preflight(
+            before,
+            offer_id=offer_id,
+            expected_old_name=expected_old_name,
+            new_name=new_name,
+        )
+        name_input = self._page.get_by_label("名称", exact=True)
+        await name_input.wait_for(state="visible")
+        submit_button = self._page.get_by_role(
+            "button",
+            name=re.compile("发送进行审核"),
+            exact=True,
+        )
+        await submit_button.wait_for(state="visible")
+        if await submit_button.count() != 1:
+            raise PageChanged("expected exactly one review submission action")
+
+        observer = self._observer_factory(self._page)
+        click_error: BaseException | None = None
+        async with observer.observe() as contract:
+            await name_input.click()
+            await name_input.press("Control+A")
+            await name_input.press_sequentially(new_name, delay=20)
+            await self._wait_for_stable_value(name_input, new_name)
+            await self._notify(
+                self._on_submission_started,
+                {
+                    "endpoint": "ui:发送进行审核",
+                    "item_id": item_id,
+                    "company_id": company_id,
+                    "changed_paths": ["title"],
+                    "click_count": 1,
+                },
+            )
+            try:
+                await submit_button.click()
+            except BaseException as error:
+                click_error = error
+            await self._page.wait_for_timeout(self._result_wait_ms)
+
+        after: ProductSnapshot | None = None
+        verification_error: BaseException | None = None
+        verification_page = None
+        try:
+            verification_page = await self._page.context.new_page()
+            await verification_page.goto(edit_url, wait_until="domcontentloaded")
+            after = await self._snapshot_reader.read(verification_page, item_id=item_id)
+        except BaseException as error:
+            verification_error = error
+        finally:
+            if verification_page is not None:
+                try:
+                    await verification_page.close()
+                except BaseException as error:
+                    if verification_error is None:
+                        verification_error = error
+
+        evidence = self._evidence(
+            before=before,
+            after=after,
+            contract=contract,
+            item_id=item_id,
+            offer_id=offer_id,
+            company_id=company_id,
+            outcome="accepted",
+        )
+        if verification_error is not None or after is None:
+            await self._raise_uncertain(
+                "remote product state could not be read",
+                evidence=evidence,
+                cause=verification_error or click_error,
+            )
+        assert after is not None
+        changed_fields = self._changed_fields(before, after)
+        evidence["verification"] = {
+            "before": asdict(before),
+            "after": asdict(after),
+            "changed_fields": list(changed_fields),
+        }
+        protected_changes = tuple(
+            field_name
+            for field_name in self._PROTECTED_FIELDS
+            if getattr(before, field_name) != getattr(after, field_name)
+        )
+        if after.title != new_name:
+            await self._raise_uncertain(
+                "remote title was not updated",
+                evidence=evidence,
+                cause=click_error,
+            )
+        if protected_changes:
+            await self._raise_uncertain(
+                "protected fields changed after title submission",
+                evidence=evidence,
+                cause=click_error,
+            )
+        if after.moderation != "under_review":
+            await self._raise_uncertain(
+                "remote moderation state is not explicit",
+                evidence=evidence,
+                cause=click_error,
+            )
+        await self._notify(self._on_diagnostic_observed, evidence)
+        return RealDiagnosticResult(before, after, contract, changed_fields)
+
+    @staticmethod
+    def _validate_preflight(
+        before: ProductSnapshot,
+        *,
+        offer_id: str,
+        expected_old_name: str,
+        new_name: str,
+    ) -> None:
+        if before.offer_id != offer_id:
+            raise PageChanged("product offer does not match target")
+        if before.title != expected_old_name:
+            raise ConcurrentEdit("product title changed before live diagnostic")
+        normalized = new_name.strip()
+        if not normalized:
+            raise InvalidTitle("title is empty")
+        if normalized != new_name:
+            raise InvalidTitle("title has surrounding whitespace")
+
+    async def _wait_for_stable_value(self, name_input: Any, expected: str) -> None:
+        stable = 0
+        for _ in range(100):
+            if await name_input.input_value() == expected:
+                stable += 1
+                if stable == 5:
+                    return
+            else:
+                stable = 0
+            await self._page.wait_for_timeout(100)
+        raise PageChanged("edited title did not remain stable before submission")
+
+    async def _verify_target_company(self, company_id: str) -> None:
+        result = self._verify_company(company_id)
+        if inspect.isawaitable(result):
+            await result
+
+    async def _raise_uncertain(
+        self,
+        message: str,
+        *,
+        evidence: dict[str, object],
+        cause: BaseException | None,
+    ) -> None:
+        evidence["outcome"] = "uncertain"
+        await self._notify(self._on_diagnostic_observed, evidence)
+        error = RealSubmissionOutcomeUnknown(message, evidence=evidence)
+        if cause is not None:
+            raise error from cause
+        raise error
+
+    @staticmethod
+    def _changed_fields(
+        before: ProductSnapshot, after: ProductSnapshot
+    ) -> tuple[str, ...]:
+        return tuple(sorted(
+            field_name
+            for field_name in ProductSnapshot.__dataclass_fields__
+            if getattr(before, field_name) != getattr(after, field_name)
+        ))
+
+    @staticmethod
+    def _evidence(
+        *,
+        before: ProductSnapshot,
+        after: ProductSnapshot | None,
+        contract: ContractSample,
+        item_id: str,
+        offer_id: str,
+        company_id: str,
+        outcome: str,
+    ) -> dict[str, object]:
+        verification: dict[str, object] = {"before": asdict(before)}
+        if after is not None:
+            verification["after"] = asdict(after)
+        return {
+            "target": {
+                "item_id": item_id,
+                "offer_id": offer_id,
+                "company_id": company_id,
+            },
+            "click_count": 1,
+            "outcome": outcome,
+            "contract": contract.to_evidence(),
+            "verification": verification,
+        }
+
+    @staticmethod
+    async def _notify(
+        callback: EvidenceCallback | None,
+        evidence: dict[str, object],
+    ) -> None:
+        if callback is None:
+            return
+        result = callback(evidence)
+        if inspect.isawaitable(result):
+            await result
