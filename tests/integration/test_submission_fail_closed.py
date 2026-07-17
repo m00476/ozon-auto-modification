@@ -75,10 +75,12 @@ class RecordingWorker:
         expected_old_name: str,
         new_name: str,
         company_id: str,
+        offer_id: str,
     ) -> SubmissionResult:
         assert expected_old_name.startswith("Old ")
         assert new_name == "Новое название"
         assert company_id == "company-1"
+        assert offer_id == f"offer-{item_id.rsplit('-', 1)[1]}"
         self.item_ids.append(item_id)
         assert self.hooks is not None
         self.hooks.draft_saved(

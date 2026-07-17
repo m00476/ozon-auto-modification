@@ -179,3 +179,35 @@ def test_database_only_and_submission_flags_are_mutually_exclusive(tmp_path) -> 
                 "--enable-submission",
             ]
         )
+
+
+def test_diagnostic_cli_requires_submission_flag(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    with pytest.raises(SystemExit):
+        run(
+            [
+                "--data-dir",
+                str(tmp_path),
+                "--real-contract-diagnostic",
+            ]
+        )
+
+
+def test_diagnostic_mode_route_refuses_batch_confirmation(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    spy = SubmissionSpy()
+    settings = AppSettings(
+        data_dir=tmp_path,
+        submission_enabled=True,
+        real_contract_diagnostic=True,
+    )
+    app = create_app(settings, AppDependencies(submissions=spy))
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/api/submission-runs/7/confirm-canary",
+            headers={"X-CSRF-Token": app.state.csrf_token},
+            json={"reviewer_name": "马允杰", "confirmed": True},
+        )
+
+    assert response.status_code == 409
+    assert "never continues" in response.json()["error"]
+    assert spy.confirmations == []

@@ -27,6 +27,7 @@ from ozon_repair.ozon.transport import (
     ServerUnavailable,
 )
 from ozon_repair.repair.browser_requests import BrowserRequestTransport
+from ozon_repair.repair.real_diagnostic import RealTitleSubmitter
 from ozon_repair.repair.worker import RepairWorker, SubmissionResult
 from ozon_repair.repositories.accounts import AccountRepository
 from ozon_repair.repositories.errors import ProductErrorRepository
@@ -104,6 +105,7 @@ class _ManagedSubmissionWorker:
     expected_target: ScanTarget
     verify_company: Callable[[str], Awaitable[None]]
     hooks: SubmissionHooks
+    real_contract_diagnostic: bool = False
 
     async def submit(
         self,
@@ -112,6 +114,7 @@ class _ManagedSubmissionWorker:
         expected_old_name: str,
         new_name: str,
         company_id: str,
+        offer_id: str = "",
     ) -> SubmissionResult:
         if self.selected_target != self.expected_target:
             raise ScanTargetRejected("submission target changed")
@@ -130,19 +133,28 @@ class _ManagedSubmissionWorker:
         inner_error: BaseException | None = None
         if first_cancel is None:
             try:
-                transport = BrowserRequestTransport(page)
-                worker = RepairWorker(
-                    page=page,
-                    verify_company=self.verify_company,
-                    request_transport=transport,
-                    on_draft_saved=self.hooks.draft_saved,
-                    on_submission_started=self.hooks.submission_started,
-                )
+                if self.real_contract_diagnostic:
+                    worker = RealTitleSubmitter(
+                        page=page,
+                        verify_company=self.verify_company,
+                        on_submission_started=self.hooks.submission_started,
+                        on_diagnostic_observed=self.hooks.diagnostic_observed,
+                    )
+                else:
+                    transport = BrowserRequestTransport(page)
+                    worker = RepairWorker(
+                        page=page,
+                        verify_company=self.verify_company,
+                        request_transport=transport,
+                        on_draft_saved=self.hooks.draft_saved,
+                        on_submission_started=self.hooks.submission_started,
+                    )
                 result = await worker.submit(
                     item_id=item_id,
                     expected_old_name=expected_old_name,
                     new_name=new_name,
                     company_id=company_id,
+                    offer_id=offer_id,
                 )
             except asyncio.CancelledError as error:
                 first_cancel = error
@@ -327,6 +339,7 @@ class LocalSubmissionService:
     sessions: BrowserSessionManager | None = None
     observer: object | None = None
     redact: Callable[[str], str] = str
+    real_contract_diagnostic: bool = False
     _account_locks: dict[int, asyncio.Lock] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -341,6 +354,10 @@ class LocalSubmissionService:
     async def confirm_and_continue(
         self, run_id: int, reviewer_name: str
     ) -> SubmissionRunDetail:
+        if self.real_contract_diagnostic:
+            raise FormalModeDisabled(
+                "real contract diagnostic mode never continues beyond one canary"
+            )
         detail = self.repository.get(run_id)
         if detail.run.state is not SubmissionState.AWAITING_CANARY_CONFIRMATION:
             raise SubmissionConflict("Canary is not awaiting confirmation")
@@ -400,6 +417,7 @@ class LocalSubmissionService:
                 expected_target=target,
                 verify_company=verify_target_company,
                 hooks=hooks,
+                real_contract_diagnostic=self.real_contract_diagnostic,
             )
 
         def company_id_for_target(selected: ScanTarget) -> str:

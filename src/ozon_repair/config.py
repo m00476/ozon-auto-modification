@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class AppSettings(BaseModel):
@@ -16,6 +16,7 @@ class AppSettings(BaseModel):
     new_translation_sample_rate: float = Field(default=0.05, ge=0, le=1)
     log_retention_days: int = Field(default=30, ge=1)
     submission_enabled: bool = False
+    real_contract_diagnostic: bool = False
 
     @field_validator("host")
     @classmethod
@@ -23,3 +24,9 @@ class AppSettings(BaseModel):
         if value not in {"127.0.0.1", "localhost"}:
             raise ValueError("host must be 127.0.0.1 or localhost")
         return value
+
+    @model_validator(mode="after")
+    def diagnostic_requires_submission(self) -> "AppSettings":
+        if self.real_contract_diagnostic and not self.submission_enabled:
+            raise ValueError("real contract diagnostic requires submission_enabled")
+        return self

@@ -171,6 +171,7 @@ class FakeWorker:
         self.outcomes = outcomes
         self.emit_diagnostic = emit_diagnostic
         self.calls: list[tuple[int, str]] = []
+        self.offer_ids: list[str] = []
         self.hooks: SubmissionHooks | None = None
 
     async def submit(
@@ -180,11 +181,13 @@ class FakeWorker:
         expected_old_name: str,
         new_name: str,
         company_id: str,
+        offer_id: str,
     ) -> SubmissionResult:
         task_id = int(item_id.rsplit("-", 1)[1])
         assert expected_old_name == f"Old {task_id}"
         assert new_name == f"New {task_id}"
         self.calls.append((task_id, company_id))
+        self.offer_ids.append(offer_id)
         outcome = self.outcomes.get(task_id, SubmissionResult.ACCEPTED)
         if isinstance(outcome, Exception):
             raise outcome
@@ -234,6 +237,7 @@ async def test_canary_submits_once_then_pauses() -> None:
 
     assert result.run.state is SubmissionState.AWAITING_CANARY_CONFIRMATION
     assert worker.calls == [(1, "company-1")]
+    assert worker.offer_ids == ["offer-1"]
     assert repository.claim_next_calls == 0
     assert repository.submitted == [1]
     assert repository.events == [

@@ -34,6 +34,7 @@ class SubmissionWorker(Protocol):
         expected_old_name: str,
         new_name: str,
         company_id: str,
+        offer_id: str,
     ) -> SubmissionResult: ...
 
 
@@ -112,6 +113,7 @@ class SubmissionService:
                 expected_old_name=item.original_name,
                 new_name=item.proposed_name,
                 company_id=company_id,
+                offer_id=item.offer_id,
             )
         except (ConcurrentEdit, InvalidTitle, PageChanged) as error:
             self._repository.record_failure(

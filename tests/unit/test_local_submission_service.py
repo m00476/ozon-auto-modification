@@ -22,7 +22,7 @@ from ozon_repair.submissions.models import (
     SubmissionState,
 )
 from ozon_repair.submissions.service import SubmissionHooks
-from ozon_repair.web.services import LocalSubmissionService
+from ozon_repair.web.services import FormalModeDisabled, LocalSubmissionService
 
 CONCURRENCY_TIMEOUT_SECONDS = 1.0
 
@@ -164,6 +164,9 @@ class FakeInnerWorker:
         self.page = kwargs["page"]
         self.transport = kwargs.get("request_transport")
         self.verify_company = kwargs["verify_company"]
+        self.on_submission_started = kwargs.get("on_submission_started")
+        self.on_diagnostic_observed = kwargs.get("on_diagnostic_observed")
+        self.offer_ids: list[str] = []
 
     async def submit(
         self,
@@ -172,8 +175,10 @@ class FakeInnerWorker:
         expected_old_name: str,
         new_name: str,
         company_id: str,
+        offer_id: str,
     ) -> SubmissionResult:
         await self.verify_company(company_id)  # type: ignore[misc]
+        self.offer_ids.append(offer_id)
         outcome = self.owner.outcomes.get(item_id)
         if isinstance(outcome, WorkerGate):
             outcome.entered.set()
@@ -211,6 +216,7 @@ async def _production_submission_service(
     *,
     repository: object | None = None,
     close_error: Exception | None = None,
+    real_contract_diagnostic: bool = False,
 ) -> tuple[
     LocalSubmissionService,
     object,
@@ -228,6 +234,7 @@ async def _production_submission_service(
     workers = InnerWorkerFactory()
     transports = TransportFactory()
     monkeypatch.setattr(services_module, "RepairWorker", workers)
+    monkeypatch.setattr(services_module, "RealTitleSubmitter", workers)
     monkeypatch.setattr(
         services_module,
         "BrowserRequestTransport",
@@ -239,6 +246,7 @@ async def _production_submission_service(
         accounts=FakeSubmissionAccounts(),  # type: ignore[arg-type]
         sessions=sessions,  # type: ignore[arg-type]
         observer=observer,
+        real_contract_diagnostic=real_contract_diagnostic,
     )
     core = await local._service_for(ScanTarget(1, 9))
     return (
@@ -257,7 +265,44 @@ def _hooks() -> SubmissionHooks:
     return SubmissionHooks(
         draft_saved=lambda evidence: None,
         submission_started=lambda evidence: None,
+        diagnostic_observed=lambda evidence: None,
     )
+
+
+@pytest.mark.asyncio
+async def test_diagnostic_mode_uses_direct_submitter_without_request_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, core, _, _, _, _, workers, transports = await _production_submission_service(
+        monkeypatch,
+        real_contract_diagnostic=True,
+    )
+    worker = core._worker_factory(ScanTarget(1, 9), _hooks())  # type: ignore[attr-defined]
+
+    result = await worker.submit(
+        item_id="item-1",
+        offer_id="offer-1",
+        expected_old_name="Old",
+        new_name="New",
+        company_id="company-1",
+    )
+
+    assert result is SubmissionResult.ACCEPTED
+    assert len(workers.instances) == 1
+    assert workers.instances[0].offer_ids == ["offer-1"]
+    assert transports.instances == []
+
+
+@pytest.mark.asyncio
+async def test_diagnostic_mode_refuses_confirm_and_continue_before_repository_access() -> None:
+    local = LocalSubmissionService(
+        repository=object(),  # type: ignore[arg-type]
+        accounts=FakeSubmissionAccounts(),  # type: ignore[arg-type]
+        real_contract_diagnostic=True,
+    )
+
+    with pytest.raises(FormalModeDisabled, match="never continues"):
+        await local.confirm_and_continue(15, "马允杰")
 
 
 def _retirement_item(task_id: int, position: int) -> SubmissionItem:

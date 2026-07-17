@@ -83,6 +83,7 @@ class RepairWorker:
         expected_old_name: str,
         new_name: str,
         company_id: str,
+        offer_id: str | None = None,
     ) -> SubmissionResult:
         transport = self._request_transport
         if transport is None:

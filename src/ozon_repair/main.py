@@ -137,6 +137,7 @@ def build_production_dependencies(settings: AppSettings) -> AppDependencies:
             LocalSubmissionService(
                 repository=SubmissionRepository(factory),
                 accounts=account_repository,
+                real_contract_diagnostic=settings.real_contract_diagnostic,
             )
             if settings.submission_enabled
             else None
@@ -445,6 +446,11 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         x_csrf_token: str = Header(default=""),
     ):
         service = require_submission()
+        if settings.real_contract_diagnostic:
+            raise HTTPException(
+                409,
+                "real contract diagnostic mode never continues beyond one canary",
+            )
         tasks: dict[int, asyncio.Task[SubmissionRunDetail]] = app.state.submission_tasks
         existing = tasks.get(run_id)
         if existing is not None and not existing.done():
@@ -537,12 +543,20 @@ def run(argv: list[str] | None = None) -> None:
         action="store_true",
         help="explicitly enable real Ozon title submission",
     )
+    parser.add_argument(
+        "--real-contract-diagnostic",
+        action="store_true",
+        help="allow one direct-UI canary for redacted contract discovery",
+    )
     args = parser.parse_args(argv)
     if args.database_only and args.enable_submission:
         parser.error("--database-only cannot be combined with --enable-submission")
+    if args.real_contract_diagnostic and not args.enable_submission:
+        parser.error("--real-contract-diagnostic requires --enable-submission")
     settings = AppSettings(
         data_dir=args.data_dir,
         submission_enabled=args.enable_submission,
+        real_contract_diagnostic=args.real_contract_diagnostic,
     )
     dependencies = build_production_dependencies(settings) if args.database_only else None
     uvicorn.run(
