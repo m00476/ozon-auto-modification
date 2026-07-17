@@ -1,0 +1,45 @@
+{
+  "items": [
+    {
+      "id": 102,
+      "offer_id": "offer-2",
+      "name": "Fallback product",
+      "sku": 9002,
+      "description_category_id": 202,
+      "type_id": 302,
+      "errors": [],
+      "statuses": {
+        "status": "declined",
+        "status_failed": true,
+        "moderate_status": "declined",
+        "validation_status": "pending",
+        "status_name": "Needs attention",
+        "status_description": "Status-only evidence",
+        "status_tooltip": "Open the product"
+      }
+    },
+    {
+      "id": 101,
+      "offer_id": "offer-1",
+      "name": "Explicit error product",
+      "sku": 9001,
+      "description_category_id": 201,
+      "type_id": 301,
+      "errors": [
+        {
+          "code": "name_error",
+          "field": "name",
+          "attribute_id": 1,
+          "message": "Fix the name",
+          "short_description": "Name problem"
+        },
+        {
+          "code": "image_error",
+          "field": "images",
+          "message": "Add an image"
+        }
+      ],
+      "statuses": {"status": "declined"}
+    }
+  ]
+}
