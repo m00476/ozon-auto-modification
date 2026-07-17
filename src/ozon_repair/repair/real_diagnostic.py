@@ -219,6 +219,7 @@ class RealTitleSubmitter:
         async with observer.observe() as contract:
             await name_input.click()
             await name_input.press("Control+A")
+            await name_input.press("Backspace")
             await name_input.press_sequentially(new_name, delay=20)
             await self._wait_for_stable_value(name_input, new_name)
             await self._notify(

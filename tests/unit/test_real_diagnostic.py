@@ -70,10 +70,13 @@ class NameInput:
         self.page.name_key_presses.append(key)
         if key == "Control+A":
             self.page.selection_all = True
+        elif key == "Backspace" and self.page.selection_all:
+            self.page.title = ""
+            self.page.selection_all = False
 
     async def press_sequentially(self, value: str, *, delay: int) -> None:
         assert delay >= 0
-        assert self.page.selection_all is True
+        assert self.page.title == ""
         self.page.title = value
         self.page.name_typed.append(value)
 
@@ -246,7 +249,7 @@ async def test_real_submitter_edits_then_clicks_exactly_once_without_tab() -> No
     assert result.after.title == "Пеналы"
     assert result.changed_fields == ("moderation", "title")
     assert page.name_clicks == 1
-    assert page.name_key_presses == ["Control+A"]
+    assert page.name_key_presses == ["Control+A", "Backspace"]
     assert page.name_typed == ["Пеналы"]
     assert "Tab" not in page.name_key_presses
     assert page.category_clicks == 0
