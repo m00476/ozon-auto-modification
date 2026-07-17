@@ -12,6 +12,8 @@
 
 ### Task 1: Replace route teardown with a persistent deny/capture guard
 
+**Execution note:** Tasks 1 and 2 are one atomic implementation checkpoint. A persistent page guard intentionally blocks the old `page.evaluate(fetch(...))` replay, so do not create an intermediate commit or claim integration-green status until Task 2 replaces replay with `APIRequestContext`.
+
 **Files:**
 - Modify: `src/ozon_repair/repair/browser_requests.py`
 - Modify: `tests/unit/test_browser_requests.py`
@@ -72,22 +74,19 @@ Preserve captured-error precedence and cancellation propagation. Remove `Capture
 Run:
 
 ```powershell
-& 'D:\ozon_zidongxiugai\.venv\Scripts\python.exe' -m pytest -q tests/unit/test_browser_requests.py tests/unit/test_repair_worker.py tests/integration/test_repair_page.py --basetemp=pytest-temp-persistent-guard-task1
+& 'D:\ozon_zidongxiugai\.venv\Scripts\python.exe' -m pytest -q tests/unit/test_browser_requests.py -k "capture or persistent or deny_only or never_unroute" --basetemp=pytest-temp-persistent-guard-task1
 & 'D:\ozon_zidongxiugai\.venv\Scripts\python.exe' -m ruff check src/ozon_repair/repair/browser_requests.py tests/unit/test_browser_requests.py tests/integration/test_repair_page.py
 & 'D:\ozon_zidongxiugai\.venv\Scripts\python.exe' -m compileall -q src/ozon_repair/repair/browser_requests.py tests/unit/test_browser_requests.py tests/integration/test_repair_page.py
 git diff --check
 ```
 
-Expected: all focused tests pass, Ruff reports `All checks passed!`, compileall and diff check exit zero.
+Expected: the capture-only tests pass, Ruff reports `All checks passed!`, compileall and diff check exit zero. Replay/integration verification is intentionally deferred to Task 2 in the same atomic checkpoint.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: Continue directly to Task 2 without committing**
 
-```powershell
-git add src/ozon_repair/repair/browser_requests.py tests/unit/test_browser_requests.py tests/integration/test_repair_page.py
-git commit -m "fix: keep submission write guard installed"
-```
+Do not leave or publish the branch at this intermediate state. The old page-evaluate replay is incompatible with the persistent guard and must be replaced before the checkpoint commit.
 
-### Task 2: Replay through the browser context API client
+### Task 2: Complete the atomic checkpoint with browser-context API replay
 
 **Files:**
 - Modify: `src/ozon_repair/repair/browser_requests.py`
