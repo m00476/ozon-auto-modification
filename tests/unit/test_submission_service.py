@@ -66,6 +66,7 @@ class FakeSubmissionRepository:
         self.submitted: list[int] = []
         self.failures: list[tuple[int, bool, TaskStatus]] = []
         self.events: list[tuple[str, int]] = []
+        self.diagnostics: list[tuple[int, dict[str, object]]] = []
 
     def create(self, target: ScanTarget, review_batch_id: int) -> SubmissionRun:
         assert target == ScanTarget(1, 1)
@@ -88,6 +89,13 @@ class FakeSubmissionRepository:
     ) -> None:
         assert run_id == 1 and evidence["item_id"] == f"item-{task_id}"
         self.events.append(("submission_started", task_id))
+
+    def record_diagnostic_evidence(
+        self, run_id: int, task_id: int, evidence: dict[str, object]
+    ) -> None:
+        assert run_id == 1
+        self.diagnostics.append((task_id, evidence))
+        self.events.append(("diagnostic", task_id))
 
     def record_submitted(self, run_id: int, task_id: int) -> SubmissionRun:
         assert run_id == 1
@@ -157,8 +165,11 @@ class FakeSubmissionRepository:
 
 
 class FakeWorker:
-    def __init__(self, outcomes: dict[int, object]) -> None:
+    def __init__(
+        self, outcomes: dict[int, object], *, emit_diagnostic: bool = False
+    ) -> None:
         self.outcomes = outcomes
+        self.emit_diagnostic = emit_diagnostic
         self.calls: list[tuple[int, str]] = []
         self.hooks: SubmissionHooks | None = None
 
@@ -184,6 +195,15 @@ class FakeWorker:
         self.hooks.submission_started(
             {"item_id": item_id, "changed_paths": ["name"]}
         )
+        if self.emit_diagnostic:
+            self.hooks.diagnostic_observed(
+                {
+                    "item_id": item_id,
+                    "click_count": 1,
+                    "outcome": "accepted",
+                    "contract": {"events": []},
+                }
+            )
         assert isinstance(outcome, SubmissionResult)
         return outcome
 
@@ -220,6 +240,37 @@ async def test_canary_submits_once_then_pauses() -> None:
         ("claim", 1),
         ("draft_saved", 1),
         ("submission_started", 1),
+        ("submitted", 1),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_canary_persists_diagnostic_evidence_before_submitted_state() -> None:
+    repository = FakeSubmissionRepository()
+    worker = FakeWorker({}, emit_diagnostic=True)
+
+    result = await _service(repository, worker).submit_canary(
+        ScanTarget(1, 1), review_batch_id=1
+    )
+
+    assert result.run.state is SubmissionState.AWAITING_CANARY_CONFIRMATION
+    assert repository.claim_next_calls == 0
+    assert repository.diagnostics == [
+        (
+            1,
+            {
+                "item_id": "item-1",
+                "click_count": 1,
+                "outcome": "accepted",
+                "contract": {"events": []},
+            },
+        )
+    ]
+    assert repository.events == [
+        ("claim", 1),
+        ("draft_saved", 1),
+        ("submission_started", 1),
+        ("diagnostic", 1),
         ("submitted", 1),
     ]
 

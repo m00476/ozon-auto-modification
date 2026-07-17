@@ -212,6 +212,134 @@ def test_repository_rejects_sensitive_evidence(tmp_path) -> None:  # type: ignor
         )
 
 
+def test_repository_merges_redacted_diagnostic_without_changing_phase(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    item = repository.claim_canary(run.id)
+    repository.record_submission_started(
+        run.id,
+        item.task_id,
+        {"item_id": item.item_id, "changed_paths": ["title"]},
+    )
+
+    repository.record_diagnostic_evidence(
+        run.id,
+        item.task_id,
+        {
+            "target": {
+                "company_id": "company-1",
+                "item_id": item.item_id,
+                "offer_id": item.offer_id,
+            },
+            "click_count": 1,
+            "outcome": "accepted",
+            "contract": {"events": []},
+        },
+    )
+
+    stored = repository.get(run.id).items[0]
+    assert stored.phase is SubmissionPhase.SUBMITTING
+    assert stored.evidence["submission"]["item_id"] == item.item_id
+    assert stored.evidence["diagnostic"]["click_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        {"nested": {"authorization": "secret"}},
+        {"value": "Bearer secret-value"},
+        {"value": "p8.212604839.secret-value"},
+        {"value": "sc1.secret-session"},
+    ],
+)
+def test_repository_rejects_sensitive_diagnostic_keys_and_values(
+    tmp_path, evidence: dict[str, object]
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    item = repository.claim_canary(run.id)
+    repository.record_submission_started(
+        run.id,
+        item.task_id,
+        {"item_id": item.item_id, "changed_paths": ["title"]},
+    )
+
+    with pytest.raises(ValueError, match="sensitive"):
+        repository.record_diagnostic_evidence(run.id, item.task_id, evidence)
+
+
+def test_rearm_verified_safe_canary_restores_only_failed_first_task(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    old_run = repository.create(ScanTarget(1, 1), database.batch_id)
+    item = repository.claim_canary(old_run.id)
+    repository.record_failure(
+        old_run.id,
+        item.task_id,
+        uncertain=False,
+        error_type="PageChanged",
+        error_message="captured submission template is invalid",
+        task_status=TaskStatus.PAGE_CHANGED,
+    )
+
+    repository.rearm_verified_safe_canary(
+        run_id=old_run.id,
+        task_id=item.task_id,
+        item_id=item.item_id,
+        offer_id=item.offer_id,
+        expected_original_name=item.original_name,
+        observed_remote_title=item.original_name,
+        confirmed_by="马允杰",
+    )
+
+    old_item = repository.get(old_run.id).items[0]
+    assert old_item.evidence["manual_remote_readback"]["confirmed_by"] == "马允杰"
+    assert old_item.evidence["manual_remote_readback"]["remote_title"] == item.original_name
+    with closing(database.factory()) as connection:  # type: ignore[operator]
+        rows = connection.execute(
+            "SELECT id, status, attempts, submitted_at FROM repair_tasks ORDER BY id"
+        ).fetchall()
+    assert [tuple(row) for row in rows] == [
+        (database.task_ids[0], TaskStatus.READY, 0, None),
+        (database.task_ids[1], TaskStatus.READY, 0, None),
+        (database.task_ids[2], TaskStatus.READY, 0, None),
+    ]
+    new_run = repository.create(ScanTarget(1, 1), database.batch_id)
+    assert new_run.id != old_run.id
+
+
+def test_rearm_refuses_item_that_reached_submission_checkpoint(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    item = repository.claim_canary(run.id)
+    repository.record_submission_started(
+        run.id,
+        item.task_id,
+        {"item_id": item.item_id, "changed_paths": ["title"]},
+    )
+    repository.record_failure(
+        run.id,
+        item.task_id,
+        uncertain=True,
+        error_type="TimeoutError",
+        error_message="outcome unknown",
+    )
+
+    with pytest.raises(SubmissionConflict, match="not a verified safe failure"):
+        repository.rearm_verified_safe_canary(
+            run_id=run.id,
+            task_id=item.task_id,
+            item_id=item.item_id,
+            offer_id=item.offer_id,
+            expected_original_name=item.original_name,
+            observed_remote_title=item.original_name,
+            confirmed_by="马允杰",
+        )
+
+
 def test_failure_stops_run_and_prevents_new_claim(tmp_path) -> None:  # type: ignore[no-untyped-def]
     database = _approved_review_database(tmp_path)
     repository = SubmissionRepository(database.factory)

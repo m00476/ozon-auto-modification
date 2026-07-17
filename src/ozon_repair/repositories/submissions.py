@@ -220,6 +220,59 @@ class SubmissionRepository:
             evidence=evidence,
         )
 
+    def record_diagnostic_evidence(
+        self,
+        run_id: int,
+        task_id: int,
+        evidence: dict[str, object],
+    ) -> None:
+        self._validate_evidence(evidence)
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    """SELECT evidence_json FROM submission_run_items
+                       WHERE run_id=? AND task_id=? AND state=? AND phase=?""",
+                    (
+                        run_id,
+                        task_id,
+                        SubmissionItemState.PROCESSING,
+                        SubmissionPhase.SUBMITTING,
+                    ),
+                ).fetchone()
+                if row is None:
+                    raise SubmissionConflict(
+                        "Submission diagnostic checkpoint is not available"
+                    )
+                merged = json.loads(row[0])
+                if not isinstance(merged, dict):
+                    raise SubmissionConflict("Submission evidence is invalid")
+                merged["diagnostic"] = evidence
+                cursor = connection.execute(
+                    """UPDATE submission_run_items SET evidence_json=?
+                       WHERE run_id=? AND task_id=? AND state=? AND phase=?""",
+                    (
+                        json.dumps(
+                            merged,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ),
+                        run_id,
+                        task_id,
+                        SubmissionItemState.PROCESSING,
+                        SubmissionPhase.SUBMITTING,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise SubmissionConflict(
+                        "Submission diagnostic checkpoint changed"
+                    )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
     def _transition_phase(
         self,
         run_id: int,
@@ -300,10 +353,127 @@ class SubmissionRepository:
             elif isinstance(value, list):
                 for item in value:
                     visit(item)
+            elif isinstance(value, str):
+                normalized = value.strip().casefold()
+                if normalized.startswith(("bearer ", "p8.", "sc1.")):
+                    raise ValueError("sensitive submission evidence is forbidden")
 
         if not isinstance(evidence, dict):
             raise ValueError("submission evidence must be an object")
         visit(evidence)
+
+    def rearm_verified_safe_canary(
+        self,
+        *,
+        run_id: int,
+        task_id: int,
+        item_id: str,
+        offer_id: str,
+        expected_original_name: str,
+        observed_remote_title: str,
+        confirmed_by: str,
+    ) -> None:
+        reviewer = " ".join(confirmed_by.split())
+        if not reviewer or len(reviewer) > 128:
+            raise SubmissionConflict("Safe canary recovery reviewer is invalid")
+        if observed_remote_title != expected_original_name:
+            raise SubmissionConflict("Remote title does not match the approved snapshot")
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    """SELECT sr.state, sr.shop_id, sri.state, sri.phase,
+                              sri.submission_started_at, sri.item_id, sri.offer_id,
+                              sri.original_name, sri.evidence_json,
+                              rt.status, rt.attempts, rt.submitted_at
+                       FROM submission_runs AS sr
+                       JOIN submission_run_items AS sri ON sri.run_id=sr.id
+                       JOIN repair_tasks AS rt ON rt.id=sri.task_id
+                       WHERE sr.id=? AND sri.task_id=?""",
+                    (run_id, task_id),
+                ).fetchone()
+                if row is None:
+                    raise SubmissionConflict("Safe canary recovery target is missing")
+                safe_failure = (
+                    row[0] == SubmissionState.STOPPED
+                    and row[2] == SubmissionItemState.FAILED
+                    and row[3] == SubmissionPhase.FAILED_SAFE
+                    and row[4] is None
+                    and row[5] == item_id
+                    and row[6] == offer_id
+                    and row[7] == expected_original_name
+                    and row[9] == TaskStatus.PAGE_CHANGED
+                    and row[10] == 1
+                    and row[11] is None
+                )
+                if not safe_failure:
+                    raise SubmissionConflict(
+                        "Submission item is not a verified safe failure"
+                    )
+                active = connection.execute(
+                    """SELECT 1 FROM submission_runs
+                       WHERE shop_id=? AND id<>? AND state IN (?, ?, ?, ?)""",
+                    (
+                        row[1],
+                        run_id,
+                        SubmissionState.CANARY_RUNNING,
+                        SubmissionState.AWAITING_CANARY_CONFIRMATION,
+                        SubmissionState.RUNNING,
+                        SubmissionState.STOP_REQUESTED,
+                    ),
+                ).fetchone()
+                if active is not None:
+                    raise SubmissionConflict(
+                        "Another submission run is active for this shop"
+                    )
+                evidence = json.loads(row[8])
+                if not isinstance(evidence, dict):
+                    raise SubmissionConflict("Submission evidence is invalid")
+                now = self._clock().isoformat()
+                evidence["manual_remote_readback"] = {
+                    "confirmed_by": reviewer,
+                    "confirmed_at": now,
+                    "remote_title": observed_remote_title,
+                    "outcome": "safe_failure",
+                }
+                self._validate_evidence(evidence)
+                item_cursor = connection.execute(
+                    """UPDATE submission_run_items SET evidence_json=?
+                       WHERE run_id=? AND task_id=? AND state=? AND phase=?
+                         AND submission_started_at IS NULL""",
+                    (
+                        json.dumps(
+                            evidence,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ),
+                        run_id,
+                        task_id,
+                        SubmissionItemState.FAILED,
+                        SubmissionPhase.FAILED_SAFE,
+                    ),
+                )
+                task_cursor = connection.execute(
+                    """UPDATE repair_tasks
+                       SET status=?, attempts=0, last_error_type=NULL,
+                           last_error_message=NULL, updated_at=?
+                       WHERE id=? AND item_id=? AND status=? AND attempts=1
+                         AND submitted_at IS NULL""",
+                    (
+                        TaskStatus.READY,
+                        now,
+                        task_id,
+                        item_id,
+                        TaskStatus.PAGE_CHANGED,
+                    ),
+                )
+                if item_cursor.rowcount != 1 or task_cursor.rowcount != 1:
+                    raise SubmissionConflict("Safe canary recovery target changed")
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
 
     def record_submitted(self, run_id: int, task_id: int) -> SubmissionRun:
         with closing(self._connection_factory()) as connection:

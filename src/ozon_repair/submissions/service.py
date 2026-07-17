@@ -23,6 +23,7 @@ from ozon_repair.submissions.models import (
 class SubmissionHooks:
     draft_saved: Callable[[dict[str, object]], None]
     submission_started: Callable[[dict[str, object]], None]
+    diagnostic_observed: Callable[[dict[str, object]], None] = lambda evidence: None
 
 
 class SubmissionWorker(Protocol):
@@ -94,6 +95,11 @@ class SubmissionService:
             ),
             submission_started=lambda evidence: (
                 self._repository.record_submission_started(
+                    run_id, item.task_id, evidence
+                )
+            ),
+            diagnostic_observed=lambda evidence: (
+                self._repository.record_diagnostic_evidence(
                     run_id, item.task_id, evidence
                 )
             ),
