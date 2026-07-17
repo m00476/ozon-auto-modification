@@ -89,6 +89,32 @@ async def test_worker_clicks_submit_without_editing_or_tabbing(worker_deps) -> N
 
 
 @pytest.mark.asyncio
+async def test_worker_uses_injected_transport_without_post_replay_refresh(
+    worker_deps,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # type: ignore[no-untyped-def]
+    transport = worker_deps["request_transport_factory"](
+        worker_deps.page,
+        expected_origin="https://seller.ozon.ru",
+    )
+    monkeypatch.setattr(type(transport), "__bool__", lambda self: False, raising=False)
+
+    result = await RepairWorker(
+        page=worker_deps.page,
+        verify_company=worker_deps.verify_company,
+        request_transport=transport,
+        request_transport_factory=lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("explicit transport must be reused")
+        ),
+    ).submit_validated_fixture()
+
+    assert result is SubmissionResult.ACCEPTED
+    assert worker_deps.page.visited_paths == [
+        "https://seller.ozon.ru/app/products/item-1/edit/general-info"
+    ]
+
+
+@pytest.mark.asyncio
 async def test_worker_patches_only_one_name_after_all_templates_validate(worker_deps) -> None:  # type: ignore[no-untyped-def]
     original_update = copy.deepcopy(worker_deps.page.update_request_payload)
     original_untouched = copy.deepcopy(worker_deps.page.untouched_fields)

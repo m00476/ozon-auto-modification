@@ -9,7 +9,6 @@ from ozon_repair.repair.worker import (
     ConcurrentEdit,
     InvalidTitle,
     PageChanged,
-    RepairWorker,
     SubmissionResult,
 )
 from ozon_repair.repositories.submissions import SubmissionRepository
@@ -26,10 +25,21 @@ class SubmissionHooks:
     submission_started: Callable[[dict[str, object]], None]
 
 
+class SubmissionWorker(Protocol):
+    async def submit(
+        self,
+        *,
+        item_id: str,
+        expected_old_name: str,
+        new_name: str,
+        company_id: str,
+    ) -> SubmissionResult: ...
+
+
 class WorkerFactory(Protocol):
     def __call__(
         self, target: ScanTarget, hooks: SubmissionHooks
-    ) -> RepairWorker: ...
+    ) -> SubmissionWorker: ...
 
 
 class SubmissionService:

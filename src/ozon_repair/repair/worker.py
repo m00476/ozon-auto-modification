@@ -52,6 +52,7 @@ class RepairWorker:
         screenshots: Any | None = None,
         diagnostics: Any | None = None,
         seller_base_url: str = "https://seller.ozon.ru",
+        request_transport: BrowserRequestTransport | None = None,
         request_transport_factory: RequestTransportFactory = BrowserRequestTransport,
         on_draft_saved: ProgressCallback | None = None,
         on_submission_started: ProgressCallback | None = None,
@@ -61,6 +62,7 @@ class RepairWorker:
         self._screenshots = screenshots
         self._diagnostics = diagnostics
         self._seller_base_url = seller_base_url.rstrip("/")
+        self._request_transport = request_transport
         self._request_transport_factory = request_transport_factory
         self._on_draft_saved = on_draft_saved
         self._on_submission_started = on_submission_started
@@ -82,10 +84,12 @@ class RepairWorker:
         new_name: str,
         company_id: str,
     ) -> SubmissionResult:
-        transport = self._request_transport_factory(
-            self._page,
-            expected_origin=self._seller_base_url,
-        )
+        transport = self._request_transport
+        if transport is None:
+            transport = self._request_transport_factory(
+                self._page,
+                expected_origin=self._seller_base_url,
+            )
         await self._verify_target_company(company_id)
         edit_url = (
             f"{self._seller_base_url}/app/products/{item_id}/edit/general-info"
@@ -200,9 +204,6 @@ class RepairWorker:
             item_id=item_id,
             company_id=company_id,
         )
-        await self._page.goto(edit_url, wait_until="domcontentloaded")
-        name_input = await self._name_input()
-        await self._wait_for_expected_name(name_input, new_name)
         return SubmissionResult.ACCEPTED
 
     async def _verify_target_company(self, company_id: str) -> None:

@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from ozon_repair.browser.company_observer import ListRequestCompanyObserver
@@ -26,14 +26,19 @@ from ozon_repair.ozon.transport import (
     RateLimited,
     ServerUnavailable,
 )
-from ozon_repair.repair.worker import RepairWorker
+from ozon_repair.repair.browser_requests import BrowserRequestTransport
+from ozon_repair.repair.worker import RepairWorker, SubmissionResult
 from ozon_repair.repositories.accounts import AccountRepository
 from ozon_repair.repositories.errors import ProductErrorRepository
 from ozon_repair.repositories.submissions import SubmissionConflict, SubmissionRepository
 from ozon_repair.repositories.tasks import TaskRepository
 from ozon_repair.reviews.service import ApprovedReview, PreparedReview
 from ozon_repair.submissions.models import SubmissionRunDetail, SubmissionState
-from ozon_repair.submissions.service import SubmissionHooks, SubmissionService
+from ozon_repair.submissions.service import (
+    SubmissionHooks,
+    SubmissionService,
+    SubmissionWorker,
+)
 
 SELLER_LOGIN_PAGE = "https://seller.ozon.ru/app/products/?filter=validation_state_fail"
 
@@ -52,6 +57,133 @@ class ScanTargetRejected(RuntimeError):
 
 class LoginRequiredForScan(RuntimeError):
     """The employee must complete login in the managed Chrome window."""
+
+
+class SubmissionPageCleanupError(RuntimeError):
+    """A dedicated submission page could not be retired safely."""
+
+
+def _add_secondary_error(primary: BaseException, secondary: BaseException) -> None:
+    primary.add_note(
+        f"secondary submission cleanup failure: {type(secondary).__name__}"
+    )
+
+
+async def _await_owned_task(
+    task: asyncio.Task[Any],
+    first_cancel: asyncio.CancelledError | None = None,
+) -> tuple[Any | None, BaseException | None, asyncio.CancelledError | None]:
+    owner = asyncio.current_task()
+    seen_cancel_requests = owner.cancelling() if first_cancel is not None else 0
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as error:
+            cancel_requests = owner.cancelling()
+            if cancel_requests > seen_cancel_requests:
+                if first_cancel is None:
+                    first_cancel = error
+                seen_cancel_requests = cancel_requests
+                continue
+            break
+        except BaseException:
+            break
+
+    try:
+        return task.result(), None, first_cancel
+    except BaseException as error:
+        return None, error, first_cancel
+
+
+@dataclass
+class _ManagedSubmissionWorker:
+    context: Any
+    sessions: BrowserSessionManager
+    account_id: int
+    selected_target: ScanTarget
+    expected_target: ScanTarget
+    verify_company: Callable[[str], Awaitable[None]]
+    hooks: SubmissionHooks
+
+    async def submit(
+        self,
+        *,
+        item_id: str,
+        expected_old_name: str,
+        new_name: str,
+        company_id: str,
+    ) -> SubmissionResult:
+        if self.selected_target != self.expected_target:
+            raise ScanTargetRejected("submission target changed")
+
+        create_task = asyncio.create_task(self.context.new_page())
+        page, create_error, first_cancel = await _await_owned_task(create_task)
+        if page is None:
+            if first_cancel is not None:
+                if create_error is not None:
+                    _add_secondary_error(first_cancel, create_error)
+                raise first_cancel
+            assert create_error is not None
+            raise create_error
+
+        result: SubmissionResult | None = None
+        inner_error: BaseException | None = None
+        if first_cancel is None:
+            try:
+                transport = BrowserRequestTransport(page)
+                worker = RepairWorker(
+                    page=page,
+                    verify_company=self.verify_company,
+                    request_transport=transport,
+                    on_draft_saved=self.hooks.draft_saved,
+                    on_submission_started=self.hooks.submission_started,
+                )
+                result = await worker.submit(
+                    item_id=item_id,
+                    expected_old_name=expected_old_name,
+                    new_name=new_name,
+                    company_id=company_id,
+                )
+            except asyncio.CancelledError as error:
+                first_cancel = error
+            except BaseException as error:
+                inner_error = error
+
+        cleanup_task = asyncio.create_task(self._close_or_retire(page))
+        _, cleanup_error, first_cancel = await _await_owned_task(
+            cleanup_task,
+            first_cancel,
+        )
+        if first_cancel is not None:
+            if inner_error is not None:
+                _add_secondary_error(first_cancel, inner_error)
+            if cleanup_error is not None:
+                _add_secondary_error(first_cancel, cleanup_error)
+            raise first_cancel
+        if inner_error is not None:
+            if cleanup_error is not None:
+                _add_secondary_error(inner_error, cleanup_error)
+            raise inner_error
+        if cleanup_error is not None:
+            raise cleanup_error
+        assert result is not None
+        return result
+
+    async def _close_or_retire(self, page: Any) -> None:
+        try:
+            await page.close()
+        except BaseException as page_error:
+            retirement_error: BaseException | None = None
+            try:
+                await self.sessions.close(account_id=self.account_id)
+            except BaseException as error:
+                retirement_error = error
+            cleanup_error = SubmissionPageCleanupError(
+                "dedicated submission page close failed; account was retired"
+            )
+            if retirement_error is not None:
+                _add_secondary_error(cleanup_error, retirement_error)
+            raise cleanup_error from page_error
 
 
 class AccountService(Protocol):
@@ -259,14 +391,15 @@ class LocalSubmissionService:
 
         def worker_factory(
             selected: ScanTarget, hooks: SubmissionHooks
-        ) -> RepairWorker:
-            if selected != target:
-                raise ScanTargetRejected("submission target changed")
-            return RepairWorker(
-                page=page,
+        ) -> SubmissionWorker:
+            return _ManagedSubmissionWorker(
+                context=context,
+                sessions=self.sessions,
+                account_id=account.id,
+                selected_target=selected,
+                expected_target=target,
                 verify_company=verify_target_company,
-                on_draft_saved=hooks.draft_saved,
-                on_submission_started=hooks.submission_started,
+                hooks=hooks,
             )
 
         def company_id_for_target(selected: ScanTarget) -> str:

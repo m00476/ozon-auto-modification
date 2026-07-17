@@ -85,6 +85,7 @@ def local_edit_server(
         "unknown_calls": 0,
         "trap_calls": 0,
         "received_cookie": None,
+        "edit_page_calls": 0,
         "server_writes": [],
         "tail_waiting": threading.Event(),
         "tail_release": threading.Event(),
@@ -92,6 +93,7 @@ def local_edit_server(
 
     @app.get("/app/products/{item_id}/edit/general-info", response_class=HTMLResponse)
     async def edit_page(item_id: str) -> str:
+        state["edit_page_calls"] = int(state["edit_page_calls"]) + 1
         page = """<!doctype html>
         <label for='name'>名称</label><input id='name' maxlength='120' value='__TITLE__'>
         <label for='price'>Price</label><input id='price' value='100'>
@@ -247,7 +249,8 @@ async def test_local_edit_page_changes_only_name() -> None:
             )
 
             assert result is SubmissionResult.ACCEPTED
-            assert await page.locator("#name").input_value() == "Новый заголовок"
+            assert state["edit_page_calls"] == 1
+            assert await page.locator("#name").input_value() == "Original"
             assert await page.locator("#price").input_value() == "100"
             assert await page.locator("#dimensions").input_value() == "10x20x30"
             assert await page.locator("#images").input_value() == "image-1,image-2"
@@ -379,7 +382,8 @@ async def test_local_edit_page_captures_click_before_delayed_replay() -> None:
                 "images": "image-1,image-2",
                 "attributes": "colour=blue",
             }
-            assert await page.locator("#name").input_value() == "Новый заголовок"
+            assert state["edit_page_calls"] == 1
+            assert await page.locator("#name").input_value() == "Original"
         await browser.close()
 
 
