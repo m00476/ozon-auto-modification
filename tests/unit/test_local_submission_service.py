@@ -348,6 +348,33 @@ class RetirementRepository:
         raise AssertionError("retired account item must not be recorded submitted")
 
 
+class SuccessfulBatchRepository(RetirementRepository):
+    def __init__(self) -> None:
+        super().__init__()
+        self.submitted: list[int] = []
+
+    def record_submitted(self, run_id: int, task_id: int) -> SubmissionRun:
+        assert run_id == 7
+        self.submitted.append(task_id)
+        self.run = replace(
+            self.run,
+            state=(
+                SubmissionState.COMPLETED
+                if len(self.submitted) == len(self.items)
+                else SubmissionState.RUNNING
+            ),
+        )
+        return self.run
+
+    def record_failure(
+        self,
+        run_id: int,
+        task_id: int,
+        **kwargs: object,
+    ) -> SubmissionRun:
+        raise AssertionError("successful batch must not record a failure")
+
+
 def _detail(
     state: SubmissionState = SubmissionState.AWAITING_CANARY_CONFIRMATION,
     *,
@@ -681,6 +708,44 @@ async def test_each_item_owns_a_distinct_page_and_transport(
     assert control_page.unroute_calls == 0
     assert control_page.close_calls == 0
     assert observer.pages == [control_page, control_page, control_page]
+    assert sessions.close_calls == []
+
+
+@pytest.mark.asyncio
+async def test_confirmed_batch_public_path_owns_distinct_pages_and_transports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = SuccessfulBatchRepository()
+    (
+        local,
+        _,
+        control_page,
+        context,
+        sessions,
+        observer,
+        workers,
+        transports,
+    ) = await _production_submission_service(
+        monkeypatch,
+        repository=repository,
+    )
+
+    result = await local.confirm_and_continue(7, "Reviewer")
+
+    assert result.run.state is SubmissionState.COMPLETED
+    assert repository.claim_next_calls == 2
+    assert repository.submitted == [2, 3]
+    assert len(context.new_pages) == 2
+    assert context.new_pages[0] is not context.new_pages[1]
+    assert transports.pages == context.new_pages
+    assert transports.instances[0] is not transports.instances[1]
+    assert [worker.page for worker in workers.instances] == context.new_pages
+    assert [worker.transport for worker in workers.instances] == transports.instances
+    assert [page.close_calls for page in context.new_pages] == [1, 1]
+    assert control_page.route_calls == 0
+    assert control_page.unroute_calls == 0
+    assert control_page.close_calls == 0
+    assert all(page is control_page for page in observer.pages)
     assert sessions.close_calls == []
 
 
