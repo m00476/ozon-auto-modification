@@ -122,7 +122,8 @@ def diagnostic_page_server(
 
     @app.post("/api/draft_storage/complete")
     async def complete(request: Request) -> dict[str, object]:
-        return await record("/api/draft_storage/complete", request)
+        await record("/api/draft_storage/complete", request)
+        return {}
 
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

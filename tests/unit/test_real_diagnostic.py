@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import pytest
 
-from ozon_repair.repair.contract_observer import ContractSample
+from ozon_repair.repair.contract_observer import ContractEvent, ContractSample
 from ozon_repair.repair.input_evidence import InputStabilityFailed
 from ozon_repair.repair.real_diagnostic import (
     ProductSnapshot,
@@ -150,9 +150,58 @@ class Page:
 
 
 class Observer:
-    def __init__(self, page: Page) -> None:
+    def __init__(self, page: Page, *, accepted_contract: bool = True) -> None:
         self.page = page
-        self.sample = ContractSample()
+        self.sample = ContractSample(
+            events=self._accepted_events() if accepted_contract else []
+        )
+
+    @staticmethod
+    def _accepted_events() -> list[ContractEvent]:
+        common = {
+            "method": "POST",
+            "safe_headers": {},
+            "payload_kind": "object",
+            "payload_keys": (),
+        }
+        return [
+            ContractEvent(
+                sequence=1,
+                kind="request",
+                path="/api/v1/item/update",
+                status=None,
+                title_paths=("name",),
+                item_ids=("5481494754",),
+                **common,
+            ),
+            ContractEvent(
+                sequence=2,
+                kind="request",
+                path="/api/draft_storage/complete",
+                status=None,
+                title_paths=(),
+                item_ids=(),
+                **common,
+            ),
+            ContractEvent(
+                sequence=3,
+                kind="response",
+                path="/api/v1/item/update",
+                status=200,
+                title_paths=(),
+                item_ids=("5481494754",),
+                **common,
+            ),
+            ContractEvent(
+                sequence=4,
+                kind="response",
+                path="/api/draft_storage/complete",
+                status=200,
+                title_paths=(),
+                item_ids=(),
+                **common,
+            ),
+        ]
 
     @asynccontextmanager
     async def observe(self):  # type: ignore[no-untyped-def]
@@ -262,6 +311,50 @@ async def test_real_submitter_edits_then_clicks_exactly_once_without_tab() -> No
     assert observed[0]["outcome"] == "accepted"
     assert result.input_evidence["submit_clicked"] is True
     assert result.input_evidence["samples"][-1]["consecutive_matches"] == 5
+
+
+@pytest.mark.asyncio
+async def test_strong_acks_accept_when_moderation_text_is_not_explicit() -> None:
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=Page(),
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(
+            snapshot(),
+            snapshot(title="Пеналы", moderation="before_submission"),
+        ),
+        observer_factory=Observer,
+        on_diagnostic_observed=observed.append,
+    )
+
+    result = await submitter.run(**TARGET)
+
+    assert result.after.title == "Пеналы"
+    assert observed[0]["outcome"] == "accepted"
+    assert observed[0]["verification"]["acknowledgements"] == {
+        "update_ack": True,
+        "complete_ack": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_missing_contract_ack_is_uncertain_even_with_candidate_title() -> None:
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=Page(),
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(
+            snapshot(),
+            snapshot(title="Пеналы", moderation="under_review"),
+        ),
+        observer_factory=lambda page: Observer(page, accepted_contract=False),
+        on_diagnostic_observed=observed.append,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown, match="acknowledgements"):
+        await submitter.run(**TARGET)
+
+    assert observed[0]["outcome"] == "uncertain"
 
 
 @pytest.mark.asyncio

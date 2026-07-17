@@ -10,6 +10,7 @@ from ozon_repair.repair.contract_observer import (
     ContractSample,
     RealContractObserver,
 )
+from ozon_repair.repair.diagnostic_acceptance import contract_acknowledgements
 from ozon_repair.repair.input_evidence import InputStabilityFailed, InputTrace
 from ozon_repair.repair.worker import (
     ConcurrentEdit,
@@ -316,9 +317,14 @@ class RealTitleSubmitter:
                 evidence=evidence,
                 cause=click_error,
             )
-        if after.moderation != "under_review":
+        acknowledgements = contract_acknowledgements(
+            contract.events,
+            item_id=item_id,
+        )
+        evidence["verification"]["acknowledgements"] = asdict(acknowledgements)
+        if not acknowledgements.accepted:
             await self._raise_uncertain(
-                "remote moderation state is not explicit",
+                "required submission acknowledgements were not observed",
                 evidence=evidence,
                 cause=click_error,
             )
