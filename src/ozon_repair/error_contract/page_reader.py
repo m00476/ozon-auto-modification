@@ -17,7 +17,6 @@ PRODUCT_PATH_TEMPLATE = "/app/products/{item_id}/edit/general-info"
 DISCLOSURE_TEXT_PATTERN = re.compile(
     r"^\s*商品中的错误(?:\s*[:：]\s*\d*|\s*\d+)?\s*$"
 )
-_DISCLOSURE_LOCATOR_PATTERN = re.compile(r"商品中的错误")
 
 _NON_CONTROL_TAGS = ":not(button):not(a):not(input):not(select):not(textarea):not(option)"
 ERROR_ITEM_SELECTOR = ", ".join(
@@ -133,7 +132,7 @@ class SellerPageEvidenceReader:
             raise _EvidenceContractViolation("offer_unavailable")
         self._verify_product_url(browser_page, expected_path)
 
-        disclosure = browser_page.get_by_text(_DISCLOSURE_LOCATOR_PATTERN)  # type: ignore[attr-defined]
+        disclosure = browser_page.get_by_text(DISCLOSURE_TEXT_PATTERN)  # type: ignore[attr-defined]
         visible_disclosures = await self._wait_for_visible_nodes(
             disclosure, deadline, "disclosure_unavailable"
         )
@@ -148,6 +147,7 @@ class SellerPageEvidenceReader:
         controlled_id = await self._controlled_id(unique_disclosure, deadline)
         self._verify_product_url(browser_page, expected_path)
         await unique_disclosure.click(timeout=self._remaining_ms(deadline))
+        self._verify_product_url(browser_page, expected_path)
 
         container_selector = f"[id={json.dumps(controlled_id)}]"
         containers = browser_page.locator(container_selector)  # type: ignore[attr-defined]

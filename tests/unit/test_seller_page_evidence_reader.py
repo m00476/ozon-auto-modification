@@ -59,6 +59,8 @@ class FakeLocator:
         self.page.interactions.append(("click", self.name, timeout))
         if self.page.click_error is not None:
             raise self.page.click_error
+        if self.name.startswith("disclosure"):
+            self.page._clicked = True
 
     async def inner_text(self, *, timeout: int) -> str:
         self.page.interactions.append(("inner_text", self.name, timeout))
@@ -87,6 +89,7 @@ class FakePage:
         *,
         url: str = "https://seller.ozon.ru/app/products/12345/edit/general-info",
         urls: list[str] | None = None,
+        url_after_click: str | None = None,
         offers: list[Node] | None = None,
         disclosures: list[Node] | None = None,
         containers: list[Node] | None = None,
@@ -94,6 +97,8 @@ class FakePage:
     ) -> None:
         self._urls = [url] if urls is None else urls
         self._url_reads = 0
+        self._url_after_click = url_after_click
+        self._clicked = False
         self.offers = [Node("offer-7")] if offers is None else offers
         self.disclosures = (
             [Node("商品中的错误", attributes={"aria-controls": "error-panel"})]
@@ -109,6 +114,8 @@ class FakePage:
 
     @property
     def url(self) -> str:
+        if self._clicked and self._url_after_click is not None:
+            return self._url_after_click
         index = min(self._url_reads, len(self._urls) - 1)
         self._url_reads += 1
         return self._urls[index]
@@ -124,7 +131,12 @@ class FakePage:
             return FakeLocator(self, "offer", self.offers)
         assert isinstance(text, re.Pattern)
         self.interactions.append(("get_by_text", "disclosure-pattern", exact))
-        return FakeLocator(self, "disclosure", self.disclosures)
+        matches = [
+            node
+            for node in self.disclosures
+            if text.search(" ".join(node.text.split())) is not None
+        ]
+        return FakeLocator(self, "disclosure", matches)
 
     def locator(self, selector: str) -> FakeLocator:
         self.interactions.append(("locator", selector))
@@ -372,6 +384,21 @@ async def test_spa_url_drift_at_each_security_checkpoint_fails_closed(safe_reads
 
 
 @pytest.mark.asyncio
+async def test_click_url_drift_stops_before_any_container_or_item_read() -> None:
+    page = FakePage(url_after_click="https://seller.ozon.ru/login")
+
+    with pytest.raises(PageEvidenceError, match="unexpected product page"):
+        await SellerPageEvidenceReader().read(page, candidate())
+
+    assert [call for call in page.interactions if call[0] == "click"]
+    assert not any(call[0] == "locator" for call in page.interactions)
+    assert not any(
+        call[0] == "inner_text" and str(call[1]).startswith("items")
+        for call in page.interactions
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "offers", [[], [Node("offer-7"), Node("offer-7")], [Node("offer-7", visible=False)]]
 )
@@ -411,6 +438,20 @@ async def test_disclosure_must_be_one_visible_match(disclosures: list[Node]) -> 
         await SellerPageEvidenceReader(timeout_ms=50).read(page, candidate())
 
     assert not any(call[0] == "click" for call in page.interactions)
+
+
+@pytest.mark.asyncio
+async def test_similar_business_text_does_not_make_exact_disclosure_ambiguous() -> None:
+    page = FakePage(
+        disclosures=[
+            Node("商品中的错误:2", attributes={"aria-controls": "error-panel"}),
+            Node("商品中的错误:2 名称包含禁用内容"),
+        ]
+    )
+
+    evidence = await SellerPageEvidenceReader().read(page, candidate())
+
+    assert evidence.visible_error_texts == ("名称错误",)
 
 
 @pytest.mark.asyncio
