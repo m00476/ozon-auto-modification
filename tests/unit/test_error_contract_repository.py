@@ -129,9 +129,18 @@ def test_start_complete_and_get_persist_only_normalized_isolated_evidence(reposi
     assert first["comparison_result"] == "matched"
     assert first["observed_at"] == NOW.isoformat()
     assert first["comparison_at"] == NOW.isoformat()
+    assert first["response_path"] == "/api/items/1001/errors"
     assert not any("raw" in key or "cookie" in key or "token" in key for key in first)
     assert "interface_error_text" not in first
     assert "page_error_text" not in first
+    with factory() as connection:
+        stored_path = connection.execute(
+            "SELECT response_path FROM error_contract_discovery_samples "
+            "WHERE run_id=? AND sample_order=1",
+            (run_id,),
+        ).fetchone()[0]
+    assert stored_path == "/api/items/1001/errors"
+    assert "secret" not in stored_path
 
 
 @pytest.mark.parametrize(
@@ -317,7 +326,7 @@ def test_complete_persists_missing_response_as_rejected_evidence(repository) -> 
             "item_id": "item-1",
             "offer_id": "offer-1",
             "response_method": "post",
-            "response_path": "/api/items/1001/errors?trace=secret",
+            "response_path": "/api/items/1001/errors",
             "response_field_path": "$.items[0].error.message",
             "interface_text_sha256": hashlib.sha256(b"").hexdigest(),
             "page_text_sha256": hashlib.sha256("名称 页面错误".encode()).hexdigest(),
@@ -332,23 +341,21 @@ def test_complete_persists_missing_response_as_rejected_evidence(repository) -> 
     ]
 
 
-def test_fail_validates_safe_limits_and_never_overwrites_terminal_run(repository) -> None:  # type: ignore[no-untyped-def]
+def test_fail_terminalizes_details_and_releases_active_account(repository) -> None:  # type: ignore[no-untyped-def]
     factory, repo = repository
     before = _old_table_counts(factory)
     run_id = repo.start(ScanTarget(1, 1), 30)
-    invalid_details = [("", "message"), ("x" * 129, "message"), ("Type", "x" * 1001)]
-    for error_type, error_message in invalid_details:
-        with pytest.raises(
-            ErrorContractConflict,
-            match="^Error contract failure details are invalid$",
-        ):
-            repo.fail(run_id, error_type, error_message)
 
-    repo.fail(run_id, "Timeout", "safe message")
+    repo.fail(run_id, "   ", "x" * 1200)
     run = repo.get(run_id)["run"]
     assert run["state"] == "failed"
     assert run["completed_at"] == NOW.isoformat()
-    assert (run["error_type"], run["error_message"]) == ("Timeout", "safe message")
+    assert run["error_type"] == "Error"
+    assert run["error_message"] == "x" * 1000
+    assert len(run["error_type"]) <= 128
+    assert len(run["error_message"]) <= 1000
+    next_run_id = repo.start(ScanTarget(1, 2), 30)
+    assert next_run_id != run_id
     with pytest.raises(ErrorContractConflict, match="^Error contract run is not running$"):
         repo.fail(run_id, "Again", "safe")
     with pytest.raises(ErrorContractConflict, match="^Error contract run is not running$"):
@@ -360,6 +367,73 @@ def test_fail_validates_safe_limits_and_never_overwrites_terminal_run(repository
             candidate_count=0,
         )
     assert _old_table_counts(factory) == before
+
+
+def test_fail_strips_and_truncates_long_error_type(repository) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    run_id = repo.start(ScanTarget(1, 1), 30)
+
+    repo.fail(run_id, f"  {'T' * 200}  ", "safe")
+
+    run = repo.get(run_id)["run"]
+    assert run["state"] == "failed"
+    assert run["error_type"] == "T" * 128
+
+
+def test_complete_removes_origin_query_and_fragment_from_full_url(repository) -> None:  # type: ignore[no-untyped-def]
+    factory, repo = repository
+    sample = replace(
+        _sample(1),
+        response_path="https://seller.ozon.ru/api/items/1001/errors?trace=secret#private",
+    )
+    samples = (sample,)
+    evaluation = evaluate_contract(samples, 30)
+    run_id = repo.start(ScanTarget(1, 1), 30)
+
+    repo.complete(
+        run_id,
+        samples,
+        evaluation,
+        observed_response_count=1,
+        candidate_count=1,
+    )
+
+    detail = repo.get(run_id)
+    assert detail["run"]["contract_path"] == "/api/items/{id}/errors"
+    assert detail["samples"][0]["response_path"] == "/api/items/1001/errors"
+    with factory() as connection:
+        stored = connection.execute(
+            """SELECT runs.contract_path, samples.response_path
+               FROM error_contract_discovery_runs AS runs
+               JOIN error_contract_discovery_samples AS samples ON samples.run_id=runs.id
+               WHERE runs.id=?""",
+            (run_id,),
+        ).fetchone()
+    assert tuple(stored) == ("/api/items/{id}/errors", "/api/items/1001/errors")
+    assert "seller.ozon.ru" not in repr(detail)
+    assert "secret" not in repr(detail)
+    assert "private" not in repr(detail)
+
+
+@pytest.mark.parametrize("response_path", ["", "relative/path", "https://seller.ozon.ru"])
+def test_complete_rejects_response_path_without_absolute_path(repository, response_path) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    samples = (replace(_sample(1), response_path=response_path),)
+    run_id = repo.start(ScanTarget(1, 1), 30)
+
+    with pytest.raises(
+        ErrorContractConflict,
+        match="^Error contract response path is invalid$",
+    ):
+        repo.complete(
+            run_id,
+            samples,
+            evaluate_contract(samples, 30),
+            observed_response_count=1,
+            candidate_count=1,
+        )
+
+    assert repo.get(run_id)["run"]["state"] == "running"
 
 
 def test_sample_rows_cascade_and_get_missing_raises_key_error(repository) -> None:  # type: ignore[no-untyped-def]

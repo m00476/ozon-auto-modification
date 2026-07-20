@@ -5,6 +5,7 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 from ozon_repair.domain.models import ScanTarget
 from ozon_repair.error_contract.evaluator import (
@@ -125,6 +126,11 @@ class ErrorContractRepository:
                     )
 
                 now = self._clock().isoformat()
+                contract_path = (
+                    None
+                    if recomputed.path is None
+                    else self._clean_response_path(recomputed.path)
+                )
                 for sample in samples:
                     comparison, interface_text, page_text = self._normalized_sample(sample)
                     if sample.comparison_result != comparison:
@@ -145,7 +151,7 @@ class ErrorContractRepository:
                             sample.item_id.strip(),
                             sample.offer_id.strip(),
                             sample.response_method.strip(),
-                            sample.response_path.strip(),
+                            self._clean_response_path(sample.response_path),
                             sample.response_field_path.strip(),
                             interface_text,
                             None if sample.page_error_text is None else page_text,
@@ -182,7 +188,7 @@ class ErrorContractRepository:
                         recomputed.mismatch_count,
                         recomputed.missing_count,
                         recomputed.method,
-                        recomputed.path,
+                        contract_path,
                         recomputed.field_path,
                         recomputed.fingerprint_sha256,
                         now,
@@ -197,12 +203,9 @@ class ErrorContractRepository:
                 raise
 
     def fail(self, run_id: int, error_type: str, error_message: str) -> None:
-        if (
-            not error_type.strip()
-            or len(error_type) > 128
-            or len(error_message) > 1000
-        ):
-            raise ErrorContractConflict("Error contract failure details are invalid")
+        safe_error_type = str(error_type or "").strip() or "Error"
+        safe_error_type = safe_error_type[:128]
+        safe_error_message = str(error_message or "")[:1000]
         with closing(self._connection_factory()) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
@@ -210,7 +213,12 @@ class ErrorContractRepository:
                     """UPDATE error_contract_discovery_runs
                        SET state='failed', completed_at=?, error_type=?, error_message=?
                        WHERE id=? AND state='running'""",
-                    (self._clock().isoformat(), error_type, error_message, run_id),
+                    (
+                        self._clock().isoformat(),
+                        safe_error_type,
+                        safe_error_message,
+                        run_id,
+                    ),
                 )
                 if cursor.rowcount != 1:
                     raise ErrorContractConflict("Error contract run is not running")
@@ -266,6 +274,18 @@ class ErrorContractRepository:
     @staticmethod
     def _sha256(text: str) -> str:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _clean_response_path(value: str) -> str:
+        try:
+            path = urlsplit(value.strip()).path
+        except ValueError as error:
+            raise ErrorContractConflict(
+                "Error contract response path is invalid"
+            ) from error
+        if not path or not path.startswith("/"):
+            raise ErrorContractConflict("Error contract response path is invalid")
+        return path
 
     @staticmethod
     def _sample_dict(row: sqlite3.Row) -> dict[str, object]:
