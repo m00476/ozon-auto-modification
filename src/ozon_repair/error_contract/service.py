@@ -6,7 +6,7 @@ import math
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar, Protocol
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from ozon_repair.browser.company_observer import ListRequestCompanyObserver
 from ozon_repair.browser.login import LoginState, detect_login_state
@@ -88,18 +88,21 @@ class ListNavigator(Protocol):
     async def page_signature(self, page: object) -> str | None: ...
 
 
-class ListPageIdentityReader(Protocol):
-    async def read(self, page: object) -> tuple[tuple[str, str], ...]: ...
+class VerifiedListPageIdentityReader(Protocol):
+    """Provide an identity proven from stable Seller list-page evidence."""
+
+    async def read(self, page: object) -> str: ...
 
 
 _NEXT_PAGE = re.compile(r"^(?:下一页|Следующая|Next)$", re.IGNORECASE)
-_PAGINATION_KEYS = frozenset({"cursor", "offset", "page"})
 
 
 class SellerErrorListNavigator:
     """Click one uniquely visible, enabled semantic next-page button."""
 
-    def __init__(self, identity_reader: ListPageIdentityReader | None = None) -> None:
+    def __init__(
+        self, identity_reader: VerifiedListPageIdentityReader | None = None
+    ) -> None:
         self._identity_reader = identity_reader
 
     async def advance(self, page: object) -> bool:
@@ -122,28 +125,16 @@ class SellerErrorListNavigator:
     async def page_signature(self, page: object) -> str | None:
         """Read a stable identity without using title-error candidate evidence."""
 
-        normalized_url, has_pagination_identity = self._normalized_list_url(
-            str(page.url)  # type: ignore[attr-defined]
-        )
-        identities: list[tuple[str, str]] = []
-        if self._identity_reader is not None:
-            raw_identities = await self._identity_reader.read(page)
-            for raw_item_id, raw_offer_id in raw_identities:
-                item_id = normalize_error_text(str(raw_item_id))
-                offer_id = normalize_error_text(str(raw_offer_id))
-                if not item_id or not offer_id:
-                    raise RuntimeError("seller list stable identity is unavailable")
-                identities.append((item_id, offer_id))
-        if not identities and not has_pagination_identity:
+        self._verify_list_url(str(page.url))  # type: ignore[attr-defined]
+        if self._identity_reader is None:
             raise RuntimeError("seller list stable identity is unavailable")
-        encoded = "".join(
-            f"|{quote(item_id, safe='')}:{quote(offer_id, safe='')}"
-            for item_id, offer_id in sorted(identities)
-        )
-        return f"{normalized_url}{encoded}"
+        signature = normalize_error_text(str(await self._identity_reader.read(page)))
+        if not signature:
+            raise RuntimeError("seller list stable identity is unavailable")
+        return signature
 
     @staticmethod
-    def _normalized_list_url(url: str) -> tuple[str, bool]:
+    def _verify_list_url(url: str) -> None:
         try:
             parsed = urlsplit(url)
             trusted = (
@@ -156,17 +147,8 @@ class SellerErrorListNavigator:
             )
             if not trusted:
                 raise ValueError
-            query = sorted(parse_qsl(parsed.query, keep_blank_values=True))
         except (TypeError, ValueError):
             raise RuntimeError("seller list stable identity is unavailable") from None
-        has_pagination_identity = any(
-            key.casefold() in _PAGINATION_KEYS and bool(value.strip())
-            for key, value in query
-        )
-        normalized_url = urlunsplit(
-            ("https", "seller.ozon.ru", parsed.path, urlencode(query), "")
-        )
-        return normalized_url, has_pagination_identity
 
 
 class _DiscoveryInvariantError(RuntimeError):

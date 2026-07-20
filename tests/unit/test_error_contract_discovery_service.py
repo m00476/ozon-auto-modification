@@ -740,8 +740,8 @@ def test_public_package_exports_discovery_service_and_errors() -> None:
 @pytest.mark.asyncio
 async def test_default_navigator_accepts_explicit_verified_identity_reader() -> None:
     class VerifiedReader:
-        async def read(self, page) -> tuple[tuple[str, str], ...]:  # type: ignore[no-untyped-def]
-            return (("202", " offer-b "), ("101", "offer-a"))
+        async def read(self, page) -> str:  # type: ignore[no-untyped-def]
+            return "  items:101:offer-a | 202:offer-b  "
 
     page = type(
         "Page",
@@ -752,10 +752,21 @@ async def test_default_navigator_accepts_explicit_verified_identity_reader() -> 
 
     signature = await navigator.page_signature(page)
 
-    assert signature == (
-        "https://seller.ozon.ru/app/products/?filter=errors"
-        "|101:offer-a|202:offer-b"
-    )
+    assert signature == "items:101:offer-a | 202:offer-b"
+
+
+@pytest.mark.asyncio
+async def test_default_navigator_rejects_empty_verified_identity() -> None:
+    class EmptyReader:
+        async def read(self, page) -> str:  # type: ignore[no-untyped-def]
+            return "  \t "
+
+    page = type("Page", (), {"url": "https://seller.ozon.ru/app/products/?__rr=1"})()
+
+    with pytest.raises(RuntimeError, match="stable identity is unavailable"):
+        await SellerErrorListNavigator(
+            identity_reader=EmptyReader()
+        ).page_signature(page)
 
 
 @pytest.mark.asyncio
