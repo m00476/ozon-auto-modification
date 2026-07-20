@@ -1,6 +1,7 @@
 """Passive, redacted observation of Seller business JSON responses."""
 
 import asyncio
+import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -76,6 +77,12 @@ class ObservationBuffer:
                 "seller response evidence extraction failed within safe limits"
             )
 
+    def _fail_observation_safely(self) -> None:
+        if self._failure is None:
+            self._failure = SellerResponseObservationError(
+                "seller response observation failed within safe limits"
+            )
+
 
 class SellerErrorNetworkObserver:
     """Observe same-origin Seller JSON responses and retain only safe evidence."""
@@ -85,48 +92,114 @@ class SellerErrorNetworkObserver:
         extractor: TitleErrorEvidenceExtractor,
         *,
         expected_origin: str = "https://seller.ozon.ru",
+        response_timeout_seconds: float = 5.0,
+        max_response_events: int = 5_000,
     ) -> None:
+        if (
+            isinstance(response_timeout_seconds, bool)
+            or not isinstance(response_timeout_seconds, (int, float))
+            or not math.isfinite(response_timeout_seconds)
+            or response_timeout_seconds <= 0
+        ):
+            raise ValueError("response timeout must be a positive number")
+        if (
+            isinstance(max_response_events, bool)
+            or not isinstance(max_response_events, int)
+            or max_response_events <= 0
+        ):
+            raise ValueError("maximum response events must be a positive integer")
         self._extractor = extractor
         parsed_origin = urlsplit(expected_origin)
         self._expected_scheme = parsed_origin.scheme.casefold()
         self._expected_hostname = (parsed_origin.hostname or "").casefold()
         self._expected_port = parsed_origin.port
+        self._response_timeout_seconds = float(response_timeout_seconds)
+        self._max_response_events = max_response_events
 
     @asynccontextmanager
     async def capture(self, page: object) -> AsyncIterator[ObservationBuffer]:
         """Attach before navigation, detach on exit, then drain response tasks."""
 
         observed = ObservationBuffer()
-        tasks: list[asyncio.Task[None]] = []
+        pending: set[asyncio.Task[None]] = set()
         next_sequence = 0
+        accepting_responses = True
 
         def on_response(response: object) -> None:
             nonlocal next_sequence
+            if not accepting_responses:
+                return
+            if next_sequence >= self._max_response_events:
+                observed._fail_observation_safely()
+                return
             sequence = next_sequence
             next_sequence += 1
-            tasks.append(
-                asyncio.create_task(self._observe_response(response, observed, sequence))
+            task = asyncio.create_task(
+                self._observe_response(response, observed, sequence)
             )
+            pending.add(task)
+            task.add_done_callback(on_response_done)
+
+        def on_response_done(task: asyncio.Task[None]) -> None:
+            pending.discard(task)
+            if task.cancelled():
+                return
+            try:
+                task.result()
+            except Exception:
+                observed._fail_observation_safely()
 
         page_api = page  # Keep dynamic browser API access local to this capture.
         page_api.on("response", on_response)  # type: ignore[attr-defined]
         body_error: BaseException | None = None
+        detach_error: BaseException | None = None
         try:
             try:
                 yield observed
             except BaseException as error:
                 body_error = error
         finally:
-            page_api.remove_listener("response", on_response)  # type: ignore[attr-defined]
-            if tasks:
-                await asyncio.gather(*tasks)
+            accepting_responses = False
+            try:
+                page_api.remove_listener(  # type: ignore[attr-defined]
+                    "response", on_response
+                )
+            except BaseException as error:
+                detach_error = error
+            finally:
+                await self._drain_pending(pending, observed)
 
         if observed._failure is not None:
-            if body_error is not None:
-                raise observed._failure from body_error
+            cause = detach_error or body_error
+            if cause is not None:
+                raise observed._failure from cause
             raise observed._failure
+        if detach_error is not None:
+            if body_error is not None:
+                raise detach_error from body_error
+            raise detach_error
         if body_error is not None:
             raise body_error
+
+    async def _drain_pending(
+        self,
+        pending: set[asyncio.Task[None]],
+        observed: ObservationBuffer,
+    ) -> None:
+        tasks = tuple(pending)
+        if not tasks:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=self._response_timeout_seconds,
+            )
+        except TimeoutError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            observed._fail_observation_safely()
 
     async def _observe_response(
         self,

@@ -121,6 +121,73 @@ async def test_guard_allows_lookalikes_of_exact_write_paths(path: str) -> None:
 @pytest.mark.parametrize(
     "path",
     [
+        "/api/v1/item/%75pdate",
+        "/api/v1/item%2Fupdate",
+        "/api/v1/item//update",
+        "/API/V1/ITEM/UPDATE",
+        "/api/v1/item/update/",
+        "/api/v1/item/%2575pdate",
+        "/api/v1/item/temporary/../update",
+        "/api/v1/item/./update",
+    ],
+)
+async def test_guard_blocks_normalized_write_path_variants(path: str) -> None:
+    page = FakePage()
+
+    with pytest.raises(WriteRequestBlocked):
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            route = await page.emit("POST", f"https://seller.ozon.ru{path}")
+            assert route.aborted_with == "blockedbyclient"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/item/update%",
+        "/api/v1/item/update%2",
+        "/api/v1/item/update%GG",
+        "/api/v1/item/%252575pdate",
+        "/api/v1/item/../\\update",
+        "/api/v1/item/update%00suffix",
+        "/api/v1/item/update\x01suffix",
+    ],
+)
+async def test_guard_fails_closed_for_ambiguous_mutating_paths(path: str) -> None:
+    page = FakePage()
+
+    with pytest.raises(WriteRequestBlocked) as caught:
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            route = await page.emit("POST", f"https://seller.ozon.ru{path}")
+            assert route.aborted_with == "blockedbyclient"
+
+    assert str(caught.value) == "write_request_blocked: ambiguous_path"
+    assert path not in str(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/item/update-preview",
+        "/api/v1/item/update.preview",
+        "/api/v1/item/update_status",
+    ],
+)
+async def test_guard_still_allows_normalized_write_path_lookalikes(path: str) -> None:
+    page = FakePage()
+
+    async with ReadOnlyDiscoveryGuard().protect(page):
+        route = await page.emit("POST", f"https://seller.ozon.ru{path}")
+
+    assert route.continued is True
+    assert route.aborted_with is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
         "/api/v1/products/list-by-filter",
         "/api/v1/get-item-attribute-model",
     ],

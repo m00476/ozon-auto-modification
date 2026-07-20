@@ -41,28 +41,44 @@ class EventResponse:
     json_started: asyncio.Event | None = None
     json_gate: asyncio.Event | None = None
     json_error: Exception | None = None
+    json_finished: asyncio.Event | None = None
+    json_cancelled: bool = False
 
     async def json(self) -> object:
-        if self.json_started is not None:
-            self.json_started.set()
-        if self.json_gate is not None:
-            await self.json_gate.wait()
-        if self.json_error is not None:
-            raise self.json_error
-        return self.body
+        try:
+            if self.json_started is not None:
+                self.json_started.set()
+            if self.json_gate is not None:
+                await self.json_gate.wait()
+            if self.json_error is not None:
+                raise self.json_error
+            return self.body
+        except asyncio.CancelledError:
+            self.json_cancelled = True
+            raise
+        finally:
+            if self.json_finished is not None:
+                self.json_finished.set()
 
 
 class EventPage:
     def __init__(self) -> None:
         self.listeners: dict[str, list[object]] = {}
         self.remove_calls: list[tuple[str, object]] = []
+        self.remove_error: Exception | None = None
+        self.remove_before_error = True
 
     def on(self, event: str, callback: object) -> None:
         self.listeners.setdefault(event, []).append(callback)
 
     def remove_listener(self, event: str, callback: object) -> None:
         self.remove_calls.append((event, callback))
-        self.listeners[event].remove(callback)
+        if self.remove_before_error:
+            self.listeners[event].remove(callback)
+        if self.remove_error is not None:
+            raise self.remove_error
+        if not self.remove_before_error:
+            self.listeners[event].remove(callback)
 
     async def emit(self, event: str, value: object) -> None:
         for callback in tuple(self.listeners.get(event, ())):
@@ -354,3 +370,169 @@ async def test_observer_retains_no_response_headers_query_or_raw_payload() -> No
     assert "authorization" not in retained.casefold()
     assert "token=" not in retained.casefold()
     assert "EventResponse" not in retained
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"response_timeout_seconds": 0}, "response timeout"),
+        ({"response_timeout_seconds": -1}, "response timeout"),
+        ({"response_timeout_seconds": float("nan")}, "response timeout"),
+        ({"response_timeout_seconds": float("inf")}, "response timeout"),
+        ({"max_response_events": 0}, "maximum response events"),
+        ({"max_response_events": -1}, "maximum response events"),
+    ],
+)
+def test_observer_rejects_non_positive_lifecycle_limits(
+    kwargs: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        SellerErrorNetworkObserver(TitleErrorEvidenceExtractor(), **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_capture_times_out_and_cancels_never_finishing_response() -> None:
+    page = EventPage()
+    started = asyncio.Event()
+    gate = asyncio.Event()
+    finished = asyncio.Event()
+    response = EventResponse(
+        url="https://seller.ozon.ru/api/v1/errors",
+        json_started=started,
+        json_gate=gate,
+        json_finished=finished,
+    )
+
+    with pytest.raises(SellerResponseObservationError) as caught:
+        async with SellerErrorNetworkObserver(
+            TitleErrorEvidenceExtractor(), response_timeout_seconds=0.01
+        ).capture(page):
+            await page.emit("response", response)
+            await started.wait()
+
+    assert str(caught.value) == (
+        "seller response observation failed within safe limits"
+    )
+    assert response.json_cancelled is True
+    assert finished.is_set()
+    assert page.listeners["response"] == []
+
+
+@pytest.mark.asyncio
+async def test_capture_fails_safely_when_response_event_limit_is_exceeded() -> None:
+    page = EventPage()
+    observer = SellerErrorNetworkObserver(
+        TitleErrorEvidenceExtractor(), max_response_events=2
+    )
+
+    with pytest.raises(SellerResponseObservationError) as caught:
+        async with observer.capture(page) as observed:
+            for item_id in ("one", "two", "secret-third"):
+                await page.emit(
+                    "response",
+                    EventResponse(
+                        url=(
+                            "https://seller.ozon.ru/api/v1/errors"
+                            f"?token={item_id}"
+                        ),
+                        body=title_error_payload(item_id),
+                    ),
+                )
+
+    assert "secret-third" not in str(caught.value)
+    assert observed.observed_response_count == 2
+    assert [candidate.item_id for candidate in observed.drain_new_candidates()] == [
+        "one",
+        "two",
+    ]
+    assert observed.drain_new_candidates() == ()
+
+
+@pytest.mark.asyncio
+async def test_completed_response_tasks_are_drained_incrementally_before_exit() -> None:
+    page = EventPage()
+    observer = SellerErrorNetworkObserver(
+        TitleErrorEvidenceExtractor(), response_timeout_seconds=0.001
+    )
+
+    async with observer.capture(page) as observed:
+        for item_id in ("one", "two", "three"):
+            await page.emit(
+                "response",
+                EventResponse(
+                    url="https://seller.ozon.ru/api/v1/errors",
+                    body=title_error_payload(item_id),
+                ),
+            )
+        await asyncio.sleep(0)
+        assert [
+            candidate.item_id for candidate in observed.drain_new_candidates()
+        ] == ["one", "two", "three"]
+
+    assert observed.drain_new_candidates() == ()
+
+
+@pytest.mark.asyncio
+async def test_detach_error_still_waits_for_pending_response_and_preserves_drain() -> None:
+    page = EventPage()
+    detach_error = RuntimeError("detach failed")
+    page.remove_error = detach_error
+    started = asyncio.Event()
+    gate = asyncio.Event()
+    finished = asyncio.Event()
+    response = EventResponse(
+        url="https://seller.ozon.ru/api/v1/errors",
+        body=title_error_payload("tail"),
+        json_started=started,
+        json_gate=gate,
+        json_finished=finished,
+    )
+
+    async def release_response() -> None:
+        await started.wait()
+        await asyncio.sleep(0)
+        gate.set()
+
+    release_task = asyncio.create_task(release_response())
+    with pytest.raises(RuntimeError) as caught:
+        async with SellerErrorNetworkObserver(
+            TitleErrorEvidenceExtractor(), response_timeout_seconds=0.1
+        ).capture(page) as observed:
+            await page.emit("response", response)
+
+    await release_task
+    assert caught.value is detach_error
+    assert finished.is_set()
+    assert [candidate.item_id for candidate in observed.drain_new_candidates()] == [
+        "tail"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_failed_detach_leaves_stale_listener_inert() -> None:
+    page = EventPage()
+    page.remove_error = RuntimeError("detach failed before removal")
+    page.remove_before_error = False
+    observer = SellerErrorNetworkObserver(TitleErrorEvidenceExtractor())
+
+    with pytest.raises(RuntimeError):
+        async with observer.capture(page) as observed:
+            await page.emit(
+                "response",
+                EventResponse(
+                    url="https://seller.ozon.ru/api/v1/errors",
+                    body=title_error_payload("captured"),
+                ),
+            )
+
+    await page.emit(
+        "response",
+        EventResponse(
+            url="https://seller.ozon.ru/api/v1/errors",
+            body=title_error_payload("after-exit"),
+        ),
+    )
+    assert observed.observed_response_count == 1
+    assert [candidate.item_id for candidate in observed.drain_new_candidates()] == [
+        "captured"
+    ]
