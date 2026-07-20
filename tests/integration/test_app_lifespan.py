@@ -47,6 +47,7 @@ def test_production_lifespan_wires_and_closes_native_chrome_sessions(
         def __init__(self, **kwargs: Any) -> None:
             created["discovery"] = self
             self.sessions = kwargs.get("sessions")
+            self.coordinator = kwargs.get("coordinator")
 
     monkeypatch.setattr(main_module, "async_playwright", FakePlaywrightStarter)
     monkeypatch.setattr(main_module, "NativeChromeLauncher", FakeLauncher)
@@ -79,4 +80,8 @@ def test_production_lifespan_wires_and_closes_native_chrome_sessions(
     assert created["dependencies"].control.sessions is created["sessions"]
     assert created["dependencies"].submissions.sessions is created["sessions"]
     assert created["discovery"].sessions is created["sessions"]
+    coordinator = created["dependencies"].login.coordinator
+    assert created["dependencies"].control.coordinator is coordinator
+    assert created["dependencies"].submissions.coordinator is coordinator
+    assert created["discovery"].coordinator is coordinator
     assert playwright.stopped is True

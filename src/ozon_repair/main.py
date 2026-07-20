@@ -34,6 +34,10 @@ from ozon_repair.error_contract.service import (
     ErrorContractDiscoveryRejected,
     ErrorContractDiscoveryService,
 )
+from ozon_repair.orchestration.account_operations import (
+    AccountOperationConflict,
+    AccountOperationCoordinator,
+)
 from ozon_repair.orchestration.scheduler import RunScheduler
 from ozon_repair.ozon.transport import RateLimited, ServerUnavailable
 from ozon_repair.repositories.accounts import AccountRepository
@@ -179,6 +183,7 @@ def build_production_dependencies(settings: AppSettings) -> AppDependencies:
     with closing(factory()) as connection, connection:
         migrate(connection)
     account_repository = AccountRepository(factory)
+    coordinator = AccountOperationCoordinator()
     accounts = LocalAccountService(account_repository)
     seller_api_shadow = SellerApiShadowScanService(
         accounts=account_repository,
@@ -190,11 +195,16 @@ def build_production_dependencies(settings: AppSettings) -> AppDependencies:
     error_contract_discovery = ErrorContractDiscoveryService(
         accounts=account_repository,
         repository=ErrorContractRepository(factory),
+        coordinator=coordinator,
     )
     return AppDependencies(
         accounts=accounts,
-        login=LocalLoginService(account_repository),
-        control=LocalScanControlService(repository=account_repository, factory=factory),
+        login=LocalLoginService(account_repository, coordinator=coordinator),
+        control=LocalScanControlService(
+            repository=account_repository,
+            factory=factory,
+            coordinator=coordinator,
+        ),
         query=LocalQueryService(factory, settings.schedule_time),
         candidates=CandidateGenerationService(CandidateRepository(factory)),
         reviews=CandidateReviewService(CandidateReviewRepository(factory)),
@@ -204,6 +214,7 @@ def build_production_dependencies(settings: AppSettings) -> AppDependencies:
             LocalSubmissionService(
                 repository=SubmissionRepository(factory),
                 accounts=account_repository,
+                coordinator=coordinator,
                 real_contract_diagnostic=settings.real_contract_diagnostic,
             )
             if settings.submission_enabled
@@ -283,6 +294,7 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         playwright = None
         sessions = None
         if dependencies is production:
+            coordinator = production.login.coordinator  # type: ignore[union-attr]
             playwright = await async_playwright().start()
             sessions = BrowserSessionManager(
                 chromium=playwright.chromium,
@@ -291,16 +303,20 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             )
             if isinstance(dependencies.login, LocalLoginService):
                 dependencies.login.sessions = sessions
+                dependencies.login.coordinator = coordinator
             if isinstance(dependencies.control, LocalScanControlService):
                 dependencies.control.sessions = sessions
+                dependencies.control.coordinator = coordinator
             if isinstance(dependencies.submissions, LocalSubmissionService):
                 dependencies.submissions.sessions = sessions
+                dependencies.submissions.coordinator = coordinator
                 dependencies.submissions.recover_interrupted()
             if isinstance(
                 dependencies.error_contract_discovery,
                 ErrorContractDiscoveryService,
             ):
                 dependencies.error_contract_discovery.sessions = sessions
+                dependencies.error_contract_discovery.coordinator = coordinator
         scheduler.start()
         app.state.scheduler = scheduler
         app.state.submission_tasks = {}
@@ -359,6 +375,7 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     @app.exception_handler(SellerApiShadowRejected)
     @app.exception_handler(SellerApiShadowConflict)
     @app.exception_handler(ErrorContractDiscoveryRejected)
+    @app.exception_handler(AccountOperationConflict)
     @app.exception_handler(ErrorContractConflict)
     async def safe_runtime_error(_: Request, exc: Exception):
         logger.error("runtime error: %s", exc)

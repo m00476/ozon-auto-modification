@@ -16,6 +16,7 @@ from ozon_repair.browser.sessions import BrowserSessionManager
 from ozon_repair.browser.shop_context import verify_company
 from ozon_repair.candidates.service import CandidateGenerationResult
 from ozon_repair.domain.models import ScanTarget
+from ozon_repair.orchestration.account_operations import AccountOperationCoordinator
 from ozon_repair.orchestration.runner import ScanRunner, ScanSummary
 from ozon_repair.orchestration.scheduler import should_offer_makeup_run
 from ozon_repair.ozon.classifier import TitleErrorClassifier
@@ -306,22 +307,29 @@ class LocalAccountService:
 class LocalLoginService:
     repository: AccountRepository
     sessions: BrowserSessionManager | None = None
+    coordinator: AccountOperationCoordinator = field(
+        default_factory=AccountOperationCoordinator
+    )
 
     async def _state(self, account_id: int, status: str, navigate: bool) -> dict[str, str]:
-        self.repository.get_account(account_id)
-        if self.sessions is None:
-            return {"account_id": str(account_id), "status": status}
-        context = await self.sessions.get_or_activate(account_id=account_id)
-        pages = getattr(context, "pages", [])
-        if not pages:
-            page = await context.new_page()
-        else:
-            page = pages[0]
-        if navigate:
-            await page.goto(SELLER_LOGIN_PAGE)
-        if not getattr(page, "url", ""):
-            return {"account_id": str(account_id), "status": "browser_opened"}
-        return {"account_id": str(account_id), "status": str(await detect_login_state(page))}
+        async with self.coordinator.hold(account_id):
+            self.repository.get_account(account_id)
+            if self.sessions is None:
+                return {"account_id": str(account_id), "status": status}
+            context = await self.sessions.get_or_activate(account_id=account_id)
+            pages = getattr(context, "pages", [])
+            if not pages:
+                page = await context.new_page()
+            else:
+                page = pages[0]
+            if navigate:
+                await page.goto(SELLER_LOGIN_PAGE)
+            if not getattr(page, "url", ""):
+                return {"account_id": str(account_id), "status": "browser_opened"}
+            return {
+                "account_id": str(account_id),
+                "status": str(await detect_login_state(page)),
+            }
 
     async def initialize(self, account_id: int) -> dict[str, str]:
         return await self._state(account_id, "waiting_for_browser_login", True)
@@ -337,6 +345,9 @@ class LocalSubmissionService:
     repository: SubmissionRepository
     accounts: AccountRepository
     sessions: BrowserSessionManager | None = None
+    coordinator: AccountOperationCoordinator = field(
+        default_factory=AccountOperationCoordinator
+    )
     observer: object | None = None
     redact: Callable[[str], str] = str
     real_contract_diagnostic: bool = False
@@ -347,9 +358,10 @@ class LocalSubmissionService:
     async def submit_canary(
         self, target: ScanTarget, review_batch_id: int
     ) -> SubmissionRunDetail:
-        async with self._account_lock(target.account_id):
-            service = await self._service_for(target)
-            return await service.submit_canary(target, review_batch_id)
+        async with self.coordinator.hold(target.account_id):
+            async with self._account_lock(target.account_id):
+                service = await self._service_for(target)
+                return await service.submit_canary(target, review_batch_id)
 
     async def confirm_and_continue(
         self, run_id: int, reviewer_name: str
@@ -361,13 +373,14 @@ class LocalSubmissionService:
         detail = self.repository.get(run_id)
         if detail.run.state is not SubmissionState.AWAITING_CANARY_CONFIRMATION:
             raise SubmissionConflict("Canary is not awaiting confirmation")
-        async with self._account_lock(detail.run.account_id):
-            detail = self.repository.get(run_id)
-            if detail.run.state is not SubmissionState.AWAITING_CANARY_CONFIRMATION:
-                raise SubmissionConflict("Canary is not awaiting confirmation")
-            target = ScanTarget(detail.run.account_id, detail.run.shop_id)
-            service = await self._service_for(target)
-            return await service.confirm_and_continue(run_id, reviewer_name)
+        async with self.coordinator.hold(detail.run.account_id):
+            async with self._account_lock(detail.run.account_id):
+                detail = self.repository.get(run_id)
+                if detail.run.state is not SubmissionState.AWAITING_CANARY_CONFIRMATION:
+                    raise SubmissionConflict("Canary is not awaiting confirmation")
+                target = ScanTarget(detail.run.account_id, detail.run.shop_id)
+                service = await self._service_for(target)
+                return await service.confirm_and_continue(run_id, reviewer_name)
 
     def request_stop(self, run_id: int) -> SubmissionRunDetail:
         self.repository.request_stop(run_id)
@@ -441,6 +454,9 @@ class LocalScanControlService:
     repository: AccountRepository | None = None
     factory: Callable[[], sqlite3.Connection] | None = None
     sessions: BrowserSessionManager | None = None
+    coordinator: AccountOperationCoordinator = field(
+        default_factory=AccountOperationCoordinator
+    )
     observer: object | None = None
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     rendered_collector_factory: Callable[[object], RenderedTextCollector] = (
@@ -450,6 +466,10 @@ class LocalScanControlService:
     async def scan(self, target: ScanTarget | None = None) -> dict[str, object]:
         if target is None:
             raise ScanTargetRejected("account and shop selection is required")
+        async with self.coordinator.hold(target.account_id):
+            return await self._scan_locked(target)
+
+    async def _scan_locked(self, target: ScanTarget) -> dict[str, object]:
         if self.repository is None or self.factory is None or self.sessions is None:
             raise ScanTargetRejected("Ozon browser session is not configured")
         account = self.repository.get_account(target.account_id)

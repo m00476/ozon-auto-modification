@@ -14,6 +14,7 @@ from ozon_repair.main import (
     build_production_dependencies,
     create_app,
 )
+from ozon_repair.orchestration.account_operations import AccountOperationConflict
 from ozon_repair.repositories.error_contracts import ErrorContractConflict
 
 
@@ -170,6 +171,7 @@ def test_discovery_get_returns_isolated_safe_detail_and_validates_id(tmp_path) -
 @pytest.mark.parametrize(
     ("error", "status"),
     [
+        (AccountOperationConflict("account browser operation is already active"), 409),
         (ErrorContractDiscoveryRejected("secret rejection"), 409),
         (ErrorContractConflict("secret conflict"), 409),
         (ErrorContractDiscoveryFailed("secret failure"), 502),
@@ -197,6 +199,10 @@ def test_discovery_failures_use_safe_redacted_json(
     assert response.status_code == status
     assert "secret" not in response.text
     assert response.headers["content-type"].startswith("application/json")
+    if isinstance(error, AccountOperationConflict):
+        assert response.json() == {
+            "error": "account browser operation is already active"
+        }
 
 
 def test_production_discovery_binds_navigator_to_observer_identity_reader(

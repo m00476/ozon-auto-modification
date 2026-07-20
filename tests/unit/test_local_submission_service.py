@@ -12,6 +12,7 @@ from ozon_repair.domain.models import (
     Shop,
     TaskStatus,
 )
+from ozon_repair.orchestration.account_operations import AccountOperationConflict
 from ozon_repair.repair.worker import SubmissionResult
 from ozon_repair.repositories.submissions import SubmissionConflict
 from ozon_repair.submissions.models import (
@@ -560,23 +561,16 @@ async def test_same_account_submissions_do_not_overlap() -> None:
             tasks.append(first)
             await first_core.entered.wait()
 
-            second_started = asyncio.Event()
-
-            async def submit_second() -> SubmissionRunDetail:
-                second_started.set()
-                return await service.submit_canary(second_target, 2)
-
-            second = asyncio.create_task(submit_second())
-            tasks.append(second)
-            await second_started.wait()
-            targets_before_release = list(factory.targets)
+            with pytest.raises(AccountOperationConflict):
+                await service.submit_canary(second_target, 2)
 
             first_core.release.set()
             await first
+            second = asyncio.create_task(service.submit_canary(second_target, 2))
+            tasks.append(second)
             await second_core.entered.wait()
             second_core.release.set()
             await second
-            assert targets_before_release == [first_target]
             assert factory.targets == [first_target, second_target]
     finally:
         await _cancel_pending(tasks)
@@ -621,24 +615,20 @@ async def test_submission_exception_releases_account_lock() -> None:
             tasks.append(first)
             await first_core.entered.wait()
 
-            second_started = asyncio.Event()
-
-            async def submit_second() -> SubmissionRunDetail:
-                second_started.set()
-                return await service.submit_canary(ScanTarget(1, 12), 2)
-
-            second = asyncio.create_task(submit_second())
-            tasks.append(second)
-            await second_started.wait()
-            targets_before_release = list(factory.targets)
+            with pytest.raises(AccountOperationConflict):
+                await service.submit_canary(ScanTarget(1, 12), 2)
 
             first_core.release.set()
             with pytest.raises(RuntimeError, match="boom"):
                 await first
+            second = asyncio.create_task(
+                service.submit_canary(ScanTarget(1, 12), 2)
+            )
+            tasks.append(second)
             await second_core.entered.wait()
             second_core.release.set()
             await second
-            assert targets_before_release == [ScanTarget(1, 11)]
+            assert factory.targets == [ScanTarget(1, 11), ScanTarget(1, 12)]
     finally:
         await _cancel_pending(tasks)
 
@@ -657,30 +647,26 @@ async def test_submission_cancellation_releases_account_lock() -> None:
             tasks.append(first)
             await first_core.entered.wait()
 
-            second_started = asyncio.Event()
-
-            async def submit_second() -> SubmissionRunDetail:
-                second_started.set()
-                return await service.submit_canary(ScanTarget(1, 12), 2)
-
-            second = asyncio.create_task(submit_second())
-            tasks.append(second)
-            await second_started.wait()
-            targets_before_cancel = list(factory.targets)
+            with pytest.raises(AccountOperationConflict):
+                await service.submit_canary(ScanTarget(1, 12), 2)
 
             first.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await first
+            second = asyncio.create_task(
+                service.submit_canary(ScanTarget(1, 12), 2)
+            )
+            tasks.append(second)
             await second_core.entered.wait()
             second_core.release.set()
             await second
-            assert targets_before_cancel == [ScanTarget(1, 11)]
+            assert factory.targets == [ScanTarget(1, 11), ScanTarget(1, 12)]
     finally:
         await _cancel_pending(tasks)
 
 
 @pytest.mark.asyncio
-async def test_queued_confirmation_reloads_state_before_browser_access() -> None:
+async def test_active_canary_rejects_confirmation_before_browser_access() -> None:
     repository = MutableRepository(_detail())
     canary_core = GatedCore()
     factory = CoreFactory(canary_core)
@@ -694,19 +680,13 @@ async def test_queued_confirmation_reloads_state_before_browser_access() -> None
             )
             tasks.append(canary)
             await canary_core.entered.wait()
-            confirmation = asyncio.create_task(
-                service.confirm_and_continue(7, "Reviewer")
-            )
-            tasks.append(confirmation)
-            await repository.first_read.wait()
-            repository.detail = _detail(SubmissionState.STOPPED)
+            with pytest.raises(AccountOperationConflict):
+                await service.confirm_and_continue(7, "Reviewer")
 
             canary_core.release.set()
             await canary
-            with pytest.raises(SubmissionConflict, match="not awaiting"):
-                await confirmation
 
-            assert repository.get_calls == 2
+            assert repository.get_calls == 1
             assert factory.targets == [ScanTarget(1, 11)]
             assert not factory.unexpected_access.is_set()
     finally:

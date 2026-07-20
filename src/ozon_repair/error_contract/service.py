@@ -25,6 +25,7 @@ from ozon_repair.error_contract.models import (
 )
 from ozon_repair.error_contract.observer import SellerErrorNetworkObserver
 from ozon_repair.error_contract.page_reader import SellerPageEvidenceReader
+from ozon_repair.orchestration.account_operations import AccountOperationCoordinator
 from ozon_repair.security.redaction import redact as redact_value
 
 
@@ -185,6 +186,7 @@ class ErrorContractDiscoveryService:
         redact: Callable[[str], str] | None = None,
         response_wait_attempts: int = 20,
         response_wait_interval_seconds: float = 0.05,
+        coordinator: AccountOperationCoordinator | None = None,
     ) -> None:
         if (
             isinstance(response_wait_attempts, bool)
@@ -216,8 +218,13 @@ class ErrorContractDiscoveryService:
         self.redact = redact or (lambda value: str(redact_value(value)))
         self.response_wait_attempts = response_wait_attempts
         self.response_wait_interval_seconds = float(response_wait_interval_seconds)
+        self.coordinator = coordinator or AccountOperationCoordinator()
 
     async def discover(self, target: ScanTarget) -> dict[str, object]:
+        async with self.coordinator.hold(target.account_id):
+            return await self._discover_locked(target)
+
+    async def _discover_locked(self, target: ScanTarget) -> dict[str, object]:
         account, shop = self._preflight_target(target)
         if self.sessions is None:
             raise ErrorContractDiscoveryRejected(
