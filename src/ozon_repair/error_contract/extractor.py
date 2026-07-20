@@ -1,5 +1,7 @@
 """Bounded extraction of complete title-error evidence from Seller JSON."""
 
+import base64
+import binascii
 import json
 import re
 from dataclasses import dataclass
@@ -14,8 +16,9 @@ _IDENTIFIER_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _KEY_SEPARATOR = re.compile(r"[^a-z0-9]+")
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _BEARER_CREDENTIAL = re.compile(r"(?:^|\s)bearer\s+\S+", re.IGNORECASE)
-_JWT_CREDENTIAL = re.compile(
-    r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+_JWT_CANDIDATE = re.compile(
+    r"(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{8,})\.([A-Za-z0-9_-]{8,})\."
+    r"([A-Za-z0-9_-]{8,})"
     r"(?![A-Za-z0-9_-])"
 )
 _SK_CREDENTIAL = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}", re.IGNORECASE)
@@ -74,6 +77,34 @@ _SENSITIVE_KEYS = frozenset(
         "phone",
     }
 )
+_SENSITIVE_KEY_WORDS = frozenset(
+    {"apikey", "authorization", "cookie", "csrf", "passwd", "password", "secret"}
+)
+_SENSITIVE_KEY_PAIRS = frozenset(
+    {
+        ("access", "token"),
+        ("api", "key"),
+        ("id", "token"),
+        ("refresh", "token"),
+        ("secure", "token"),
+        ("session", "token"),
+    }
+)
+_ERROR_CONTAINER_END_WORDS = frozenset(
+    {
+        "error",
+        "errors",
+        "issue",
+        "issues",
+        "mismatch",
+        "mismatches",
+        "validation",
+        "violation",
+        "violations",
+    }
+)
+
+
 class EvidenceExtractionError(RuntimeError):
     """Raised when evidence cannot be extracted within safe bounds."""
 
@@ -270,7 +301,15 @@ def _is_structured_error_object(payload: dict[object, object]) -> bool:
 
 def _is_sensitive_key(key: str) -> bool:
     normalized = _KEY_SEPARATOR.sub("", key.lower())
-    return normalized in _SENSITIVE_KEYS
+    words = _key_words(key)
+    if words and words[-1] in _ERROR_CONTAINER_END_WORDS:
+        return False
+    adjacent_pairs = set(zip(words, words[1:], strict=False))
+    return (
+        normalized in _SENSITIVE_KEYS
+        or any(word in _SENSITIVE_KEY_WORDS for word in words)
+        or bool(adjacent_pairs & _SENSITIVE_KEY_PAIRS)
+    )
 
 
 def _is_error_scope_key(key: str) -> bool:
@@ -285,15 +324,34 @@ def _key_words(key: str) -> tuple[str, ...]:
 
 
 def _is_sensitive_candidate_text(value: str) -> bool:
-    return any(
+    obvious_non_jwt_credential = any(
         pattern.search(value)
         for pattern in (
             _BEARER_CREDENTIAL,
-            _JWT_CREDENTIAL,
             _SK_CREDENTIAL,
             _API_KEY_CREDENTIAL,
         )
     )
+    return obvious_non_jwt_credential or _contains_valid_jwt(value)
+
+
+def _contains_valid_jwt(value: str) -> bool:
+    for match in _JWT_CANDIDATE.finditer(value):
+        header = _decode_jwt_json_object(match.group(1))
+        payload = _decode_jwt_json_object(match.group(2))
+        if header is not None and "alg" in header and payload is not None:
+            return True
+    return False
+
+
+def _decode_jwt_json_object(segment: str) -> dict[str, object] | None:
+    padding = "=" * (-len(segment) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(segment + padding).decode("utf-8")
+        value = json.loads(decoded)
+    except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def _append_key(path: str, key: str) -> str:

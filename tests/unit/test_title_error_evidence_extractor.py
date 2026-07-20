@@ -1,3 +1,6 @@
+import base64
+import json
+
 import pytest
 
 import ozon_repair.error_contract as error_contract
@@ -330,11 +333,36 @@ def test_extended_sensitive_key_subtrees_are_not_traversed_or_leaked(
     assert "PRIVATE" not in repr(result)
 
 
-def test_cookie_errors_is_an_error_container_not_a_sensitive_prefix() -> None:
+@pytest.mark.parametrize(
+    "sensitive_key",
+    ["password_hash", "user_password", "access_token_info"],
+)
+def test_tokenized_composite_sensitive_keys_are_not_traversed(
+    sensitive_key: str,
+) -> None:
     payload = {
         "item_id": "1",
         "offer_id": "offer-1",
-        "cookie_errors": [{"message": "商品名称错误"}],
+        "errors": [
+            {
+                sensitive_key: {"message": "PRIVATE 标题 TOKEN"},
+                "message": "商品名称错误",
+            }
+        ],
+    }
+
+    result = TitleErrorEvidenceExtractor().extract(payload, method="GET", path="/errors")
+
+    assert [candidate.error_text for candidate in result] == ["商品名称错误"]
+    assert "PRIVATE" not in repr(result)
+
+
+@pytest.mark.parametrize("container_key", ["cookie_errors", "passwordErrors"])
+def test_sensitive_named_error_containers_are_not_skipped(container_key: str) -> None:
+    payload = {
+        "item_id": "1",
+        "offer_id": "offer-1",
+        container_key: [{"message": "商品名称错误"}],
     }
 
     result = TitleErrorEvidenceExtractor().extract(payload, method="GET", path="/errors")
@@ -384,6 +412,39 @@ def test_obvious_credential_values_are_rejected_without_filtering_plain_token_wo
     assert "eyJhbGci" not in repr(result)
     assert "1234567890" not in repr(result)
     assert "PRIVATE" not in repr(result)
+
+
+def test_jwt_detection_requires_decodable_json_objects_and_alg_header() -> None:
+    def encode_json(value: dict[str, str]) -> str:
+        encoded = base64.urlsafe_b64encode(
+            json.dumps(value, separators=(",", ":")).encode("utf-8")
+        )
+        return encoded.rstrip(b"=").decode("ascii")
+
+    jwt = ".".join(
+        (
+            encode_json({"alg": "HS256", "typ": "JWT"}),
+            encode_json({"sub": "seller-item"}),
+            "signature_value",
+        )
+    )
+    payload = {
+        "item_id": "1",
+        "offer_id": "offer-1",
+        "errors": [
+            {"message": f"商品标题错误 {jwt}"},
+            {"message": "商品名称版本 1.2.3 不支持"},
+            {"message": "商品标题随机标记 abc.def.ghi"},
+        ],
+    }
+
+    result = TitleErrorEvidenceExtractor().extract(payload, method="GET", path="/errors")
+
+    assert [candidate.error_text for candidate in result] == [
+        "商品名称版本 1.2.3 不支持",
+        "商品标题随机标记 abc.def.ghi",
+    ]
+    assert "seller-item" not in repr(result)
 
 
 @pytest.mark.parametrize(
