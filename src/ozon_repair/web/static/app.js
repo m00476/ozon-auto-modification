@@ -169,19 +169,23 @@ function renderErrorContractDiscovery(detail){
     emptyState(errorContractSamples,'本次发现没有可显示的样本比较行。');
     return;
   }
+  const visibleSamples=samples.map(sample=>({
+    ...sample,
+    interface_error_text:typeof sample.interface_error_text==='string'
+      &&sample.interface_error_text.length
+      ?sample.interface_error_text:'接口未提供错误文字',
+    page_error_text:typeof sample.page_error_text==='string'
+      &&sample.page_error_text.length
+      ?sample.page_error_text:'页面未显示对应错误',
+  }));
   errorContractSamples.replaceChildren(table([
     {key:'sample_order',label:'序号'},
     {key:'item_id',label:'商品 ID'},
     {key:'offer_id',label:'货号'},
-    {key:'response_method',label:'方法'},
-    {key:'response_path',label:'请求路径'},
-    {key:'response_field_path',label:'字段路径'},
+    {key:'interface_error_text',label:'接口错误文字'},
+    {key:'page_error_text',label:'页面错误文字'},
     {key:'comparison_result',label:'比较结果'},
-    {key:'contains_title_keyword',label:'包含标题关键词'},
-    {key:'error_code',label:'错误代码'},
-    {key:'attribute_id',label:'属性 ID'},
-    {key:'error_field',label:'错误字段'},
-  ],samples,'comparison_result'));
+  ],visibleSamples,'comparison_result'));
 }
 
 function errorContractTargetIsCurrent(generation,accountId,shopId){

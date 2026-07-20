@@ -176,8 +176,10 @@ def test_start_complete_and_get_persist_only_normalized_isolated_evidence(reposi
     assert first["comparison_at"] == NOW.isoformat()
     assert first["response_path"] == "/api/items/1001/errors"
     assert not any("raw" in key or "cookie" in key or "token" in key for key in first)
-    assert "interface_error_text" not in first
-    assert "page_error_text" not in first
+    assert first["interface_error_text"] == normalized
+    assert first["page_error_text"] == normalized
+    assert "raw_response" not in first
+    assert "headers" not in first
     with factory() as connection:
         stored_path = connection.execute(
             "SELECT response_path FROM error_contract_discovery_samples "

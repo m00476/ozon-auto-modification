@@ -50,6 +50,10 @@ class DiscoverySpy:
             },
             "samples": [
                 {
+                    "offer_id": "offer-1",
+                    "interface_error_text": "名称 接口错误",
+                    "page_error_text": None,
+                    "comparison_result": "page_missing",
                     "interface_text_sha256": "safe-hash",
                     "contains_title_keyword": True,
                 }
@@ -159,6 +163,10 @@ def test_discovery_get_returns_isolated_safe_detail_and_validates_id(tmp_path) -
     }
     assert response.json()["samples"] == [
         {
+            "offer_id": "offer-1",
+            "interface_error_text": "名称 接口错误",
+            "page_error_text": None,
+            "comparison_result": "page_missing",
             "interface_text_sha256": "safe-hash",
             "contains_title_keyword": True,
         }
@@ -166,6 +174,8 @@ def test_discovery_get_returns_isolated_safe_detail_and_validates_id(tmp_path) -
     assert type(response.json()["run"]["id"]) is int
     assert type(response.json()["samples"][0]["contains_title_keyword"]) is bool
     assert "raw_response" not in response.text
+    assert "authorization" not in response.text.casefold()
+    assert "cookie" not in response.text.casefold()
     assert web.get("/api/error-contract-discoveries/0").status_code == 422
     assert web.get("/api/error-contract-discoveries/404").status_code == 404
 

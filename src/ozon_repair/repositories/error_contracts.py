@@ -388,9 +388,10 @@ class ErrorContractRepository:
                 raise KeyError(run_id)
             samples = connection.execute(
                 """SELECT sample_order, item_id, offer_id, response_method,
-                          response_path, response_field_path, interface_text_sha256,
-                          page_text_sha256, comparison_result, contains_title_keyword,
-                          error_code, attribute_id, error_field, observed_at, comparison_at
+                          response_path, response_field_path, interface_error_text,
+                          page_error_text, interface_text_sha256, page_text_sha256,
+                          comparison_result, contains_title_keyword, error_code,
+                          attribute_id, error_field, observed_at, comparison_at
                    FROM error_contract_discovery_samples
                    WHERE run_id=? ORDER BY sample_order""",
                 (run_id,),
@@ -438,5 +439,12 @@ class ErrorContractRepository:
     @staticmethod
     def _sample_dict(row: sqlite3.Row) -> dict[str, object]:
         result = dict(row)
+        result["interface_error_text"] = normalize_error_text(
+            str(result["interface_error_text"])
+        )
+        if result["page_error_text"] is not None:
+            result["page_error_text"] = normalize_error_text(
+                str(result["page_error_text"])
+            )
         result["contains_title_keyword"] = bool(result["contains_title_keyword"])
         return result

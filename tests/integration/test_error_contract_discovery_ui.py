@@ -10,6 +10,7 @@ INDEX_HTML = ROOT / "src" / "ozon_repair" / "web" / "templates" / "index.html"
 APP_JS = ROOT / "src" / "ozon_repair" / "web" / "static" / "app.js"
 STYLES_CSS = ROOT / "src" / "ozon_repair" / "web" / "static" / "styles.css"
 MALICIOUS = '<img src=x onerror="window.contractInjected=true">'
+LONG_TEXT = "名称 " + "很长的人工核对文字" * 80
 
 
 def _detail() -> dict[str, object]:
@@ -38,14 +39,24 @@ def _detail() -> dict[str, object]:
                 "response_method": "POST",
                 "response_path": "/api/products/list",
                 "response_field_path": "$.errors[0].message",
-                "comparison_result": MALICIOUS,
+                "interface_error_text": MALICIOUS,
+                "page_error_text": None,
+                "comparison_result": "page_missing",
                 "contains_title_keyword": True,
                 "error_code": "name_error",
                 "attribute_id": "4180",
                 "error_field": "name",
                 "interface_text_sha256": "not-presented",
                 "page_text_sha256": "not-presented",
-            }
+            },
+            {
+                "sample_order": 2,
+                "item_id": "5481494755",
+                "offer_id": "LONG-OFFER",
+                "interface_error_text": LONG_TEXT,
+                "page_error_text": LONG_TEXT,
+                "comparison_result": "matched",
+            },
         ],
     }
 
@@ -197,7 +208,15 @@ def test_discovery_posts_fixed_target_and_renders_only_safe_text_fields() -> Non
         )
         expect(page.locator("#error-contract-summary")).to_contain_text("29")
         expect(page.locator("#error-contract-samples")).to_contain_text(MALICIOUS)
+        expect(page.locator("#error-contract-samples")).to_contain_text(LONG_TEXT)
+        expect(page.locator("#error-contract-samples")).to_contain_text(
+            "页面未显示对应错误"
+        )
+        expect(page.locator("#error-contract-samples")).to_contain_text(
+            "CJB2731A3@#839"
+        )
         assert page.evaluate("Boolean(window.contractInjected)") is False
+        assert "innerHTML" not in APP_JS.read_text(encoding="utf-8")
         visible = page.locator('[data-error-contract-discovery="region"]').inner_text()
         assert "not-presented" not in visible
         assert "error_message" not in visible
