@@ -26,6 +26,10 @@ ERROR_ITEM_SELECTOR = ", ".join(
     )
 )
 _SAFE_ELEMENT_ID = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,127}")
+_POSITIVE_RR = re.compile(r"[1-9][0-9]*")
+_CANONICAL_DRAFT_ID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
 _CONTROL_ROLES = frozenset(
     {"button", "link", "menuitem", "option", "checkbox", "radio", "switch", "textbox", "combobox"}
 )
@@ -263,12 +267,34 @@ class SellerPageEvidenceReader:
             return (
                 parsed.scheme == "https"
                 and parsed.hostname == SELLER_HOST
-                and parsed.port in (None, 443)
+                and parsed.netloc == SELLER_HOST
                 and parsed.username is None
                 and parsed.password is None
                 and parsed.path == expected_path
-                and not parsed.query
+                and SellerPageEvidenceReader._is_safe_product_query(parsed.query)
                 and not parsed.fragment
             )
         except (TypeError, ValueError):
             return False
+
+    @staticmethod
+    def _is_safe_product_query(query: str) -> bool:
+        if not query:
+            return True
+        seen: set[str] = set()
+        for pair in query.split("&"):
+            if pair.count("=") != 1:
+                return False
+            key, value = pair.split("=", 1)
+            if key in seen:
+                return False
+            seen.add(key)
+            if key == "__rr":
+                if _POSITIVE_RR.fullmatch(value) is None:
+                    return False
+            elif key == "draftId":
+                if _CANONICAL_DRAFT_ID.fullmatch(value) is None:
+                    return False
+            else:
+                return False
+        return True

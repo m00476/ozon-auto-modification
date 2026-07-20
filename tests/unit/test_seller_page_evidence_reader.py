@@ -356,14 +356,44 @@ async def test_offer_regex_metacharacters_are_an_exact_literal() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "query",
+    [
+        "?__rr=1",
+        "?draftId=ad854575-066f-48d7-96d0-354c7a9662cd",
+        "?__rr=2&draftId=ad854575-066f-48d7-96d0-354c7a9662cd",
+    ],
+)
+async def test_strict_product_query_allowlist_is_accepted(query: str) -> None:
+    url = "https://seller.ozon.ru/app/products/12345/edit/general-info" + query
+
+    evidence = await SellerPageEvidenceReader().read(FakePage(url=url), candidate())
+
+    assert evidence.item_id == "12345"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "url",
     [
         "http://seller.ozon.ru/app/products/12345/edit/general-info",
         "https://evil.example/app/products/12345/edit/general-info",
+        "https://user@seller.ozon.ru/app/products/12345/edit/general-info",
+        "https://seller.ozon.ru:443/app/products/12345/edit/general-info",
         "https://seller.ozon.ru:444/app/products/12345/edit/general-info",
         "https://seller.ozon.ru/login",
         "https://seller.ozon.ru/app/products/999/edit/general-info",
         "https://seller.ozon.ru/app/products/12345/edit/prices",
+        "https://seller.ozon.ru/app/products/12345/edit/general-info#fragment",
+        "https://seller.ozon.ru/app/products/12345/edit/general-info?unknown=1",
+        "https://seller.ozon.ru/app/products/12345/edit/general-info?__rr=1&__rr=2",
+        "https://seller.ozon.ru/app/products/12345/edit/general-info?__rr=",
+        "https://seller.ozon.ru/app/products/12345/edit/general-info?__rr=0",
+        "https://seller.ozon.ru/app/products/12345/edit/general-info?__rr=01",
+        "https://seller.ozon.ru/app/products/12345/edit/general-info?__rr=%31",
+        "https://seller.ozon.ru/app/products/12345/edit/general-info?%5F%5Frr=1",
+        "https://seller.ozon.ru/app/products/12345/edit/general-info?draftId=AD854575-066F-48D7-96D0-354C7A9662CD",
+        "https://seller.ozon.ru/app/products/12345/edit/general-info?draftId=not-a-uuid",
+        "https://seller.ozon.ru/app/products/12345/edit/general-info?draftId=ad854575-066f-48d7-96d0-354c7a9662cd&draftId=ad854575-066f-48d7-96d0-354c7a9662cd",
     ],
 )
 async def test_redirect_origin_login_or_path_mismatch_fails_closed(url: str) -> None:
