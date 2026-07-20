@@ -99,6 +99,12 @@ class ReadOnlyDiscoveryGuard:
 
     @staticmethod
     def _is_write_path(path: str) -> bool:
-        return path.casefold() in _EXACT_WRITE_PATHS or bool(
-            _WRITE_PATH_FAMILIES.search(path)
+        normalized_path = path.casefold()
+        is_exact_path_or_descendant = any(
+            normalized_path == write_path
+            or normalized_path.startswith(f"{write_path}/")
+            for write_path in _EXACT_WRITE_PATHS
+        )
+        return is_exact_path_or_descendant or bool(
+            _WRITE_PATH_FAMILIES.search(normalized_path)
         )

@@ -83,6 +83,44 @@ async def test_guard_aborts_known_seller_write_paths(path: str) -> None:
 @pytest.mark.parametrize(
     "path",
     [
+        "/api/v1/item/update/batch",
+        "/api/draft_storage/update/validate",
+        "/api/draft_storage/complete/finalize",
+    ],
+)
+async def test_guard_aborts_descendants_of_exact_write_paths(path: str) -> None:
+    page = FakePage()
+
+    with pytest.raises(WriteRequestBlocked, match=f"write_request_blocked: {path}"):
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            route = await page.emit("POST", f"https://seller.ozon.ru{path}")
+            assert route.aborted_with == "blockedbyclient"
+            assert route.continued is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/item/update-preview",
+        "/api/draft_storage/update_status",
+        "/api/draft_storage/complete-later",
+    ],
+)
+async def test_guard_allows_lookalikes_of_exact_write_paths(path: str) -> None:
+    page = FakePage()
+
+    async with ReadOnlyDiscoveryGuard().protect(page):
+        route = await page.emit("POST", f"https://seller.ozon.ru{path}")
+
+    assert route.continued is True
+    assert route.aborted_with is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
         "/api/v1/products/list-by-filter",
         "/api/v1/get-item-attribute-model",
     ],
