@@ -435,7 +435,10 @@ def migrate(connection: sqlite3.Connection) -> None:
                     response_field_path TEXT NOT NULL
                         CHECK(length(trim(response_field_path)) > 0),
                     interface_error_text TEXT NOT NULL
-                        CHECK(length(trim(interface_error_text)) > 0),
+                        CHECK(
+                            comparison_result = 'response_missing'
+                            OR length(trim(interface_error_text)) > 0
+                        ),
                     page_error_text TEXT,
                     interface_text_sha256 TEXT NOT NULL CHECK(
                         length(interface_text_sha256) = 64

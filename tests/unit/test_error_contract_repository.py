@@ -285,6 +285,53 @@ def test_complete_persists_evaluator_terminal_states_and_counts(repository) -> N
     )
 
 
+def test_complete_persists_missing_response_as_rejected_evidence(repository) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    samples = (
+        _sample(
+            1,
+            interface_text=" \t ",
+            page_text="名称 页面错误",
+            comparison=ComparisonResult.RESPONSE_MISSING,
+        ),
+    )
+    evaluation = evaluate_contract(samples, 30)
+    assert evaluation.state == "rejected"
+    run_id = repo.start(ScanTarget(1, 1), 30)
+
+    repo.complete(
+        run_id,
+        samples,
+        evaluation,
+        observed_response_count=1,
+        candidate_count=2,
+    )
+    detail = repo.get(run_id)
+
+    assert detail["run"]["state"] == "rejected"
+    assert detail["run"]["missing_count"] == 1
+    assert detail["run"]["completed_at"] == NOW.isoformat()
+    assert detail["samples"] == [
+        {
+            "sample_order": 1,
+            "item_id": "item-1",
+            "offer_id": "offer-1",
+            "response_method": "post",
+            "response_path": "/api/items/1001/errors?trace=secret",
+            "response_field_path": "$.items[0].error.message",
+            "interface_text_sha256": hashlib.sha256(b"").hexdigest(),
+            "page_text_sha256": hashlib.sha256("名称 页面错误".encode()).hexdigest(),
+            "comparison_result": "response_missing",
+            "contains_title_keyword": False,
+            "error_code": "title_error",
+            "attribute_id": "4180",
+            "error_field": "name",
+            "observed_at": NOW.isoformat(),
+            "comparison_at": NOW.isoformat(),
+        }
+    ]
+
+
 def test_fail_validates_safe_limits_and_never_overwrites_terminal_run(repository) -> None:  # type: ignore[no-untyped-def]
     factory, repo = repository
     before = _old_table_counts(factory)

@@ -1,3 +1,4 @@
+import hashlib
 import sqlite3
 
 import pytest
@@ -240,6 +241,37 @@ def test_error_contract_schema_accepts_uppercase_hex_digests() -> None:
                    'matched', 1, 'now', 'now')""",
         ("A" * 64,),
     )
+
+
+@pytest.mark.parametrize("comparison_result", ["matched", "mismatch", "page_missing"])
+def test_error_contract_schema_rejects_empty_interface_for_non_missing_result(
+    comparison_result: str,
+) -> None:
+    connection = sqlite3.connect(":memory:")
+    migrate(connection)
+    connection.execute(
+        "INSERT INTO accounts(id, account_code, email_hint, user_data_dir, status, created_at) "
+        "VALUES (1, 'a', 'm', 'p', 'authenticated', 'now')"
+    )
+    connection.execute(
+        "INSERT INTO shops(id, account_id, company_id, display_name) VALUES (1, 1, 'c', 's')"
+    )
+    connection.execute(
+        "INSERT INTO error_contract_discovery_runs "
+        "(id, account_id, shop_id, state, requested_samples, started_at) "
+        "VALUES (1, 1, 1, 'running', 30, 'now')"
+    )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            """INSERT INTO error_contract_discovery_samples
+               (run_id, sample_order, item_id, offer_id, response_method, response_path,
+                response_field_path, interface_error_text, interface_text_sha256,
+                comparison_result, contains_title_keyword, observed_at, comparison_at)
+               VALUES (1, 1, 'item', 'offer', 'POST', '/v1', '$.error', '', ?,
+                       ?, 0, 'now', 'now')""",
+            (hashlib.sha256(b"").hexdigest(), comparison_result),
+        )
 
 
 def test_v7_migration_upgrades_v6_without_data_loss_and_is_schema_idempotent() -> None:
