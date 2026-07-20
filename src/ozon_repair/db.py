@@ -382,3 +382,88 @@ def migrate(connection: sqlite3.Connection) -> None:
         except Exception:
             connection.rollback()
             raise
+        version = 6
+    if version < 7:
+        try:
+            connection.executescript(
+                """
+                BEGIN;
+                CREATE TABLE error_contract_discovery_runs (
+                    id INTEGER PRIMARY KEY,
+                    account_id INTEGER NOT NULL REFERENCES accounts(id),
+                    shop_id INTEGER NOT NULL REFERENCES shops(id),
+                    state TEXT NOT NULL CHECK(state IN (
+                        'running', 'validated', 'rejected',
+                        'insufficient_samples', 'failed'
+                    )),
+                    requested_samples INTEGER NOT NULL CHECK(requested_samples = 30),
+                    observed_response_count INTEGER NOT NULL DEFAULT 0
+                        CHECK(observed_response_count >= 0),
+                    candidate_count INTEGER NOT NULL DEFAULT 0 CHECK(candidate_count >= 0),
+                    valid_sample_count INTEGER NOT NULL DEFAULT 0
+                        CHECK(valid_sample_count >= 0),
+                    matched_count INTEGER NOT NULL DEFAULT 0 CHECK(matched_count >= 0),
+                    mismatch_count INTEGER NOT NULL DEFAULT 0 CHECK(mismatch_count >= 0),
+                    missing_count INTEGER NOT NULL DEFAULT 0 CHECK(missing_count >= 0),
+                    contract_method TEXT,
+                    contract_path TEXT,
+                    response_field_path TEXT,
+                    contract_fingerprint_sha256 TEXT CHECK(
+                        contract_fingerprint_sha256 IS NULL OR (
+                            length(contract_fingerprint_sha256) = 64
+                            AND contract_fingerprint_sha256 NOT GLOB '*[^0-9A-Fa-f]*'
+                        )
+                    ),
+                    started_at TEXT NOT NULL,
+                    completed_at TEXT,
+                    error_type TEXT,
+                    error_message TEXT
+                );
+                CREATE UNIQUE INDEX error_contract_discovery_runs_active_account_idx
+                    ON error_contract_discovery_runs(account_id) WHERE state='running';
+                CREATE INDEX error_contract_discovery_runs_target_idx
+                    ON error_contract_discovery_runs(account_id, shop_id, id);
+                CREATE TABLE error_contract_discovery_samples (
+                    run_id INTEGER NOT NULL
+                        REFERENCES error_contract_discovery_runs(id) ON DELETE CASCADE,
+                    sample_order INTEGER NOT NULL CHECK(sample_order > 0),
+                    item_id TEXT NOT NULL CHECK(length(trim(item_id)) > 0),
+                    offer_id TEXT NOT NULL CHECK(length(trim(offer_id)) > 0),
+                    response_method TEXT NOT NULL
+                        CHECK(length(trim(response_method)) > 0),
+                    response_path TEXT NOT NULL CHECK(length(trim(response_path)) > 0),
+                    response_field_path TEXT NOT NULL
+                        CHECK(length(trim(response_field_path)) > 0),
+                    interface_error_text TEXT NOT NULL
+                        CHECK(length(trim(interface_error_text)) > 0),
+                    page_error_text TEXT,
+                    interface_text_sha256 TEXT NOT NULL CHECK(
+                        length(interface_text_sha256) = 64
+                        AND interface_text_sha256 NOT GLOB '*[^0-9A-Fa-f]*'
+                    ),
+                    page_text_sha256 TEXT CHECK(
+                        page_text_sha256 IS NULL OR (
+                            length(page_text_sha256) = 64
+                            AND page_text_sha256 NOT GLOB '*[^0-9A-Fa-f]*'
+                        )
+                    ),
+                    comparison_result TEXT NOT NULL CHECK(comparison_result IN (
+                        'matched', 'mismatch', 'page_missing', 'response_missing'
+                    )),
+                    contains_title_keyword INTEGER NOT NULL
+                        CHECK(contains_title_keyword IN (0, 1)),
+                    error_code TEXT,
+                    attribute_id TEXT,
+                    error_field TEXT,
+                    observed_at TEXT NOT NULL,
+                    comparison_at TEXT NOT NULL,
+                    PRIMARY KEY(run_id, sample_order),
+                    UNIQUE(run_id, item_id, interface_text_sha256)
+                );
+                PRAGMA user_version=7;
+                COMMIT;
+                """
+            )
+        except Exception:
+            connection.rollback()
+            raise
