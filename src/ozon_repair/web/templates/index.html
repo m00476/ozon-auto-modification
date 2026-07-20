@@ -66,6 +66,22 @@
       </div>
     </section>
 
+    <section class="error-contract-discovery" data-error-contract-discovery="region" aria-labelledby="error-contract-title">
+      <div class="section-heading">
+        <h2 id="error-contract-title">页面错误契约发现（只读）</h2>
+        <strong class="contract-readonly-strip" role="status">固定 30 个样本</strong>
+      </div>
+      <p class="review-help">该操作仅观察并比对页面错误证据，不修改 Ozon 商品、不提交 Ozon 审核；每次固定读取 30 个样本。</p>
+      <button type="button" data-error-contract-discovery="start">开始页面契约发现（只读，30 个）</button>
+      <p id="error-contract-status" class="contract-status" aria-live="polite">请选择账号和店铺后开始只读发现。</p>
+      <div id="error-contract-summary" class="contract-summary" aria-live="polite">
+        <p class="empty-state">尚无页面错误契约摘要。</p>
+      </div>
+      <div id="error-contract-samples" class="preview-region" aria-live="polite">
+        <p class="empty-state">尚无样本比较结果。</p>
+      </div>
+    </section>
+
     <section class="candidate-preview" aria-labelledby="candidate-preview-title">
       <div class="section-heading">
         <h2 id="candidate-preview-title">候选标题预览</h2>

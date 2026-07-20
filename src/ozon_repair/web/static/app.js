@@ -20,6 +20,10 @@ const sellerApiShadowButton=document.querySelector('[data-seller-api-shadow="sca
 const sellerApiShadowStatus=document.querySelector('#seller-api-shadow-status');
 const sellerApiShadowSummary=document.querySelector('#seller-api-shadow-summary');
 const sellerApiShadowErrors=document.querySelector('#seller-api-shadow-errors');
+const errorContractButton=document.querySelector('[data-error-contract-discovery="start"]');
+const errorContractStatus=document.querySelector('#error-contract-status');
+const errorContractSummary=document.querySelector('#error-contract-summary');
+const errorContractSamples=document.querySelector('#error-contract-samples');
 let candidateGeneration=0;
 let candidateRequestsInFlight=0;
 let shopGeneration=0;
@@ -28,6 +32,7 @@ let reviewRequestsInFlight=0;
 let reviewBatch=null;
 let submissionRun=null;
 let submissionPollTimer=null;
+let errorContractGeneration=0;
 const reviewerStorageKey='ozon-reviewer-name-v1';
 
 async function api(path,method='GET',body){
@@ -111,6 +116,58 @@ function renderSellerApiShadow(detail){
     {key:'message',label:'错误信息'},
     {key:'status',label:'状态'},
   ],errors,'source'));
+}
+
+function clearErrorContractDiscovery(message='账号或店铺已切换，请重新开始页面错误契约发现。'){
+  errorContractStatus.textContent=message;
+  emptyState(errorContractSummary,'尚无页面错误契约摘要。');
+  emptyState(errorContractSamples,'尚无样本比较结果。');
+}
+
+function renderErrorContractDiscovery(detail){
+  const run=detail?.run||{};
+  const samples=Array.isArray(detail?.samples)?detail.samples:[];
+  errorContractStatus.textContent='页面错误契约运行 '
+    +String(run.id??'—')+'：'+String(run.state??'未知');
+  const metrics=document.createElement('dl');
+  metrics.className='contract-metrics';
+  [
+    ['请求方法',run.contract_method],
+    ['请求路径',run.contract_path],
+    ['错误字段路径',run.response_field_path],
+    ['观察响应',run.observed_response_count],
+    ['候选证据',run.candidate_count],
+    ['有效样本',run.valid_sample_count],
+    ['完全匹配',run.matched_count],
+    ['不匹配',run.mismatch_count],
+    ['页面缺失',run.missing_count],
+  ].forEach(([label,value])=>{
+    const item=document.createElement('div');
+    const term=document.createElement('dt');
+    const description=document.createElement('dd');
+    term.textContent=String(label);
+    description.textContent=value===null||value===undefined?'—':String(value);
+    item.append(term,description);
+    metrics.append(item);
+  });
+  errorContractSummary.replaceChildren(metrics);
+  if(!samples.length){
+    emptyState(errorContractSamples,'本次发现没有可显示的样本比较行。');
+    return;
+  }
+  errorContractSamples.replaceChildren(table([
+    {key:'sample_order',label:'序号'},
+    {key:'item_id',label:'商品 ID'},
+    {key:'offer_id',label:'货号'},
+    {key:'response_method',label:'方法'},
+    {key:'response_path',label:'请求路径'},
+    {key:'response_field_path',label:'字段路径'},
+    {key:'comparison_result',label:'比较结果'},
+    {key:'contains_title_keyword',label:'包含标题关键词'},
+    {key:'error_code',label:'错误代码'},
+    {key:'attribute_id',label:'属性 ID'},
+    {key:'error_field',label:'错误字段'},
+  ],samples,'comparison_result'));
 }
 
 function clearCandidatePreview(message='候选预览已清除，请重新生成。'){
@@ -394,6 +451,8 @@ async function loadAccounts(){
 
 accountSelect.onchange=()=>{
   clearSellerApiShadow();
+  errorContractGeneration+=1;
+  clearErrorContractDiscovery('账号已切换，页面错误契约结果已清除。');
   invalidateCandidatePreview('账号已切换，候选预览已清除。');
   invalidateReview('账号已切换，抽样审核已清除。');
   clearSubmissionState('账号已切换，提交状态已清除。');
@@ -401,6 +460,8 @@ accountSelect.onchange=()=>{
 };
 shopSelect.onchange=()=>{
   clearSellerApiShadow();
+  errorContractGeneration+=1;
+  clearErrorContractDiscovery('店铺已切换，页面错误契约结果已清除。');
   invalidateCandidatePreview('店铺已切换，候选预览已清除。');
   invalidateReview('店铺已切换，抽样审核已清除。');
   clearSubmissionState('店铺已切换，提交状态已清除。');
@@ -429,6 +490,40 @@ sellerApiShadowButton.onclick=async()=>{
     clearSellerApiShadow('官方 API 影子扫描失败；未修改或提交 Ozon 商品。');
   }finally{
     sellerApiShadowButton.disabled=false;
+  }
+};
+
+errorContractButton.onclick=async()=>{
+  const target=selectedTarget();
+  if(!target)return;
+  if(!window.confirm(
+    '该操作只读观察页面错误证据，不修改、不提交 Ozon，固定 30 个样本。确认继续？'
+  ))return;
+  const {accountId,shopId}=target;
+  const generation=++errorContractGeneration;
+  errorContractButton.disabled=true;
+  errorContractStatus.textContent='正在发现页面错误契约；只读、不修改、不提交…';
+  emptyState(errorContractSummary,'正在等待契约摘要。');
+  emptyState(errorContractSamples,'正在等待 30 个样本的比较结果。');
+  try{
+    const detail=await api('/api/error-contract-discoveries','POST',{
+      account_id:accountId,
+      shop_id:shopId,
+      requested_samples:30,
+      confirmed:true,
+    });
+    if(
+      errorContractGeneration!==generation
+      ||Number(accountSelect.value)!==accountId
+      ||Number(shopSelect.value)!==shopId
+    )return;
+    renderErrorContractDiscovery(detail);
+  }catch{
+    if(errorContractGeneration===generation){
+      clearErrorContractDiscovery('页面错误契约发现失败；未修改或提交 Ozon。');
+    }
+  }finally{
+    errorContractButton.disabled=false;
   }
 };
 
