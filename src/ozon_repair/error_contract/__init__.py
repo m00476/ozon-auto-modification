@@ -24,6 +24,10 @@ from ozon_repair.error_contract.observer import (
     SellerErrorNetworkObserver,
     SellerResponseObservationError,
 )
+from ozon_repair.error_contract.page_reader import (
+    PageEvidenceError,
+    SellerPageEvidenceReader,
+)
 
 __all__ = [
     "ComparisonResult",
@@ -32,9 +36,11 @@ __all__ = [
     "EvidenceExtractionError",
     "PageErrorEvidence",
     "ObservationBuffer",
+    "PageEvidenceError",
     "ReadOnlyDiscoveryGuard",
     "ResponseCandidate",
     "SellerErrorNetworkObserver",
+    "SellerPageEvidenceReader",
     "SellerResponseObservationError",
     "TitleErrorEvidenceExtractor",
     "WriteRequestBlocked",
