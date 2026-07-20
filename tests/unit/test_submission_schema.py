@@ -52,6 +52,8 @@ def _replace_with_v3_submission_schema(connection: sqlite3.Connection) -> None:
     connection.executescript(
         """
         BEGIN;
+        DROP TABLE error_contract_discovery_samples;
+        DROP TABLE error_contract_discovery_runs;
         DROP TABLE seller_api_shadow_errors;
         DROP TABLE seller_api_shadow_products;
         DROP TABLE seller_api_shadow_runs;
@@ -118,7 +120,7 @@ def test_migration_adds_submission_tables_and_active_shop_guard(tmp_path) -> Non
     factory = create_connection_factory(tmp_path / "repair.sqlite3")
     with closing(factory()) as connection, connection:
         migrate(connection)
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
         names = {
             row[0]
             for row in connection.execute(
@@ -202,7 +204,7 @@ def test_v4_preserves_history_and_allows_same_batch_retry(tmp_path) -> None:  # 
 
         migrate(connection)
 
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
         assert tuple(
             connection.execute(
                 """SELECT state, stop_requested, completed_at, last_error_type,
