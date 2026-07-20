@@ -128,7 +128,10 @@ class SellerErrorListNavigator:
         self._verify_list_url(str(page.url))  # type: ignore[attr-defined]
         if self._identity_reader is None:
             raise RuntimeError("seller list stable identity is unavailable")
-        signature = normalize_error_text(str(await self._identity_reader.read(page)))
+        raw_signature = await self._identity_reader.read(page)
+        if not isinstance(raw_signature, str):
+            raise RuntimeError("seller list stable identity is unavailable")
+        signature = normalize_error_text(raw_signature)
         if not signature:
             raise RuntimeError("seller list stable identity is unavailable")
         return signature
@@ -339,8 +342,10 @@ class ErrorContractDiscoveryService:
                 if len(unique) < self.REQUESTED_SAMPLES:
                     unique.append(value)
 
-        await self._record_page_signature(page, page_signatures)
         accept_page(first_page)
+        if len(unique) >= self.REQUESTED_SAMPLES:
+            return tuple(unique), candidate_count
+        await self._record_page_signature(page, page_signatures)
         for _ in range(self.MAX_PAGE_ACTIONS):
             if len(unique) >= self.REQUESTED_SAMPLES:
                 return tuple(unique), candidate_count
@@ -364,9 +369,9 @@ class ErrorContractDiscoveryService:
         value = reader(page)
         if inspect.isawaitable(value):
             value = await value
-        if value is None:
+        if not isinstance(value, str):
             raise _DiscoveryInvariantError("seller list stable identity is unavailable")
-        signature = normalize_error_text(str(value))
+        signature = normalize_error_text(value)
         if not signature:
             raise _DiscoveryInvariantError("seller list stable identity is unavailable")
         if signature in seen:

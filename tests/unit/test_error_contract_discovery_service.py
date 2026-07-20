@@ -200,6 +200,7 @@ class FakeNavigator:
         )
         self.page_index = 0
         self.calls = 0
+        self.signature_calls = 0
 
     async def advance(self, page) -> bool:  # type: ignore[no-untyped-def]
         self.calls += 1
@@ -210,6 +211,7 @@ class FakeNavigator:
         return True
 
     async def page_signature(self, page) -> str | None:  # type: ignore[no-untyped-def]
+        self.signature_calls += 1
         if self.page_index >= len(self.signatures):
             return None
         return self.signatures[self.page_index]
@@ -331,6 +333,20 @@ async def test_thirty_matches_complete_validated_after_context_cleanup() -> None
     complete = next(call for call in rig.repository.calls if call[0] == "complete")
     assert complete[4] == {"observed_response_count": 1, "candidate_count": 30}
     assert rig.repository.calls.index(complete) > 0
+
+
+@pytest.mark.asyncio
+async def test_full_first_page_does_not_require_identity_used_only_for_pagination() -> None:
+    rig = Rig()
+    service = rig.service(
+        [candidate(number) for number in range(1, 31)],
+        page_signatures=[],
+    )
+
+    result = await service.discover(ScanTarget(1, 1))
+
+    assert result["run"]["state"] == "validated"
+    assert rig.navigator.signature_calls == 0
 
 
 @pytest.mark.asyncio
@@ -766,6 +782,23 @@ async def test_default_navigator_rejects_empty_verified_identity() -> None:
     with pytest.raises(RuntimeError, match="stable identity is unavailable"):
         await SellerErrorListNavigator(
             identity_reader=EmptyReader()
+        ).page_signature(page)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_identity", [None, 0, object()])
+async def test_default_navigator_rejects_non_string_verified_identity(
+    raw_identity: object,
+) -> None:
+    class InvalidReader:
+        async def read(self, page) -> object:  # type: ignore[no-untyped-def]
+            return raw_identity
+
+    page = type("Page", (), {"url": "https://seller.ozon.ru/app/products/"})()
+
+    with pytest.raises(RuntimeError, match="stable identity is unavailable"):
+        await SellerErrorListNavigator(
+            identity_reader=InvalidReader()  # type: ignore[arg-type]
         ).page_signature(page)
 
 
