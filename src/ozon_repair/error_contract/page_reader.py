@@ -50,6 +50,21 @@ _UI_CHROME_TEXTS = frozenset(
         "Закрыть",
     }
 )
+_SAFE_CONTRACT_MESSAGES = {
+    "invalid_product": "invalid product identity",
+    "unexpected_product_page": "unexpected product page",
+    "offer_unavailable": "offer identity is unavailable",
+    "disclosure_unavailable": "error disclosure is unavailable",
+    "container_unavailable": "error container is unavailable",
+}
+
+
+class _EvidenceContractViolation(RuntimeError):
+    """Private marker carrying only a key into fixed public messages."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 class PageEvidenceError(RuntimeError):
@@ -74,17 +89,19 @@ class SellerPageEvidenceReader:
 
     async def read(self, page: object, candidate: ResponseCandidate) -> PageErrorEvidence:
         """Return all visible error item text without mutating the page."""
-        if not isinstance(candidate.item_id, str) or re.fullmatch(
-            r"[0-9]+", candidate.item_id
-        ) is None:
-            raise PageEvidenceError("invalid product identity")
-
         try:
+            if not isinstance(candidate.item_id, str) or re.fullmatch(
+                r"[0-9]+", candidate.item_id
+            ) is None:
+                raise _EvidenceContractViolation("invalid_product")
             return await self._read(page, candidate)
         except asyncio.CancelledError:
             raise
-        except PageEvidenceError:
-            raise
+        except _EvidenceContractViolation as error:
+            message = _SAFE_CONTRACT_MESSAGES.get(error.code)
+            if message is None:
+                raise PageEvidenceError("seller page evidence read failed") from None
+            raise PageEvidenceError(message) from None
         except Exception:
             raise PageEvidenceError("seller page evidence read failed") from None
 
@@ -99,25 +116,23 @@ class SellerPageEvidenceReader:
         )
 
         if not self._is_exact_product_url(browser_page.url, expected_path):  # type: ignore[attr-defined]
-            raise PageEvidenceError("unexpected product page")
+            raise _EvidenceContractViolation("unexpected_product_page")
 
         offer = browser_page.get_by_text(candidate.offer_id, exact=True)  # type: ignore[attr-defined]
-        if await offer.count() != 1:
-            raise PageEvidenceError("offer identity is unavailable")
-        exact_offer = offer.nth(0)
-        if not await exact_offer.is_visible(timeout=self._timeout_ms):
-            raise PageEvidenceError("offer identity is unavailable")
+        visible_offers = await self._visible_nodes(offer)
+        if len(visible_offers) != 1:
+            raise _EvidenceContractViolation("offer_unavailable")
 
         disclosure = browser_page.get_by_text(DISCLOSURE_TEXT_PATTERN)  # type: ignore[attr-defined]
         visible_disclosures = await self._visible_nodes(disclosure)
         if len(visible_disclosures) != 1:
-            raise PageEvidenceError("error disclosure is unavailable")
+            raise _EvidenceContractViolation("disclosure_unavailable")
         await visible_disclosures[0].click(timeout=self._timeout_ms)
 
         containers = browser_page.locator(ERROR_CONTAINER_SELECTOR)  # type: ignore[attr-defined]
         visible_containers = await self._visible_nodes(containers)
         if len(visible_containers) != 1:
-            raise PageEvidenceError("error container is unavailable")
+            raise _EvidenceContractViolation("container_unavailable")
 
         items = visible_containers[0].locator(ERROR_ITEM_SELECTOR)
         texts = await self._read_visible_texts(items)
@@ -135,7 +150,7 @@ class SellerPageEvidenceReader:
             if not await item.is_visible(timeout=self._timeout_ms):
                 continue
             text = self._normalize(await item.inner_text(timeout=self._timeout_ms))
-            if not text or text in _UI_CHROME_TEXTS or text in seen:
+            if not text or self._is_ui_chrome(text) or text in seen:
                 continue
             seen.add(text)
             result.append(text)
@@ -152,6 +167,10 @@ class SellerPageEvidenceReader:
     @staticmethod
     def _normalize(text: str) -> str:
         return " ".join(unicodedata.normalize("NFKC", text).split())
+
+    @staticmethod
+    def _is_ui_chrome(text: str) -> bool:
+        return text in _UI_CHROME_TEXTS or DISCLOSURE_TEXT_PATTERN.fullmatch(text) is not None
 
     @staticmethod
     def _is_seller_origin(url: str) -> bool:

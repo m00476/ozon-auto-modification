@@ -186,6 +186,9 @@ async def test_no_visible_error_items_returns_empty_tuple() -> None:
             Node("В карточке есть ошибки"),
             Node("Исправить"),
             Node("Закрыть"),
+            Node("商品中的错误： 2"),
+            Node("商品中的错误:3"),
+            Node("商品中的错误   4"),
             Node("hidden", visible=False),
         ]
     )
@@ -193,6 +196,15 @@ async def test_no_visible_error_items_returns_empty_tuple() -> None:
     evidence = await SellerPageEvidenceReader().read(page, candidate())
 
     assert evidence.visible_error_texts == ()
+
+
+@pytest.mark.asyncio
+async def test_disclosure_prefix_with_business_error_content_is_not_filtered() -> None:
+    page = FakePage(items=[Node("商品中的错误:2 名称包含禁用内容")])
+
+    evidence = await SellerPageEvidenceReader().read(page, candidate())
+
+    assert evidence.visible_error_texts == ("商品中的错误:2 名称包含禁用内容",)
 
 
 @pytest.mark.asyncio
@@ -245,6 +257,23 @@ async def test_offer_must_be_exactly_one_visible_match(offers: list[Node]) -> No
 
 
 @pytest.mark.asyncio
+async def test_one_visible_offer_and_one_hidden_duplicate_is_accepted() -> None:
+    page = FakePage(offers=[Node("offer-7"), Node("offer-7", visible=False)])
+
+    evidence = await SellerPageEvidenceReader().read(page, candidate())
+
+    assert evidence.offer_id == "offer-7"
+
+
+@pytest.mark.asyncio
+async def test_two_visible_offer_matches_are_rejected() -> None:
+    page = FakePage(offers=[Node("offer-7"), Node("offer-7")])
+
+    with pytest.raises(PageEvidenceError, match="offer identity is unavailable"):
+        await SellerPageEvidenceReader().read(page, candidate())
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "disclosures",
     [[], [Node("商品中的错误"), Node("商品中的错误：2")], [Node("商品中的错误", visible=False)]],
@@ -276,6 +305,24 @@ async def test_timeout_is_safely_redacted() -> None:
 
     assert str(captured.value) == "seller page evidence read failed"
     assert "secret" not in str(captured.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_point", ["goto", "click"])
+async def test_lower_layer_page_evidence_error_is_safely_redacted(failure_point: str) -> None:
+    page = FakePage()
+    error = PageEvidenceError("secret-token and private page text")
+    if failure_point == "goto":
+        page.goto_error = error
+    else:
+        page.click_error = error
+
+    with pytest.raises(PageEvidenceError) as captured:
+        await SellerPageEvidenceReader().read(page, candidate())
+
+    assert str(captured.value) == "seller page evidence read failed"
+    assert "secret" not in str(captured.value)
+    assert captured.value.__cause__ is None
 
 
 @pytest.mark.asyncio
