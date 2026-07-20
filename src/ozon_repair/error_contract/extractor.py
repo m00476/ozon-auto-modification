@@ -12,6 +12,14 @@ from ozon_repair.error_contract.models import ResponseCandidate
 
 _IDENTIFIER_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _KEY_SEPARATOR = re.compile(r"[^a-z0-9]+")
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_BEARER_CREDENTIAL = re.compile(r"(?:^|\s)bearer\s+\S+", re.IGNORECASE)
+_JWT_CREDENTIAL = re.compile(
+    r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"(?![A-Za-z0-9_-])"
+)
+_SK_CREDENTIAL = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}", re.IGNORECASE)
+_API_KEY_CREDENTIAL = re.compile(r"\bapi[\s_-]*key\s*[:=]\s*\S+", re.IGNORECASE)
 
 _ITEM_ALIASES = ("item_id", "itemId", "product_id", "productId")
 _OFFER_ALIASES = ("offer_id", "offerId", "offer_id_display")
@@ -23,6 +31,20 @@ _METADATA_KEYS = frozenset(
     (*_ERROR_CODE_ALIASES, *_ATTRIBUTE_ALIASES, *_ERROR_FIELD_ALIASES)
 )
 _NON_TEXT_KEYS = _IDENTITY_KEYS | _METADATA_KEYS
+_ERROR_SCOPE_WORDS = frozenset(
+    {
+        "error",
+        "errors",
+        "issue",
+        "issues",
+        "mismatch",
+        "mismatches",
+        "validation",
+        "validations",
+        "violation",
+        "violations",
+    }
+)
 _SENSITIVE_KEYS = frozenset(
     {
         "cookie",
@@ -32,6 +54,27 @@ _SENSITIVE_KEYS = frozenset(
         "csrf",
         "apikey",
         "securetoken",
+        "password",
+        "passwd",
+        "clientsecret",
+        "idtoken",
+        "sessiontoken",
+        "email",
+        "phone",
+    }
+)
+_SENSITIVE_EDGE_WORDS = frozenset(
+    {
+        "authorization",
+        "cookie",
+        "csrf",
+        "email",
+        "header",
+        "password",
+        "passwd",
+        "phone",
+        "secret",
+        "token",
     }
 )
 
@@ -76,6 +119,7 @@ class TitleErrorEvidenceExtractor:
             scope: tuple[str, str] | None,
             metadata: _Metadata,
             source_key: str | None,
+            in_error_scope: bool,
         ) -> None:
             nonlocal visited_nodes
             if depth > self._max_depth:
@@ -86,7 +130,9 @@ class TitleErrorEvidenceExtractor:
 
             if isinstance(value, dict):
                 current_scope = _scope_for_dict(value, scope)
-                current_metadata = _metadata_for_dict(value, metadata)
+                current_metadata = (
+                    _metadata_for_dict(value, metadata) if in_error_scope else metadata
+                )
                 keys = sorted(key for key in value if isinstance(key, str))
                 for key in keys:
                     if _is_sensitive_key(key):
@@ -98,6 +144,7 @@ class TitleErrorEvidenceExtractor:
                         scope=current_scope,
                         metadata=current_metadata,
                         source_key=key,
+                        in_error_scope=in_error_scope or _is_error_scope_key(key),
                     )
                 return
 
@@ -110,14 +157,24 @@ class TitleErrorEvidenceExtractor:
                         scope=scope,
                         metadata=metadata,
                         source_key=None,
+                        in_error_scope=in_error_scope,
                     )
                 return
 
-            if not isinstance(value, str) or source_key in _NON_TEXT_KEYS or scope is None:
+            if (
+                not in_error_scope
+                or not isinstance(value, str)
+                or source_key in _NON_TEXT_KEYS
+                or scope is None
+            ):
                 return
 
             error_text = normalize_error_text(value)
-            if not error_text or not contains_title_keyword(error_text):
+            if (
+                not error_text
+                or _is_obvious_credential(error_text)
+                or not contains_title_keyword(error_text)
+            ):
                 return
             item_id, offer_id = scope
             deduplication_key = (item_id, error_text)
@@ -145,6 +202,7 @@ class TitleErrorEvidenceExtractor:
             scope=None,
             metadata=_Metadata(),
             source_key=None,
+            in_error_scope=False,
         )
         candidates.sort(
             key=lambda candidate: (
@@ -160,7 +218,9 @@ def _safe_scalar(value: object) -> str | None:
     if isinstance(value, bool) or not isinstance(value, (str, int)):
         return None
     normalized = str(value).strip()
-    return normalized or None
+    if not normalized or _is_obvious_credential(normalized):
+        return None
+    return normalized
 
 
 def _first_safe_value(payload: dict[object, object], aliases: tuple[str, ...]) -> str | None:
@@ -196,7 +256,38 @@ def _metadata_for_dict(payload: dict[object, object], inherited: _Metadata) -> _
 
 def _is_sensitive_key(key: str) -> bool:
     normalized = _KEY_SEPARATOR.sub("", key.lower())
-    return normalized in _SENSITIVE_KEYS
+    words = _key_words(key)
+    return (
+        any(
+            normalized.startswith(sensitive) or normalized.endswith(sensitive)
+            for sensitive in _SENSITIVE_KEYS
+        )
+        or bool(words)
+        and (words[0] in _SENSITIVE_EDGE_WORDS or words[-1] in _SENSITIVE_EDGE_WORDS)
+    )
+
+
+def _is_error_scope_key(key: str) -> bool:
+    return any(word in _ERROR_SCOPE_WORDS for word in _key_words(key))
+
+
+def _key_words(key: str) -> tuple[str, ...]:
+    separated = _CAMEL_BOUNDARY.sub("_", key)
+    return tuple(
+        word.lower() for word in re.split(r"[^A-Za-z0-9]+", separated) if word
+    )
+
+
+def _is_obvious_credential(value: str) -> bool:
+    return any(
+        pattern.search(value)
+        for pattern in (
+            _BEARER_CREDENTIAL,
+            _JWT_CREDENTIAL,
+            _SK_CREDENTIAL,
+            _API_KEY_CREDENTIAL,
+        )
+    )
 
 
 def _append_key(path: str, key: str) -> str:

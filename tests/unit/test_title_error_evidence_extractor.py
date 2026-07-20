@@ -64,7 +64,7 @@ def test_supports_only_allowed_identity_alias_combinations_in_ancestor_scope(
     payload = {
         item_key: 202,
         offer_key: "offer-202",
-        "details": [{"message": "商品标题不正确"}],
+        "errors": [{"message": "商品标题不正确"}],
     }
 
     result = TitleErrorEvidenceExtractor().extract(payload, method="GET", path="/errors")
@@ -102,6 +102,39 @@ def test_nearest_product_scope_overrides_outer_scope_without_crossing_products()
         ("inner-1", "offer-1"),
         ("inner-2", "offer-2"),
     ]
+
+
+def test_only_explicit_error_scopes_produce_candidates_and_metadata() -> None:
+    payload = {
+        "item_id": "1",
+        "offer_id": "offer-1",
+        "code": "PRODUCT_CODE",
+        "field": "name",
+        "name": "商品名称普通值",
+        "description": "普通商品标题介绍",
+        "errors": [{"message": "商品标题错误"}],
+    }
+
+    result = TitleErrorEvidenceExtractor().extract(payload, method="GET", path="/errors")
+
+    assert len(result) == 1
+    assert result[0].error_text == "商品标题错误"
+    assert result[0].error_code is None
+    assert result[0].error_field is None
+
+
+def test_unknown_container_and_normal_sibling_do_not_enter_error_scope() -> None:
+    payload = {
+        "item_id": "1",
+        "offer_id": "offer-1",
+        "details": {"message": "商品名称未知详情"},
+        "validationIssues": [{"message": "商品名称校验失败"}],
+        "ordinarySibling": {"message": "商品标题普通说明"},
+    }
+
+    result = TitleErrorEvidenceExtractor().extract(payload, method="GET", path="/errors")
+
+    assert [candidate.error_text for candidate in result] == ["商品名称校验失败"]
 
 
 def test_metadata_title_words_without_full_error_text_produce_no_candidates() -> None:
@@ -166,17 +199,19 @@ def test_special_keys_use_json_quoted_paths_and_results_sort_deterministically()
     payload = {
         "item_id": "1",
         "offer_id": "offer-1",
-        'strange"key': {"message": "商品标题错误 C"},
-        "normal": {"message": "商品标题错误 B"},
-        "a.b": {"message": "商品标题错误 A"},
+        "errors": {
+            'strange"key': {"message": "商品标题错误 C"},
+            "normal": {"message": "商品标题错误 B"},
+            "a.b": {"message": "商品标题错误 A"},
+        },
     }
 
     result = TitleErrorEvidenceExtractor().extract(payload, method="GET", path="/errors")
 
     assert [candidate.response_field_path for candidate in result] == [
-        "$.normal.message",
-        '$["a.b"].message',
-        '$["strange\\"key"].message',
+        "$.errors.normal.message",
+        '$.errors["a.b"].message',
+        '$.errors["strange\\"key"].message',
     ]
 
 
@@ -218,6 +253,66 @@ def test_sensitive_subtrees_are_not_traversed_or_leaked() -> None:
     assert [candidate.error_text for candidate in result] == ["商品名称错误"]
     assert "ULTRA_PRIVATE" not in repr(result)
     assert "BEARER_PRIVATE" not in repr(result)
+
+
+@pytest.mark.parametrize(
+    "sensitive_key",
+    [
+        "client_secret",
+        "userPassword",
+        "customer_email",
+        "phoneNumber",
+        "sessionTokenHeader",
+        "xApiKey",
+    ],
+)
+def test_extended_sensitive_key_subtrees_are_not_traversed_or_leaked(
+    sensitive_key: str,
+) -> None:
+    payload = {
+        "item_id": "1",
+        "offer_id": "offer-1",
+        "errors": [
+            {
+                sensitive_key: {"message": "PRIVATE 标题 TOKEN"},
+                "message": "商品名称错误",
+            }
+        ],
+    }
+
+    result = TitleErrorEvidenceExtractor().extract(payload, method="GET", path="/errors")
+
+    assert [candidate.error_text for candidate in result] == ["商品名称错误"]
+    assert "PRIVATE" not in repr(result)
+
+
+def test_obvious_credential_values_are_rejected_without_filtering_plain_token_word() -> None:
+    payload = {
+        "item_id": "1",
+        "offer_id": "offer-1",
+        "errors": [
+            {"message": "Bearer abcdef 名称错误"},
+            {
+                "message": (
+                    "商品标题错误 "
+                    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature_value"
+                )
+            },
+            {"message": "sk-1234567890 商品名称错误"},
+            {"message": "api_key=PRIVATE 商品标题错误"},
+            {"message": "商品名称中允许出现 token 普通单词"},
+        ],
+    }
+
+    result = TitleErrorEvidenceExtractor().extract(payload, method="GET", path="/errors")
+
+    assert [candidate.error_text for candidate in result] == [
+        "商品名称中允许出现 token 普通单词"
+    ]
+    assert "abcdef" not in repr(result)
+    assert "eyJhbGci" not in repr(result)
+    assert "1234567890" not in repr(result)
+    assert "PRIVATE" not in repr(result)
 
 
 @pytest.mark.parametrize(
