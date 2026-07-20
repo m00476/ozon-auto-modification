@@ -642,7 +642,7 @@ async def test_deduplicates_normalized_evidence_and_limits_to_thirty() -> None:
 
     assert rig.reader.calls == [str(number) for number in range(1, 31)]
     complete = next(call for call in rig.repository.calls if call[0] == "complete")
-    assert complete[4]["candidate_count"] == 40
+    assert complete[4]["candidate_count"] == 30
 
 
 @pytest.mark.asyncio

@@ -488,7 +488,6 @@ class ErrorContractDiscoveryService:
 
         def accept_page(values: tuple[ResponseCandidate, ...]) -> None:
             nonlocal candidate_count
-            candidate_count += len(values)
             for value in values:
                 key = (shop.id, value.item_id, normalize_error_text(value.error_text))
                 if key in seen:
@@ -496,6 +495,7 @@ class ErrorContractDiscoveryService:
                 seen.add(key)
                 if len(unique) < self.REQUESTED_SAMPLES:
                     unique.append(value)
+            candidate_count = len(unique)
 
             self.repository.update_progress(
                 run_id,

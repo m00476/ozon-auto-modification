@@ -518,9 +518,17 @@ def test_progress_is_atomic_monotonic_and_visible(repository) -> None:  # type: 
         ("unknown", (0, 0, 0, 0, 0, 0)),
         ("finished", (0, 0, 0, 0, 0, 0)),
         ("filtering", (-1, 0, 0, 0, 0, 0)),
+        ("listening", (1, 1, 0, 0, 0, 0)),
+        ("listening", (1, 0, 0, 0, 0, 1)),
         ("filtering", (0, 0, 1, 1, 0, 0)),
+        ("filtering", (1, 1, 0, 0, 0, 1)),
         ("page_comparison", (1, 1, 2, 2, 0, 0)),
         ("page_comparison", (1, 1, 1, 1, 1, 0)),
+        ("page_comparison", (1, 30, 30, 30, 0, 1)),
+        ("page_comparison", (1, 2, 1, 1, 0, 2)),
+        ("page_comparison", (0, 0, 0, 0, 0, 0)),
+        ("finalizing", (1, 30, 29, 29, 0, 0)),
+        ("finalizing", (0, 0, 0, 0, 0, 0)),
     ],
 )
 def test_progress_rejects_invalid_stage_or_count_relationships(
@@ -533,6 +541,42 @@ def test_progress_rejects_invalid_stage_or_count_relationships(
         repo.update_progress(run_id, stage, *counts)
 
     assert repo.get(run_id)["run"]["stage"] == "listening"
+
+
+def test_progress_accepts_complete_thirty_sample_boundary(repository) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    run_id = repo.start(ScanTarget(1, 1), 30)
+    repo.update_progress(run_id, "filtering", 1, 30, 0, 0, 0, 0)
+    repo.update_progress(run_id, "page_comparison", 1, 30, 30, 29, 1, 0)
+    repo.update_progress(run_id, "finalizing", 1, 30, 30, 29, 1, 0)
+
+    run = repo.get(run_id)["run"]
+    assert run["stage"] == "finalizing"
+    assert run["valid_sample_count"] == run["requested_samples"] == 30
+
+
+def test_progress_accepts_exhausted_filtering_with_no_candidates(repository) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    run_id = repo.start(ScanTarget(1, 1), 30)
+    repo.update_progress(run_id, "filtering", 1, 0, 0, 0, 0, 0)
+    repo.update_progress(run_id, "finalizing", 1, 0, 0, 0, 0, 0)
+
+    assert repo.get(run_id)["run"]["stage"] == "finalizing"
+
+
+def test_progress_rejects_finalizing_before_all_candidates_are_compared(
+    repository,
+) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    run_id = repo.start(ScanTarget(1, 1), 30)
+    repo.update_progress(run_id, "filtering", 1, 3, 0, 0, 0, 0)
+    repo.update_progress(run_id, "page_comparison", 1, 3, 2, 1, 1, 0)
+    before = repo.get(run_id)["run"]
+
+    with pytest.raises(ErrorContractConflict):
+        repo.update_progress(run_id, "finalizing", 1, 3, 2, 1, 1, 0)
+
+    assert repo.get(run_id)["run"] == before
 
 
 def test_progress_rejects_regression_and_terminal_update(repository) -> None:  # type: ignore[no-untyped-def]
@@ -571,6 +615,7 @@ def test_progress_rollback_preserves_previous_row(repository) -> None:  # type: 
 def test_complete_cannot_regress_persisted_progress(repository) -> None:  # type: ignore[no-untyped-def]
     _, repo = repository
     run_id = repo.start(ScanTarget(1, 1), 30)
+    repo.update_progress(run_id, "filtering", 2, 3, 0, 0, 0, 0)
     repo.update_progress(run_id, "page_comparison", 2, 3, 1, 1, 0, 0)
     samples = (_sample(1),)
 

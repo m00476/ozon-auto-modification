@@ -17,7 +17,7 @@
 
 SQLite schema v8 在 `error_contract_discovery_runs.stage` 保存严格阶段：`listening`（监听）、`filtering`（筛选）、`page_comparison`（页面对照）、`finalizing`（结束落库）、`finished`（终态）。界面中的“预检”只表示 POST 尚未创建运行，不写入数据库；预检失败不会产生 run。
 
-运行中持久化观察响应数、候选数、有效样本 `n/30`、匹配、不匹配和缺失数。阶段和计数只能向前推进；任何 validated、rejected、insufficient_samples、failed 或取消终态都固定为 `finished`，终态不再接受进度更新。
+运行中持久化观察响应数、去重后可比较候选数（最多 30）、有效样本 `n/30`、匹配、不匹配和缺失数。阶段和计数只能向前推进；进入 `finalizing` 前必须完成全部候选对照。任何 validated、rejected、insufficient_samples、failed 或取消终态都固定为 `finished`，终态不再接受进度更新。
 
 ### 结果状态
 

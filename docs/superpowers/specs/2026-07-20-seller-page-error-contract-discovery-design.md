@@ -137,7 +137,7 @@
 - `state`: `running`、`validated`、`rejected`、`insufficient_samples`、`failed`；
 - `stage`: schema v8 严格限定为 `listening`、`filtering`、`page_comparison`、`finalizing`、`finished`；预检发生在创建运行前，仅由界面本地显示；
 - `requested_samples`，首版固定为 30；
-- `observed_response_count`、`candidate_count`、`valid_sample_count`；
+- `observed_response_count`、`candidate_count`、`valid_sample_count`；其中 `candidate_count` 是跨页去重后、实际进入页面对照的候选数，首版最多 30；
 - `matched_count`、`mismatch_count`、`missing_count`；
 - `contract_method`、`contract_path`、`response_field_path`；
 - `contract_fingerprint_sha256`；

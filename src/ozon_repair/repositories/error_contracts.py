@@ -31,6 +31,7 @@ class ErrorContractRepository:
         "page_comparison": 2,
         "finalizing": 3,
     }
+
     def __init__(
         self,
         connection_factory: Callable[[], sqlite3.Connection],
@@ -104,38 +105,71 @@ class ErrorContractRepository:
             raise ErrorContractConflict("Error contract progress stage is invalid")
         if any(isinstance(value, bool) or not isinstance(value, int) for value in counts):
             raise ErrorContractConflict("Error contract progress counts are invalid")
-        if (
-            any(value < 0 for value in counts)
-            or valid_sample_count > 30
-            or valid_sample_count > candidate_count
-            or matched_count + mismatch_count != valid_sample_count
-            or valid_sample_count + missing_count > candidate_count
-            or (candidate_count > 0 and observed_response_count == 0)
-            or (
-                stage in {"listening", "filtering"}
-                and valid_sample_count != 0
-            )
-        ):
+        if any(value < 0 for value in counts):
             raise ErrorContractConflict("Error contract progress counts are invalid")
 
         with closing(self._connection_factory()) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
                 current = connection.execute(
-                    """SELECT state, stage, observed_response_count, candidate_count,
-                              valid_sample_count, matched_count, mismatch_count,
-                              missing_count
+                    """SELECT state, stage, requested_samples,
+                              observed_response_count, candidate_count,
+                              valid_sample_count, matched_count,
+                              mismatch_count, missing_count
                        FROM error_contract_discovery_runs WHERE id=?""",
                     (run_id,),
                 ).fetchone()
                 if current is None or current[0] != "running":
                     raise ErrorContractConflict("Error contract run is not running")
                 current_stage = str(current[1])
+                requested_samples = int(current[2])
+                compared_count = valid_sample_count + missing_count
+                allowed_predecessors = {
+                    "listening": {"listening"},
+                    "filtering": {"listening", "filtering"},
+                    "page_comparison": {"filtering", "page_comparison"},
+                    "finalizing": {
+                        "filtering",
+                        "page_comparison",
+                        "finalizing",
+                    },
+                }
+                invalid_counts = (
+                    matched_count + mismatch_count != valid_sample_count
+                    or (candidate_count > 0 and observed_response_count == 0)
+                    or (
+                        stage == "listening"
+                        and any(counts[index] != 0 for index in range(1, 6))
+                    )
+                    or (
+                        stage == "filtering"
+                        and any(counts[index] != 0 for index in range(2, 6))
+                    )
+                    or (
+                        stage in {"page_comparison", "finalizing"}
+                        and (
+                            compared_count > requested_samples
+                            or candidate_count < compared_count
+                        )
+                    )
+                    or (
+                        stage == "finalizing"
+                        and compared_count != min(candidate_count, requested_samples)
+                    )
+                )
+                if invalid_counts:
+                    raise ErrorContractConflict(
+                        "Error contract progress counts are invalid"
+                    )
                 if (
                     current_stage not in self._PROGRESS_STAGE_ORDER
+                    or current_stage not in allowed_predecessors[stage]
                     or self._PROGRESS_STAGE_ORDER[stage]
                     < self._PROGRESS_STAGE_ORDER[current_stage]
-                    or any(new < int(old) for new, old in zip(counts, current[2:], strict=True))
+                    or any(
+                        new < int(old)
+                        for new, old in zip(counts, current[3:], strict=True)
+                    )
                 ):
                     raise ErrorContractConflict("Error contract progress cannot regress")
                 cursor = connection.execute(
