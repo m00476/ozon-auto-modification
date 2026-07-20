@@ -65,6 +65,7 @@ class EventPage:
     def __init__(self) -> None:
         self.listeners: dict[str, list[object]] = {}
         self.on_error: Exception | None = None
+        self.on_error_after_add: Exception | None = None
         self.remove_calls: list[tuple[str, object]] = []
         self.remove_error: Exception | None = None
         self.remove_before_error = True
@@ -73,6 +74,8 @@ class EventPage:
         if self.on_error is not None:
             raise self.on_error
         self.listeners.setdefault(event, []).append(callback)
+        if self.on_error_after_add is not None:
+            raise self.on_error_after_add
 
     def remove_listener(self, event: str, callback: object) -> None:
         self.remove_calls.append((event, callback))
@@ -676,11 +679,35 @@ async def test_listener_install_failure_clears_active_capture_for_retry() -> Non
             pytest.fail("capture body must not run after listener install failure")
 
     assert caught.value is install_error
-    assert page.remove_calls == []
+    assert caught.value.__notes__ == [
+        "secondary seller response cleanup failure: KeyError"
+    ]
+    assert len(page.remove_calls) == 1
     page.on_error = None
     async with observer.capture(page):
         pass
+    assert len(page.remove_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_listener_partial_install_failure_detaches_callback_and_allows_retry() -> None:
+    page = EventPage()
+    install_error = RuntimeError("listener failed after registration")
+    page.on_error_after_add = install_error
+    observer = SellerErrorNetworkObserver(TitleErrorEvidenceExtractor())
+
+    with pytest.raises(RuntimeError) as caught:
+        async with observer.capture(page):
+            pytest.fail("capture body must not run after partial listener install")
+
+    assert caught.value is install_error
+    assert getattr(caught.value, "__notes__", []) == []
+    assert page.listeners["response"] == []
     assert len(page.remove_calls) == 1
+    page.on_error_after_add = None
+    async with observer.capture(page):
+        pass
+    assert page.listeners["response"] == []
 
 
 @pytest.mark.asyncio

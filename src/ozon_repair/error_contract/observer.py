@@ -219,13 +219,13 @@ class SellerErrorNetworkObserver:
                 observed._fail_observation_safely()
 
         page_api = page  # Keep dynamic browser API access local to this capture.
-        listener_installed = False
+        listener_installation_attempted = False
         body_error: BaseException | None = None
         cleanup_error: BaseException | None = None
         try:
             try:
+                listener_installation_attempted = True
                 page_api.on("response", on_response)  # type: ignore[attr-defined]
-                listener_installed = True
             except BaseException as error:
                 body_error = error
             if body_error is None:
@@ -235,7 +235,7 @@ class SellerErrorNetworkObserver:
                     body_error = error
         finally:
             accepting_responses = False
-            if listener_installed:
+            if listener_installation_attempted:
                 try:
                     page_api.remove_listener(  # type: ignore[attr-defined]
                         "response", on_response
