@@ -111,7 +111,7 @@ def test_only_explicit_error_scopes_produce_candidates_and_metadata() -> None:
         "code": "PRODUCT_CODE",
         "field": "name",
         "name": "商品名称普通值",
-        "description": "普通商品标题介绍",
+        "category": "普通商品标题分类",
         "errors": [{"message": "商品标题错误"}],
     }
 
@@ -121,6 +121,49 @@ def test_only_explicit_error_scopes_produce_candidates_and_metadata() -> None:
     assert result[0].error_text == "商品标题错误"
     assert result[0].error_code is None
     assert result[0].error_field is None
+
+
+def test_plain_product_text_fields_without_error_structure_are_ignored() -> None:
+    payload = {
+        "item_id": "1",
+        "offer_id": "offer-1",
+        "name": "商品名称普通值",
+        "category": "普通商品标题分类",
+        "description": "普通商品标题介绍",
+    }
+
+    assert TitleErrorEvidenceExtractor().extract(payload, method="GET", path="/errors") == ()
+
+
+def test_root_structured_error_object_extracts_issue_with_same_dict_code() -> None:
+    payload = {
+        "item_id": "1",
+        "offer_id": "offer-1",
+        "code": "C",
+        "issue": "商品名称错误",
+    }
+
+    result = TitleErrorEvidenceExtractor().extract(payload, method="GET", path="/errors")
+
+    assert len(result) == 1
+    assert result[0].response_field_path == "$.issue"
+    assert result[0].error_text == "商品名称错误"
+    assert result[0].error_code == "C"
+
+
+def test_root_structured_error_object_accepts_controlled_description_field() -> None:
+    payload = {
+        "item_id": "1",
+        "offer_id": "offer-1",
+        "attributeId": 4180,
+        "description": "商品标题错误",
+    }
+
+    result = TitleErrorEvidenceExtractor().extract(payload, method="GET", path="/errors")
+
+    assert len(result) == 1
+    assert result[0].error_text == "商品标题错误"
+    assert result[0].attribute_id == "4180"
 
 
 def test_unknown_container_and_normal_sibling_do_not_enter_error_scope() -> None:
@@ -259,11 +302,12 @@ def test_sensitive_subtrees_are_not_traversed_or_leaked() -> None:
     "sensitive_key",
     [
         "client_secret",
-        "userPassword",
-        "customer_email",
-        "phoneNumber",
-        "sessionTokenHeader",
-        "xApiKey",
+        "password",
+        "passwd",
+        "id-token",
+        "sessionToken",
+        "email",
+        "phone",
     ],
 )
 def test_extended_sensitive_key_subtrees_are_not_traversed_or_leaked(
@@ -284,6 +328,33 @@ def test_extended_sensitive_key_subtrees_are_not_traversed_or_leaked(
 
     assert [candidate.error_text for candidate in result] == ["商品名称错误"]
     assert "PRIVATE" not in repr(result)
+
+
+def test_cookie_errors_is_an_error_container_not_a_sensitive_prefix() -> None:
+    payload = {
+        "item_id": "1",
+        "offer_id": "offer-1",
+        "cookie_errors": [{"message": "商品名称错误"}],
+    }
+
+    result = TitleErrorEvidenceExtractor().extract(payload, method="GET", path="/errors")
+
+    assert [candidate.error_text for candidate in result] == ["商品名称错误"]
+
+
+def test_credential_shaped_identity_and_metadata_scalars_remain_valid() -> None:
+    payload = {
+        "item_id": "sk-1234567890",
+        "offer_id": "offer-1",
+        "code": "sk-0987654321",
+        "issue": "商品名称错误",
+    }
+
+    result = TitleErrorEvidenceExtractor().extract(payload, method="GET", path="/errors")
+
+    assert len(result) == 1
+    assert result[0].item_id == "sk-1234567890"
+    assert result[0].error_code == "sk-0987654321"
 
 
 def test_obvious_credential_values_are_rejected_without_filtering_plain_token_word() -> None:
