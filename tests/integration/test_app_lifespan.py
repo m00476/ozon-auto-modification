@@ -26,6 +26,7 @@ def test_production_lifespan_wires_and_closes_native_chrome_sessions(
 
     class FakePlaywrightStarter:
         async def start(self) -> FakePlaywright:
+            assert created["discovery_recovered"] is True
             return playwright
 
     class FakeLauncher:
@@ -49,6 +50,10 @@ def test_production_lifespan_wires_and_closes_native_chrome_sessions(
             self.sessions = kwargs.get("sessions")
             self.coordinator = kwargs.get("coordinator")
 
+        def recover_interrupted(self) -> int:
+            created["discovery_recovered"] = True
+            return 1
+
         async def close(self) -> None:
             assert created["sessions"].closed is False
             created["discovery_closed"] = True
@@ -71,6 +76,7 @@ def test_production_lifespan_wires_and_closes_native_chrome_sessions(
 
     settings = AppSettings(data_dir=tmp_path, submission_enabled=True)
     with TestClient(main_module.create_app(settings)) as client:
+        assert created["discovery_recovered"] is True
         assert client.get("/").status_code == 200
 
     assert created["session_kwargs"] == {
@@ -90,3 +96,31 @@ def test_production_lifespan_wires_and_closes_native_chrome_sessions(
     assert created["dependencies"].submissions.coordinator is coordinator
     assert created["discovery"].coordinator is coordinator
     assert playwright.stopped is True
+
+
+def test_injected_discovery_is_not_recovered_as_production_startup(
+    tmp_path: Path,
+) -> None:
+    class InjectedDiscovery:
+        def __init__(self) -> None:
+            self.recover_calls = 0
+            self.close_calls = 0
+
+        def recover_interrupted(self) -> int:
+            self.recover_calls += 1
+            return 0
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+    discovery = InjectedDiscovery()
+    app = main_module.create_app(
+        AppSettings(data_dir=tmp_path),
+        main_module.AppDependencies(error_contract_discovery=discovery),
+    )
+
+    with TestClient(app) as client:
+        assert client.get("/").status_code == 200
+
+    assert discovery.recover_calls == 0
+    assert discovery.close_calls == 1

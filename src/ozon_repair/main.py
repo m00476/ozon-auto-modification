@@ -312,6 +312,11 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     async def lifespan(app: FastAPI):
         playwright = None
         sessions = None
+        if dependencies is production and isinstance(
+            dependencies.error_contract_discovery,
+            ErrorContractDiscoveryService,
+        ):
+            dependencies.error_contract_discovery.recover_interrupted()
         if dependencies is production:
             coordinator = production.login.coordinator  # type: ignore[union-attr]
             playwright = await async_playwright().start()

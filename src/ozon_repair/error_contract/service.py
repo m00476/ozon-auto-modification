@@ -47,6 +47,8 @@ class AccountReader(Protocol):
 
 
 class ErrorContractRepositoryLike(Protocol):
+    def recover_interrupted(self) -> int: ...
+
     def start(self, target: ScanTarget, requested_samples: int) -> int: ...
 
     def complete(
@@ -446,6 +448,9 @@ class ErrorContractDiscoveryService:
 
     def get(self, run_id: int) -> dict[str, object]:
         return self.repository.get(run_id)
+
+    def recover_interrupted(self) -> int:
+        return self.repository.recover_interrupted()
 
     def _preflight_target(self, target: ScanTarget) -> tuple[Account, Shop]:
         if target != self.FIXED_TARGET:

@@ -17,6 +17,8 @@ from ozon_repair.main import (
 from ozon_repair.orchestration.account_operations import AccountOperationConflict
 from ozon_repair.repositories.error_contracts import ErrorContractConflict
 
+EVIDENCE_XSS = '<img src=x onerror="window.apiInjected=true">'
+
 
 @dataclass
 class DiscoverySpy:
@@ -51,7 +53,7 @@ class DiscoverySpy:
             "samples": [
                 {
                     "offer_id": "offer-1",
-                    "interface_error_text": "名称 接口错误",
+                    "interface_error_text": EVIDENCE_XSS,
                     "page_error_text": None,
                     "comparison_result": "page_missing",
                     "interface_text_sha256": "safe-hash",
@@ -164,7 +166,7 @@ def test_discovery_get_returns_isolated_safe_detail_and_validates_id(tmp_path) -
     assert response.json()["samples"] == [
         {
             "offer_id": "offer-1",
-            "interface_error_text": "名称 接口错误",
+            "interface_error_text": EVIDENCE_XSS,
             "page_error_text": None,
             "comparison_result": "page_missing",
             "interface_text_sha256": "safe-hash",
@@ -173,6 +175,8 @@ def test_discovery_get_returns_isolated_safe_detail_and_validates_id(tmp_path) -
     ]
     assert type(response.json()["run"]["id"]) is int
     assert type(response.json()["samples"][0]["contains_title_keyword"]) is bool
+    assert response.json()["samples"][0]["interface_error_text"] == EVIDENCE_XSS
+    assert response.headers["content-type"].startswith("application/json")
     assert "raw_response" not in response.text
     assert "authorization" not in response.text.casefold()
     assert "cookie" not in response.text.casefold()

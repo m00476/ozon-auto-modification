@@ -109,7 +109,7 @@
 
 该组件只用于验证网络契约，不作为正式数据源。它打开候选商品详情，展开“商品中的错误”，读取页面展示的完整错误文字，并返回 item/offer、页面文字和可见错误数量。
 
-它不能修改输入框，不能点击保存、下一步、发送审核或更正。页面错误不存在、商品不匹配、弹窗无法读取或语言变化时，该样本不能计为有效匹配。
+它不能修改输入框，不能点击保存、下一步、发送审核或更正。页面错误不存在、商品不匹配、弹窗无法读取或语言变化时，该样本不能计为有效匹配。商品 URL 必须保持 Seller 同源和精确商品路径；无 query 的 canonical URL 可用，query 只允许一次性的 `__rr=<正整数>` 和/或 `draftId=<小写规范 UUID>`，任何未知、重复、空值、编码混淆、显式端口、userinfo 或 fragment 都失败关闭。
 
 ### `ErrorContractDiscoveryService`
 
@@ -164,7 +164,7 @@
 
 ## 数据流
 
-1. 员工在本地控制台选择 account 1 和 Ozon-839。
+1. 生产进程启动时原子恢复上次异常退出遗留的 `running` 发现：仅将其标记为 `failed/finished` 和固定安全错误 `interrupted_by_restart`，不改动既有终态或样本；随后员工在本地控制台选择 account 1 和 Ozon-839。
 2. 点击“页面错误契约发现（只读）”，确认提示明确写明“不会修改或提交商品”。
 3. 服务取得同一 `BrowserSessionManager` 下的目标浏览器上下文并执行预检。
 4. 在导航前安装 `SellerErrorNetworkObserver` 和 `ReadOnlyDiscoveryGuard`。

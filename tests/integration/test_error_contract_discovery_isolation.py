@@ -417,4 +417,6 @@ def test_operations_document_states_the_discovery_stop_boundary() -> None:
         "精确字段路径",
     ):
         assert retained_field in text
-    assert "GET API 不返回完整错误文本" in text
+    assert "规范化后的 `interface_error_text` 和 `page_error_text`" in text
+    assert "不返回原始响应、请求体、请求头或任何登录秘密" in text
+    assert "`textContent`" in text

@@ -141,6 +141,10 @@ class FakeRepository:
         self.calls.append(("start", target, requested_samples))
         return 41
 
+    def recover_interrupted(self) -> int:
+        self.calls.append(("recover_interrupted",))
+        return 1
+
     def update_progress(self, run_id: int, stage: str, *counts: int) -> None:
         self.calls.append(("progress", run_id, stage, *counts))
 
@@ -174,6 +178,14 @@ class FakeRepository:
                 ),
             }
         }
+
+
+def test_recover_interrupted_delegates_to_repository() -> None:
+    rig = Rig()
+    service = rig.service([])
+
+    assert service.recover_interrupted() == 1
+    assert ("recover_interrupted",) in rig.repository.calls
 
 
 class FakeNetworkObserver:

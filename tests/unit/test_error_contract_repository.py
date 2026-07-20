@@ -422,10 +422,12 @@ def test_complete_persists_missing_response_as_rejected_evidence(repository) -> 
             "sample_order": 1,
             "item_id": "item-1",
             "offer_id": "offer-1",
-            "response_method": "post",
-            "response_path": "/api/items/1001/errors",
-            "response_field_path": "$.items[0].error.message",
-            "interface_text_sha256": hashlib.sha256(b"").hexdigest(),
+                "response_method": "post",
+                "response_path": "/api/items/1001/errors",
+                "response_field_path": "$.items[0].error.message",
+                "interface_error_text": "",
+                "page_error_text": "名称 页面错误",
+                "interface_text_sha256": hashlib.sha256(b"").hexdigest(),
             "page_text_sha256": hashlib.sha256("名称 页面错误".encode()).hexdigest(),
             "comparison_result": "response_missing",
             "contains_title_keyword": False,
@@ -807,3 +809,81 @@ def test_concurrent_progress_updates_never_commit_a_regression(repository) -> No
     run = repo.get(run_id)["run"]
     assert run["observed_response_count"] == 2
     assert run["candidate_count"] == 2
+
+
+def test_recover_interrupted_is_atomic_idempotent_and_releases_account(
+    repository,
+) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    terminal_samples = (_sample(1),)
+    terminal_id = repo.start(ScanTarget(1, 1), 30)
+    _advance_to_finalizing(
+        repo, terminal_id, terminal_samples, observed_response_count=1
+    )
+    repo.complete(
+        terminal_id,
+        terminal_samples,
+        evaluate_contract(terminal_samples, 30),
+        observed_response_count=1,
+        candidate_count=1,
+    )
+    terminal_before = repo.get(terminal_id)
+    interrupted_id = repo.start(ScanTarget(1, 2), 30)
+
+    assert repo.recover_interrupted() == 1
+
+    interrupted = repo.get(interrupted_id)
+    assert interrupted["run"]["state"] == "failed"
+    assert interrupted["run"]["stage"] == "finished"
+    assert interrupted["run"]["completed_at"] == NOW.isoformat()
+    assert interrupted["run"]["error_type"] == "interrupted_by_restart"
+    assert interrupted["run"]["error_message"] == "interrupted_by_restart"
+    assert interrupted["samples"] == []
+    assert repo.get(terminal_id) == terminal_before
+    assert repo.recover_interrupted() == 0
+    assert repo.start(ScanTarget(1, 1), 30) > interrupted_id
+
+
+def test_recover_interrupted_handles_v7_running_row_after_v8_upgrade(
+    repository,
+) -> None:  # type: ignore[no-untyped-def]
+    factory, repo = repository
+    run_id = repo.start(ScanTarget(1, 1), 30)
+    with factory() as connection:
+        connection.execute("ALTER TABLE error_contract_discovery_runs DROP COLUMN stage")
+        connection.execute("PRAGMA user_version=7")
+
+    with factory() as connection:
+        migrate(connection)
+
+    assert repo.recover_interrupted() == 1
+    run = repo.get(run_id)["run"]
+    assert run["state"] == "failed"
+    assert run["stage"] == "finished"
+    assert run["error_type"] == "interrupted_by_restart"
+
+
+def test_get_projects_normalized_evidence_markup_as_plain_data(repository) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    markup = '<img src=x onerror="window.repoInjected=true">'
+    sample = _sample(
+        1,
+        interface_text=f"  名称   {markup}  ",
+        page_text=f"名称 {markup}",
+    )
+    samples = (sample,)
+    run_id = repo.start(ScanTarget(1, 1), 30)
+    _advance_to_finalizing(repo, run_id, samples, observed_response_count=1)
+    repo.complete(
+        run_id,
+        samples,
+        evaluate_contract(samples, 30),
+        observed_response_count=1,
+        candidate_count=1,
+    )
+
+    projected = repo.get(run_id)["samples"][0]
+    assert projected["interface_error_text"] == f"名称 {markup}"
+    assert projected["page_error_text"] == f"名称 {markup}"
+    assert "raw_response" not in projected
+    assert "headers" not in projected

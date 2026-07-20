@@ -372,6 +372,24 @@ class ErrorContractRepository:
                 connection.rollback()
                 raise
 
+    def recover_interrupted(self) -> int:
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                cursor = connection.execute(
+                    """UPDATE error_contract_discovery_runs
+                       SET state='failed', stage='finished', completed_at=?,
+                           error_type='interrupted_by_restart',
+                           error_message='interrupted_by_restart'
+                       WHERE state='running'""",
+                    (self._clock().isoformat(),),
+                )
+                connection.commit()
+                return int(cursor.rowcount)
+            except Exception:
+                connection.rollback()
+                raise
+
     def get(self, run_id: int) -> dict[str, object]:
         with closing(self._connection_factory()) as connection:
             run = connection.execute(

@@ -11,7 +11,7 @@
 - 本机页面语言必须为 `zh-Hans`，Seller 公司 ID 必须与店铺配置一致。
 - 在本地控制台的“Ozon-839 页面错误契约发现”区域点击开始按钮，并确认严格采集 30 个样本。
 
-开始请求只执行目标、会话和登录预检；通过后立即返回 HTTP 202 和本地运行 ID。实际只读发现作为受账号互斥锁保护的后台任务继续执行，控制台约每秒读取一次进度。关闭本地服务时会先取消并等待发现任务安全落库，再关闭浏览器会话。
+开始请求只执行目标、会话和登录预检；通过后立即返回 HTTP 202 和本地运行 ID。实际只读发现作为受账号互斥锁保护的后台任务继续执行，控制台约每秒读取一次进度。生产进程启动时会先把上次异常退出遗留的 `running` 发现标记为 `failed/finished`，错误类型固定为 `interrupted_by_restart`，再启动浏览器服务；关闭本地服务时会先取消并等待本进程的发现任务安全落库，再关闭浏览器会话。
 
 ### 阶段与进度
 
@@ -41,7 +41,7 @@ SQLite schema v8 在 `error_contract_discovery_runs.stage` 保存严格阶段：
 
 #### GET API 安全投影
 
-本地 GET API 返回任务级结果，以及样本的 ID、方法、路径、哈希、比较结果、非秘密错误元数据和时间。GET API 不返回完整错误文本，即不返回 SQLite 中的 `interface_error_text` 或 `page_error_text`，也不返回原始响应或请求内容。
+本地 GET API 返回任务级结果，以及样本的 ID、方法、路径、规范化后的 `interface_error_text` 和 `page_error_text`、哈希、比较结果、非秘密错误元数据和时间，供员工逐条人工复核。它不返回原始响应、请求体、请求头或任何登录秘密。控制台仅通过 `textContent` 显示文字，页面缺失使用“页面未显示对应错误”占位。
 
 禁止保存或返回：Cookie、访问令牌、刷新令牌、Authorization/CSRF 请求头、完整请求头、请求体、原始响应、截图及其他登录秘密。发现流程不得写入 `product_errors`、`repair_tasks`、`translations`、候选审核、提交、通用 `runs` 或 Seller API shadow 表。
 
@@ -50,3 +50,5 @@ SQLite schema v8 在 `error_contract_discovery_runs.stage` 保存严格阶段：
 只读守卫在安装页面路由前，通过 Chromium CDP 临时绕过 Service Worker；无法启用该边界时不会进入页面操作。守卫只允许 Seller 同源的 `GET`、`HEAD`、`OPTIONS`，以及已有真实证据证明为发现链必需的两个精确只读 POST 路径：`/api/v1/products/list-by-filter` 和 `/api/v1/get-item-attribute-model`。路径判断以 Chromium 实际发出的最终规范化 URL 为边界，仍拒绝浏览器保留的百分号编码歧义和双斜杠路径。白名单 POST 使用禁止自动重定向的受控读取；任何 3xx 或读取失败都会阻断，不能继续到重定向目标。其他 Seller 同源 `POST` 以及全部 `PUT`、`PATCH`、`DELETE` 会在网络发送前阻断，并以 `write_request_blocked` 安全结束本次任务。出现此状态后立即停止重试，保留本地发现记录，检查页面或程序为何触发未授权请求；在原因明确并通过本地测试前，不得继续真实页面发现。
 
 本阶段不修改商品标题、不点击“发送进行审核”，也不构成任何真实提交授权。真实 Ozon-839 只读验收必须作为独立任务再次明确批准。
+
+商品详情页只接受规范 Seller origin 和精确商品路径。无 query 的 canonical URL 始终允许；query 仅允许一次性的 `__rr=<正整数>` 和/或 `draftId=<小写规范 UUID>`。未知、重复、空值、百分号编码混淆、显式端口、userinfo 或 fragment 一律失败关闭。
