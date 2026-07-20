@@ -107,14 +107,14 @@ async def test_guard_aborts_descendants_of_exact_write_paths(path: str) -> None:
         "/api/draft_storage/complete-later",
     ],
 )
-async def test_guard_allows_lookalikes_of_exact_write_paths(path: str) -> None:
+async def test_guard_blocks_lookalikes_of_known_write_paths(path: str) -> None:
     page = FakePage()
 
-    async with ReadOnlyDiscoveryGuard().protect(page):
-        route = await page.emit("POST", f"https://seller.ozon.ru{path}")
-
-    assert route.continued is True
-    assert route.aborted_with is None
+    with pytest.raises(WriteRequestBlocked, match=f"write_request_blocked: {path}"):
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            route = await page.emit("POST", f"https://seller.ozon.ru{path}")
+            assert route.aborted_with == "blockedbyclient"
+            assert route.continued is False
 
 
 @pytest.mark.asyncio
@@ -174,14 +174,14 @@ async def test_guard_fails_closed_for_ambiguous_mutating_paths(path: str) -> Non
         "/api/v1/item/update_status",
     ],
 )
-async def test_guard_still_allows_normalized_write_path_lookalikes(path: str) -> None:
+async def test_guard_blocks_normalized_write_path_lookalikes(path: str) -> None:
     page = FakePage()
 
-    async with ReadOnlyDiscoveryGuard().protect(page):
-        route = await page.emit("POST", f"https://seller.ozon.ru{path}")
-
-    assert route.continued is True
-    assert route.aborted_with is None
+    with pytest.raises(WriteRequestBlocked, match=f"write_request_blocked: {path}"):
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            route = await page.emit("POST", f"https://seller.ozon.ru{path}")
+            assert route.aborted_with == "blockedbyclient"
+            assert route.continued is False
 
 
 @pytest.mark.asyncio
@@ -200,6 +200,55 @@ async def test_guard_allows_read_only_seller_post_paths(path: str) -> None:
 
     assert route.continued is True
     assert route.aborted_with is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/api/v1/unknown-read"),
+        ("PUT", "/api/v1/products/list-by-filter"),
+        ("PATCH", "/api/v1/get-item-attribute-model"),
+        ("DELETE", "/api/v1/items/5478628028"),
+    ],
+)
+async def test_guard_blocks_every_non_allowlisted_seller_mutation(
+    method: str, path: str
+) -> None:
+    page = FakePage()
+
+    with pytest.raises(WriteRequestBlocked, match=f"write_request_blocked: {path}"):
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            route = await page.emit(method, f"https://seller.ozon.ru{path}")
+            assert route.aborted_with == "blockedbyclient"
+            assert route.continued is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/products/list-by-filter/preview",
+        "/api/v1/products/list-by-filter-lookalike",
+        "/api/v1/get-item-attribute-model/child",
+        "/api/v1/get-item-attribute-model.preview",
+        "/api/v1/products/%6cist-by-filter",
+        "/api/v1/products/%256cist-by-filter",
+        "/api/v1/products//list-by-filter",
+        "/api/v1/products/./list-by-filter",
+        "/api/v1/other/../products/list-by-filter",
+    ],
+)
+async def test_guard_blocks_allowlist_lookalikes_and_ambiguous_variants(
+    path: str,
+) -> None:
+    page = FakePage()
+
+    with pytest.raises(WriteRequestBlocked):
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            route = await page.emit("POST", f"https://seller.ozon.ru{path}")
+            assert route.aborted_with == "blockedbyclient"
+            assert route.continued is False
 
 
 @pytest.mark.asyncio
@@ -231,10 +280,12 @@ async def test_guard_redacts_query_and_preserves_first_violation() -> None:
     ("method", "url"),
     [
         ("POST", "https://example.test/api/v1/item/update"),
+        ("PUT", "https://example.test/api/v1/item/update"),
+        ("PATCH", "https://example.test/api/v1/item/update"),
+        ("DELETE", "https://example.test/api/v1/items/5478628028"),
         ("GET", "https://seller.ozon.ru/api/v1/item/update"),
         ("HEAD", "https://seller.ozon.ru/api/v1/item/update"),
         ("OPTIONS", "https://seller.ozon.ru/api/v1/item/update"),
-        ("POST", "https://seller.ozon.ru/api/v1/items/update-preview"),
     ],
 )
 async def test_guard_allows_requests_outside_write_boundary(

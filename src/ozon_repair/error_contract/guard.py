@@ -9,19 +9,11 @@ _ROUTE_PATTERN = "**/*"
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _MAX_PERCENT_DECODE_ROUNDS = 2
 _MALFORMED_PERCENT_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
-_EXACT_WRITE_PATHS = frozenset(
+_READ_ONLY_POST_PATHS = frozenset(
     {
-        "/api/v1/item/update",
-        "/api/draft_storage/update",
-        "/api/draft_storage/complete",
+        "/api/v1/products/list-by-filter",
+        "/api/v1/get-item-attribute-model",
     }
-)
-_WRITE_PATH_FAMILIES = re.compile(
-    r"(?:/(?:import|attribute-update)(?:/|$)"
-    r"|/attribute/update(?:/|$)"
-    r"|/items/update(?:/|$)"
-    r"|/products?/update(?:/|$))",
-    re.IGNORECASE,
 )
 
 
@@ -30,7 +22,7 @@ class WriteRequestBlocked(RuntimeError):
 
 
 class ReadOnlyDiscoveryGuard:
-    """Allow Seller reads while blocking controlled product-write families."""
+    """Allow Seller reads and only explicitly proven read-only Seller POSTs."""
 
     @asynccontextmanager
     async def protect(self, page: object) -> AsyncIterator[None]:
@@ -51,7 +43,11 @@ class ReadOnlyDiscoveryGuard:
                         violation = WriteRequestBlocked(
                             "write_request_blocked: ambiguous_path"
                         )
-                    elif self._is_write_path(normalized_path):
+                    elif not self._is_allowed_mutation(
+                        method=method,
+                        raw_path=path,
+                        normalized_path=normalized_path,
+                    ):
                         violation = WriteRequestBlocked(
                             f"write_request_blocked: {normalized_path}"
                         )
@@ -107,15 +103,13 @@ class ReadOnlyDiscoveryGuard:
         )
 
     @staticmethod
-    def _is_write_path(path: str) -> bool:
-        normalized_path = path.casefold()
-        is_exact_path_or_descendant = any(
-            normalized_path == write_path
-            or normalized_path.startswith(f"{write_path}/")
-            for write_path in _EXACT_WRITE_PATHS
-        )
-        return is_exact_path_or_descendant or bool(
-            _WRITE_PATH_FAMILIES.search(normalized_path)
+    def _is_allowed_mutation(
+        *, method: str, raw_path: str, normalized_path: str
+    ) -> bool:
+        return (
+            method == "POST"
+            and raw_path == normalized_path
+            and normalized_path in _READ_ONLY_POST_PATHS
         )
 
     @staticmethod
