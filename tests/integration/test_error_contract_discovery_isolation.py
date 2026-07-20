@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
@@ -317,12 +318,25 @@ def _post(app, web: TestClient):  # type: ignore[no-untyped-def]
     )
 
 
+def _wait_terminal(web: TestClient, run_id: int):  # type: ignore[no-untyped-def]
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        response = web.get(f"/api/error-contract-discoveries/{run_id}")
+        if response.json()["run"]["state"] != "running":
+            return response
+        time.sleep(0.01)
+    raise AssertionError("discovery did not finish")
+
+
 def test_fake_thirty_sample_discovery_changes_only_isolated_tables(tmp_path) -> None:  # type: ignore[no-untyped-def]
     app, factory, page = _build_harness(tmp_path)
     before = _snapshot_business(factory)
 
     with TestClient(app, raise_server_exceptions=False) as web:
-        response = _post(app, web)
+        started = _post(app, web)
+        assert started.status_code == 202
+        assert started.json()["run"]["state"] == "running"
+        response = _wait_terminal(web, started.json()["run"]["id"])
 
     assert response.status_code == 200
     assert response.json()["run"]["state"] == "validated"
@@ -332,10 +346,10 @@ def test_fake_thirty_sample_discovery_changes_only_isolated_tables(tmp_path) -> 
     with closing(factory()) as connection:
         assert tuple(
             connection.execute(
-                "SELECT state, valid_sample_count, matched_count, mismatch_count, "
+                "SELECT state, stage, valid_sample_count, matched_count, mismatch_count, "
                 "missing_count FROM error_contract_discovery_runs"
             ).fetchone()
-        ) == ("validated", 30, 30, 0, 0)
+        ) == ("validated", "finished", 30, 30, 0, 0)
         assert connection.execute(
             "SELECT COUNT(*) FROM error_contract_discovery_samples"
         ).fetchone()[0] == 30
@@ -346,20 +360,23 @@ def test_real_guard_blocks_write_before_send_and_safely_fails_run(tmp_path) -> N
     before = _snapshot_business(factory)
 
     with TestClient(app, raise_server_exceptions=False) as web:
-        response = _post(app, web)
+        started = _post(app, web)
+        assert started.status_code == 202
+        response = _wait_terminal(web, started.json()["run"]["id"])
 
-    assert response.status_code == 502
-    assert response.json() == {"error": "error contract discovery failed"}
+    assert response.status_code == 200
+    assert response.json()["run"]["state"] == "failed"
     assert page.sent == []
     _assert_business_unchanged(before, _snapshot_business(factory))
     with closing(factory()) as connection:
         assert tuple(
             connection.execute(
-                "SELECT state, error_type, error_message "
+                "SELECT state, stage, error_type, error_message "
                 "FROM error_contract_discovery_runs"
             ).fetchone()
         ) == (
             "failed",
+            "finished",
             "write_request_blocked",
             "seller write request was blocked",
         )

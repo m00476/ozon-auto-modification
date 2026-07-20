@@ -120,7 +120,7 @@ def test_migration_adds_submission_tables_and_active_shop_guard(tmp_path) -> Non
     factory = create_connection_factory(tmp_path / "repair.sqlite3")
     with closing(factory()) as connection, connection:
         migrate(connection)
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
         names = {
             row[0]
             for row in connection.execute(
@@ -204,7 +204,7 @@ def test_v4_preserves_history_and_allows_same_batch_retry(tmp_path) -> None:  # 
 
         migrate(connection)
 
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
         assert tuple(
             connection.execute(
                 """SELECT state, stop_requested, completed_at, last_error_type,

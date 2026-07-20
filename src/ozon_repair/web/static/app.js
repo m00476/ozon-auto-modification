@@ -33,6 +33,7 @@ let reviewBatch=null;
 let submissionRun=null;
 let submissionPollTimer=null;
 let errorContractGeneration=0;
+let errorContractPollTimer=null;
 const reviewerStorageKey='ozon-reviewer-name-v1';
 
 async function api(path,method='GET',body){
@@ -119,6 +120,11 @@ function renderSellerApiShadow(detail){
 }
 
 function clearErrorContractDiscovery(message='账号或店铺已切换，请重新开始页面错误契约发现。'){
+  if(errorContractPollTimer!==null){
+    clearTimeout(errorContractPollTimer);
+    errorContractPollTimer=null;
+  }
+  errorContractButton.disabled=false;
   errorContractStatus.textContent=message;
   emptyState(errorContractSummary,'尚无页面错误契约摘要。');
   emptyState(errorContractSamples,'尚无样本比较结果。');
@@ -127,8 +133,16 @@ function clearErrorContractDiscovery(message='账号或店铺已切换，请重�
 function renderErrorContractDiscovery(detail){
   const run=detail?.run||{};
   const samples=Array.isArray(detail?.samples)?detail.samples:[];
+  const stageLabels={
+    listening:'监听',
+    filtering:'筛选',
+    page_comparison:'页面对照',
+    finalizing:'结束',
+    finished:'结束',
+  };
   errorContractStatus.textContent='页面错误契约运行 '
-    +String(run.id??'—')+'：'+String(run.state??'未知');
+    +String(run.id??'—')+'：'+String(stageLabels[run.stage]??'未知阶段')
+    +'（'+String(run.state??'未知')+'）';
   const metrics=document.createElement('dl');
   metrics.className='contract-metrics';
   [
@@ -137,7 +151,7 @@ function renderErrorContractDiscovery(detail){
     ['错误字段路径',run.response_field_path],
     ['观察响应',run.observed_response_count],
     ['候选证据',run.candidate_count],
-    ['有效样本',run.valid_sample_count],
+    ['有效样本',String(run.valid_sample_count??0)+'/30'],
     ['完全匹配',run.matched_count],
     ['不匹配',run.mismatch_count],
     ['页面缺失',run.missing_count],
@@ -168,6 +182,38 @@ function renderErrorContractDiscovery(detail){
     {key:'attribute_id',label:'属性 ID'},
     {key:'error_field',label:'错误字段'},
   ],samples,'comparison_result'));
+}
+
+function errorContractTargetIsCurrent(generation,accountId,shopId){
+  return errorContractGeneration===generation
+    &&Number(accountSelect.value)===accountId
+    &&Number(shopSelect.value)===shopId;
+}
+
+function errorContractIsTerminal(detail){
+  return ['validated','rejected','insufficient_samples','failed']
+    .includes(String(detail?.run?.state??''));
+}
+
+async function pollErrorContract(runId,generation,accountId,shopId){
+  if(!errorContractTargetIsCurrent(generation,accountId,shopId))return;
+  errorContractPollTimer=null;
+  try{
+    const detail=await api('/api/error-contract-discoveries/'+encodeURIComponent(runId));
+    if(!errorContractTargetIsCurrent(generation,accountId,shopId))return;
+    renderErrorContractDiscovery(detail);
+    if(errorContractIsTerminal(detail)){
+      errorContractButton.disabled=false;
+      return;
+    }
+    errorContractPollTimer=setTimeout(
+      ()=>pollErrorContract(runId,generation,accountId,shopId),1000
+    );
+  }catch{
+    if(errorContractTargetIsCurrent(generation,accountId,shopId)){
+      clearErrorContractDiscovery('页面错误契约进度读取失败；已停止本地轮询。');
+    }
+  }
 }
 
 function clearCandidatePreview(message='候选预览已清除，请重新生成。'){
@@ -502,7 +548,7 @@ errorContractButton.onclick=async()=>{
   const {accountId,shopId}=target;
   const generation=++errorContractGeneration;
   errorContractButton.disabled=true;
-  errorContractStatus.textContent='正在发现页面错误契约；只读、不修改、不提交…';
+  errorContractStatus.textContent='正在预检；只读、不修改、不提交…';
   emptyState(errorContractSummary,'正在等待契约摘要。');
   emptyState(errorContractSamples,'正在等待 30 个样本的比较结果。');
   try{
@@ -513,17 +559,22 @@ errorContractButton.onclick=async()=>{
       confirmed:true,
     });
     if(
-      errorContractGeneration!==generation
-      ||Number(accountSelect.value)!==accountId
-      ||Number(shopSelect.value)!==shopId
+      !errorContractTargetIsCurrent(generation,accountId,shopId)
     )return;
     renderErrorContractDiscovery(detail);
+    if(errorContractIsTerminal(detail)){
+      errorContractButton.disabled=false;
+      return;
+    }
+    const runId=Number(detail?.run?.id);
+    if(!Number.isInteger(runId)||runId<=0)throw new Error('invalid discovery run');
+    errorContractPollTimer=setTimeout(
+      ()=>pollErrorContract(runId,generation,accountId,shopId),1000
+    );
   }catch{
     if(errorContractGeneration===generation){
       clearErrorContractDiscovery('页面错误契约发现失败；未修改或提交 Ozon。');
     }
-  }finally{
-    errorContractButton.disabled=false;
   }
 };
 

@@ -470,3 +470,28 @@ def migrate(connection: sqlite3.Connection) -> None:
         except Exception:
             connection.rollback()
             raise
+        version = 7
+    if version < 8:
+        try:
+            connection.execute("BEGIN")
+            invalid_state = connection.execute(
+                "SELECT state FROM error_contract_discovery_runs "
+                "WHERE state NOT IN ('running', 'validated', 'rejected', "
+                "'insufficient_samples', 'failed') LIMIT 1"
+            ).fetchone()
+            if invalid_state is not None:
+                raise sqlite3.IntegrityError("invalid v7 discovery state")
+            connection.execute(
+                "ALTER TABLE error_contract_discovery_runs ADD COLUMN stage TEXT "
+                "NOT NULL DEFAULT 'listening' CHECK(stage IN ("
+                "'listening', 'filtering', 'page_comparison', 'finalizing', 'finished'))"
+            )
+            connection.execute(
+                "UPDATE error_contract_discovery_runs SET stage='finished' "
+                "WHERE state<>'running'"
+            )
+            connection.execute("PRAGMA user_version=8")
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise

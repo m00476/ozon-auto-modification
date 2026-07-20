@@ -135,6 +135,7 @@
 
 - `id`、`account_id`、`shop_id`；
 - `state`: `running`、`validated`、`rejected`、`insufficient_samples`、`failed`；
+- `stage`: schema v8 严格限定为 `listening`、`filtering`、`page_comparison`、`finalizing`、`finished`；预检发生在创建运行前，仅由界面本地显示；
 - `requested_samples`，首版固定为 30；
 - `observed_response_count`、`candidate_count`、`valid_sample_count`；
 - `matched_count`、`mismatch_count`、`missing_count`；
@@ -173,6 +174,8 @@
 8. 规范化后比较接口文字与页面文字，保存独立证据行。
 9. 收集 30 个有效样本或遍历 839 当前可用候选后停止。
 10. 服务计算契约指纹并根据验收规则关闭运行。
+
+开始接口在目标、会话、登录以及只读 guard/observer 安装成功并创建本地运行后立即返回 HTTP 202。后台任务在同一个账号操作租约内继续运行，阶段和计数原子持久化；控制台约每秒 GET 运行详情。阶段和计数不得回退，所有成功、拒绝、样本不足、失败或取消终态均写为 `stage=finished`。应用退出时先取消并等待后台发现任务，再关闭共享浏览器会话。
 
 ## 抽样与契约验收
 

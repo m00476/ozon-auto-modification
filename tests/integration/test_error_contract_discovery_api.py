@@ -23,14 +23,15 @@ class DiscoverySpy:
     error: Exception | None = None
     calls: list[ScanTarget] = field(default_factory=list)
 
-    async def discover(self, target: ScanTarget) -> dict[str, object]:
+    async def start(self, target: ScanTarget) -> dict[str, object]:
         self.calls.append(target)
         if self.error is not None:
             raise self.error
         return {
             "run": {
                 "id": 7,
-                "state": "validated",
+                "state": "running",
+                "stage": "listening",
                 "accepted": True,
                 "completed_at": None,
             },
@@ -117,7 +118,7 @@ def test_discovery_post_requires_csrf_and_exact_fixed_confirmation(tmp_path) -> 
         "/api/error-contract-discoveries",
         headers={"X-CSRF-Token": app.state.csrf_token},
         json=_payload(extra="ignored"),
-    ).status_code == 200
+    ).status_code == 202
     assert spy.calls == [ScanTarget(1, 1)]
 
 
@@ -131,10 +132,11 @@ def test_discovery_post_calls_injected_service_once_with_fixed_target(tmp_path) 
         json=_payload(),
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 202
     assert response.json()["run"] == {
         "id": 7,
-        "state": "validated",
+        "state": "running",
+        "stage": "listening",
         "accepted": True,
         "completed_at": None,
     }

@@ -17,6 +17,7 @@ def _detail() -> dict[str, object]:
         "run": {
             "id": 17,
             "state": "validated",
+            "stage": "finished",
             "requested_samples": 30,
             "observed_response_count": 31,
             "candidate_count": 30,
@@ -83,7 +84,25 @@ def _serve(route: Route, requests: list[dict[str, Any]]) -> None:
             content_type="application/json",
             body=json.dumps([{"id": 1, "display_name": "Ozon-839"}]),
         )
-    elif path == "/api/error-contract-discoveries":
+    elif path == "/api/error-contract-discoveries" and request.method == "POST":
+        route.fulfill(
+            status=202,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "run": {
+                        "id": 17,
+                        "state": "running",
+                        "stage": "listening",
+                        "observed_response_count": 0,
+                        "candidate_count": 0,
+                        "valid_sample_count": 0,
+                    },
+                    "samples": [],
+                }
+            ),
+        )
+    elif path == "/api/error-contract-discoveries/17":
         route.fulfill(
             status=200,
             content_type="application/json",
@@ -239,7 +258,7 @@ def test_discovery_disables_only_its_button_and_clears_on_target_change() -> Non
 
         page.select_option("#scan-shop", "")
         expect(page.locator("#error-contract-status")).to_contain_text("已切换")
-        expect(discovery).to_be_disabled()
+        expect(discovery).to_be_enabled()
 
         pending_discoveries[0].fulfill(
             status=200,
@@ -254,4 +273,153 @@ def test_discovery_disables_only_its_button_and_clears_on_target_change() -> Non
         expect(page.locator("#error-contract-samples")).to_contain_text("尚无")
         expect(page.locator("#error-contract-samples")).not_to_contain_text(MALICIOUS)
         assert page_errors == []
+        browser.close()
+
+
+def test_discovery_polls_progress_until_terminal_without_blocking_post() -> None:
+    requests: list[dict[str, Any]] = []
+    poll_count = 0
+
+    def handle(route: Route) -> None:
+        nonlocal poll_count
+        path = urlparse(route.request.url).path
+        if path == "/api/error-contract-discoveries" and route.request.method == "POST":
+            requests.append({"method": "POST", "path": path})
+            route.fulfill(
+                status=202,
+                content_type="application/json",
+                body=json.dumps({
+                    "run": {"id": 17, "state": "running", "stage": "listening",
+                            "observed_response_count": 1, "candidate_count": 0,
+                            "valid_sample_count": 0},
+                    "samples": [],
+                }),
+            )
+            return
+        if path == "/api/error-contract-discoveries/17":
+            poll_count += 1
+            if poll_count == 1:
+                run = {"id": 17, "state": "running", "stage": "filtering",
+                       "observed_response_count": 3, "candidate_count": 8,
+                       "valid_sample_count": 0}
+            elif poll_count == 2:
+                run = {"id": 17, "state": "running", "stage": "page_comparison",
+                       "observed_response_count": 5, "candidate_count": 30,
+                       "valid_sample_count": 12, "matched_count": 12,
+                       "mismatch_count": 0, "missing_count": 0}
+            else:
+                terminal = _detail()
+                route.fulfill(status=200, content_type="application/json",
+                              body=json.dumps(terminal, ensure_ascii=False))
+                return
+            route.fulfill(status=200, content_type="application/json",
+                          body=json.dumps({"run": run, "samples": []}))
+            return
+        _serve(route, requests)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.route("**/*", handle)
+        page.on("dialog", lambda dialog: dialog.accept())
+        page.goto("http://local.test/")
+        page.select_option("#scan-account", "1")
+        expect(page.locator("#scan-shop option")).to_have_count(2)
+        page.select_option("#scan-shop", "1")
+        button = page.locator('[data-error-contract-discovery="start"]')
+        button.click()
+
+        expect(page.locator("#error-contract-status")).to_contain_text("监听")
+        expect(button).to_be_disabled()
+        expect(page.locator("#error-contract-status")).to_contain_text("筛选", timeout=2500)
+        expect(page.locator("#error-contract-status")).to_contain_text("页面对照", timeout=2500)
+        expect(page.locator("#error-contract-summary")).to_contain_text("12/30")
+        expect(page.locator("#error-contract-status")).to_contain_text("validated", timeout=2500)
+        expect(button).to_be_enabled()
+        browser.close()
+
+    assert poll_count == 3
+
+
+def test_target_change_invalidates_an_inflight_old_poll_response() -> None:
+    pending_gets: list[Route] = []
+    requests: list[dict[str, Any]] = []
+
+    def handle(route: Route) -> None:
+        path = urlparse(route.request.url).path
+        if path == "/api/error-contract-discoveries" and route.request.method == "POST":
+            route.fulfill(status=202, content_type="application/json", body=json.dumps({
+                "run": {"id": 17, "state": "running", "stage": "listening",
+                        "observed_response_count": 0, "candidate_count": 0,
+                        "valid_sample_count": 0}, "samples": []}))
+            return
+        if path == "/api/error-contract-discoveries/17":
+            pending_gets.append(route)
+            return
+        _serve(route, requests)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.route("**/*", handle)
+        page.on("dialog", lambda dialog: dialog.accept())
+        page.goto("http://local.test/")
+        page.select_option("#scan-account", "1")
+        expect(page.locator("#scan-shop option")).to_have_count(2)
+        page.select_option("#scan-shop", "1")
+        button = page.locator('[data-error-contract-discovery="start"]')
+        button.click()
+        expect(page.locator("#error-contract-status")).to_contain_text("监听")
+        for _ in range(30):
+            if pending_gets:
+                break
+            page.wait_for_timeout(50)
+        assert len(pending_gets) == 1
+
+        page.select_option("#scan-shop", "")
+        expect(page.locator("#error-contract-status")).to_contain_text("已切换")
+        expect(button).to_be_enabled()
+        pending_gets[0].fulfill(status=200, content_type="application/json",
+                                body=json.dumps(_detail(), ensure_ascii=False))
+        page.wait_for_timeout(100)
+        expect(page.locator("#error-contract-status")).to_contain_text("已切换")
+        expect(page.locator("#error-contract-summary")).not_to_contain_text(
+            "/api/products/list"
+        )
+        browser.close()
+
+
+def test_poll_network_error_stops_safely_and_restores_button() -> None:
+    requests: list[dict[str, Any]] = []
+
+    def handle(route: Route) -> None:
+        path = urlparse(route.request.url).path
+        if path == "/api/error-contract-discoveries" and route.request.method == "POST":
+            route.fulfill(status=202, content_type="application/json", body=json.dumps({
+                "run": {"id": 17, "state": "running", "stage": "listening",
+                        "observed_response_count": 0, "candidate_count": 0,
+                        "valid_sample_count": 0}, "samples": []}))
+            return
+        if path == "/api/error-contract-discoveries/17":
+            route.fulfill(status=503, content_type="application/json",
+                          body=json.dumps({"error": "temporary"}))
+            return
+        _serve(route, requests)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.route("**/*", handle)
+        page.on("dialog", lambda dialog: dialog.accept())
+        page.goto("http://local.test/")
+        page.select_option("#scan-account", "1")
+        expect(page.locator("#scan-shop option")).to_have_count(2)
+        page.select_option("#scan-shop", "1")
+        button = page.locator('[data-error-contract-discovery="start"]')
+        button.click()
+
+        expect(page.locator("#error-contract-status")).to_contain_text(
+            "进度读取失败", timeout=2500
+        )
+        expect(button).to_be_enabled()
         browser.close()

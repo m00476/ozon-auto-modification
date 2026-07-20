@@ -1,5 +1,6 @@
 import hashlib
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -104,6 +105,7 @@ def test_start_complete_and_get_persist_only_normalized_isolated_evidence(reposi
         "account_id": 1,
         "shop_id": 1,
         "state": "validated",
+        "stage": "finished",
         "requested_samples": 30,
         "observed_response_count": 31,
         "candidate_count": 30,
@@ -493,3 +495,112 @@ def test_sample_rows_cascade_and_get_missing_raises_key_error(repository) -> Non
     with pytest.raises(KeyError) as caught:
         repo.get(run_id)
     assert caught.value.args == (run_id,)
+
+
+def test_progress_is_atomic_monotonic_and_visible(repository) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    run_id = repo.start(ScanTarget(1, 1), 30)
+    repo.update_progress(run_id, "filtering", 2, 4, 0, 0, 0, 0)
+    repo.update_progress(run_id, "page_comparison", 3, 30, 2, 1, 1, 0)
+
+    run = repo.get(run_id)["run"]
+    assert run["stage"] == "page_comparison"
+    assert run["observed_response_count"] == 3
+    assert run["candidate_count"] == 30
+    assert run["valid_sample_count"] == 2
+    assert run["matched_count"] == 1
+    assert run["mismatch_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("stage", "counts"),
+    [
+        ("unknown", (0, 0, 0, 0, 0, 0)),
+        ("finished", (0, 0, 0, 0, 0, 0)),
+        ("filtering", (-1, 0, 0, 0, 0, 0)),
+        ("filtering", (0, 0, 1, 1, 0, 0)),
+        ("page_comparison", (1, 1, 2, 2, 0, 0)),
+        ("page_comparison", (1, 1, 1, 1, 1, 0)),
+    ],
+)
+def test_progress_rejects_invalid_stage_or_count_relationships(
+    repository, stage: str, counts: tuple[int, int, int, int, int, int]
+) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    run_id = repo.start(ScanTarget(1, 1), 30)
+
+    with pytest.raises(ErrorContractConflict):
+        repo.update_progress(run_id, stage, *counts)
+
+    assert repo.get(run_id)["run"]["stage"] == "listening"
+
+
+def test_progress_rejects_regression_and_terminal_update(repository) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    run_id = repo.start(ScanTarget(1, 1), 30)
+    repo.update_progress(run_id, "filtering", 2, 5, 0, 0, 0, 0)
+
+    with pytest.raises(ErrorContractConflict):
+        repo.update_progress(run_id, "listening", 2, 5, 0, 0, 0, 0)
+    with pytest.raises(ErrorContractConflict):
+        repo.update_progress(run_id, "filtering", 1, 5, 0, 0, 0, 0)
+
+    repo.fail(run_id, "Safe", "safe")
+    assert repo.get(run_id)["run"]["stage"] == "finished"
+    with pytest.raises(ErrorContractConflict):
+        repo.update_progress(run_id, "finalizing", 2, 5, 0, 0, 0, 0)
+
+
+def test_progress_rollback_preserves_previous_row(repository) -> None:  # type: ignore[no-untyped-def]
+    factory, repo = repository
+    run_id = repo.start(ScanTarget(1, 1), 30)
+    repo.update_progress(run_id, "filtering", 1, 2, 0, 0, 0, 0)
+    before = repo.get(run_id)["run"]
+    with factory() as connection:
+        connection.execute(
+            "CREATE TRIGGER reject_discovery_progress BEFORE UPDATE ON "
+            "error_contract_discovery_runs BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="blocked"):
+        repo.update_progress(run_id, "page_comparison", 2, 3, 1, 1, 0, 0)
+
+    assert repo.get(run_id)["run"] == before
+
+
+def test_complete_cannot_regress_persisted_progress(repository) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    run_id = repo.start(ScanTarget(1, 1), 30)
+    repo.update_progress(run_id, "page_comparison", 2, 3, 1, 1, 0, 0)
+    samples = (_sample(1),)
+
+    with pytest.raises(ErrorContractConflict, match="cannot regress"):
+        repo.complete(
+            run_id,
+            samples,
+            evaluate_contract(samples, 30),
+            observed_response_count=1,
+            candidate_count=1,
+        )
+
+    assert repo.get(run_id)["run"]["stage"] == "page_comparison"
+
+
+def test_concurrent_progress_updates_never_commit_a_regression(repository) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    run_id = repo.start(ScanTarget(1, 1), 30)
+
+    def update(count: int) -> str:
+        try:
+            repo.update_progress(run_id, "filtering", count, count, 0, 0, 0, 0)
+        except ErrorContractConflict:
+            return "rejected"
+        return "committed"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = tuple(executor.map(update, (1, 2)))
+
+    assert "committed" in outcomes
+    run = repo.get(run_id)["run"]
+    assert run["observed_response_count"] == 2
+    assert run["candidate_count"] == 2

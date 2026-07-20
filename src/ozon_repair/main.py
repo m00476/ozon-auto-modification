@@ -361,6 +361,11 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
                     *(task for _, task in tasks_to_wait), return_exceptions=True
                 )
             scheduler.shutdown()
+            discovery_close = getattr(
+                dependencies.error_contract_discovery, "close", None
+            )
+            if callable(discovery_close):
+                await discovery_close()
             if sessions is not None:
                 await sessions.close_all()
             if playwright is not None:
@@ -490,9 +495,9 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     async def seller_api_shadow_detail(run_id: int = ApiPath(ge=1)):
         return dependencies.seller_api_shadow.get(run_id)  # type: ignore[union-attr]
 
-    @app.post("/api/error-contract-discoveries")
+    @app.post("/api/error-contract-discoveries", status_code=202)
     async def discover_error_contract(payload: ErrorContractDiscoveryRequest):
-        result = await dependencies.error_contract_discovery.discover(  # type: ignore[union-attr]
+        result = await dependencies.error_contract_discovery.start(  # type: ignore[union-attr]
             ScanTarget(1, 1)
         )
         return result

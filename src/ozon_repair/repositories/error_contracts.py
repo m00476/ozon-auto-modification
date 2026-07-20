@@ -25,6 +25,12 @@ class ErrorContractConflict(RuntimeError):
 
 
 class ErrorContractRepository:
+    _PROGRESS_STAGE_ORDER = {
+        "listening": 0,
+        "filtering": 1,
+        "page_comparison": 2,
+        "finalizing": 3,
+    }
     def __init__(
         self,
         connection_factory: Callable[[], sqlite3.Connection],
@@ -56,8 +62,8 @@ class ErrorContractRepository:
                 try:
                     cursor = connection.execute(
                         """INSERT INTO error_contract_discovery_runs
-                           (account_id, shop_id, state, requested_samples, started_at)
-                           VALUES (?, ?, 'running', ?, ?)""",
+                           (account_id, shop_id, state, stage, requested_samples, started_at)
+                           VALUES (?, ?, 'running', 'listening', ?, ?)""",
                         (
                             target.account_id,
                             target.shop_id,
@@ -75,6 +81,78 @@ class ErrorContractRepository:
                 connection.rollback()
                 raise
 
+    def update_progress(
+        self,
+        run_id: int,
+        stage: str,
+        observed_response_count: int,
+        candidate_count: int,
+        valid_sample_count: int,
+        matched_count: int,
+        mismatch_count: int,
+        missing_count: int,
+    ) -> None:
+        counts = (
+            observed_response_count,
+            candidate_count,
+            valid_sample_count,
+            matched_count,
+            mismatch_count,
+            missing_count,
+        )
+        if stage not in self._PROGRESS_STAGE_ORDER:
+            raise ErrorContractConflict("Error contract progress stage is invalid")
+        if any(isinstance(value, bool) or not isinstance(value, int) for value in counts):
+            raise ErrorContractConflict("Error contract progress counts are invalid")
+        if (
+            any(value < 0 for value in counts)
+            or valid_sample_count > 30
+            or valid_sample_count > candidate_count
+            or matched_count + mismatch_count != valid_sample_count
+            or valid_sample_count + missing_count > candidate_count
+            or (candidate_count > 0 and observed_response_count == 0)
+            or (
+                stage in {"listening", "filtering"}
+                and valid_sample_count != 0
+            )
+        ):
+            raise ErrorContractConflict("Error contract progress counts are invalid")
+
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                current = connection.execute(
+                    """SELECT state, stage, observed_response_count, candidate_count,
+                              valid_sample_count, matched_count, mismatch_count,
+                              missing_count
+                       FROM error_contract_discovery_runs WHERE id=?""",
+                    (run_id,),
+                ).fetchone()
+                if current is None or current[0] != "running":
+                    raise ErrorContractConflict("Error contract run is not running")
+                current_stage = str(current[1])
+                if (
+                    current_stage not in self._PROGRESS_STAGE_ORDER
+                    or self._PROGRESS_STAGE_ORDER[stage]
+                    < self._PROGRESS_STAGE_ORDER[current_stage]
+                    or any(new < int(old) for new, old in zip(counts, current[2:], strict=True))
+                ):
+                    raise ErrorContractConflict("Error contract progress cannot regress")
+                cursor = connection.execute(
+                    """UPDATE error_contract_discovery_runs
+                       SET stage=?, observed_response_count=?, candidate_count=?,
+                           valid_sample_count=?, matched_count=?, mismatch_count=?,
+                           missing_count=?
+                       WHERE id=? AND state='running'""",
+                    (stage, *counts, run_id),
+                )
+                if cursor.rowcount != 1:
+                    raise ErrorContractConflict("Error contract run is not running")
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
     def complete(
         self,
         run_id: int,
@@ -88,7 +166,9 @@ class ErrorContractRepository:
             try:
                 connection.execute("BEGIN IMMEDIATE")
                 run = connection.execute(
-                    """SELECT state, requested_samples
+                    """SELECT state, requested_samples, observed_response_count,
+                              candidate_count, valid_sample_count, matched_count,
+                              mismatch_count, missing_count
                        FROM error_contract_discovery_runs WHERE id=?""",
                     (run_id,),
                 ).fetchone()
@@ -108,6 +188,21 @@ class ErrorContractRepository:
                     raise ErrorContractConflict("Error contract sample order is invalid")
 
                 recomputed = evaluate_contract(samples, int(run[1]))
+                final_counts = (
+                    observed_response_count,
+                    candidate_count,
+                    recomputed.valid_sample_count,
+                    recomputed.matched_count,
+                    recomputed.mismatch_count,
+                    recomputed.missing_count,
+                )
+                if any(
+                    new < int(old)
+                    for new, old in zip(final_counts, run[2:], strict=True)
+                ):
+                    raise ErrorContractConflict(
+                        "Error contract completion cannot regress progress"
+                    )
                 if evaluation != recomputed:
                     raise ErrorContractConflict(
                         "Error contract evaluation does not match evidence"
@@ -173,7 +268,7 @@ class ErrorContractRepository:
 
                 cursor = connection.execute(
                     """UPDATE error_contract_discovery_runs
-                       SET state=?, observed_response_count=?, candidate_count=?,
+                       SET state=?, stage='finished', observed_response_count=?, candidate_count=?,
                            valid_sample_count=?, matched_count=?, mismatch_count=?,
                            missing_count=?, contract_method=?, contract_path=?,
                            response_field_path=?, contract_fingerprint_sha256=?,
@@ -211,7 +306,8 @@ class ErrorContractRepository:
                 connection.execute("BEGIN IMMEDIATE")
                 cursor = connection.execute(
                     """UPDATE error_contract_discovery_runs
-                       SET state='failed', completed_at=?, error_type=?, error_message=?
+                       SET state='failed', stage='finished', completed_at=?,
+                           error_type=?, error_message=?
                        WHERE id=? AND state='running'""",
                     (
                         self._clock().isoformat(),
@@ -230,7 +326,7 @@ class ErrorContractRepository:
     def get(self, run_id: int) -> dict[str, object]:
         with closing(self._connection_factory()) as connection:
             run = connection.execute(
-                """SELECT id, account_id, shop_id, state, requested_samples,
+                """SELECT id, account_id, shop_id, state, stage, requested_samples,
                           observed_response_count, candidate_count, valid_sample_count,
                           matched_count, mismatch_count, missing_count, contract_method,
                           contract_path, response_field_path,

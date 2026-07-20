@@ -49,6 +49,10 @@ def test_production_lifespan_wires_and_closes_native_chrome_sessions(
             self.sessions = kwargs.get("sessions")
             self.coordinator = kwargs.get("coordinator")
 
+        async def close(self) -> None:
+            assert created["sessions"].closed is False
+            created["discovery_closed"] = True
+
     monkeypatch.setattr(main_module, "async_playwright", FakePlaywrightStarter)
     monkeypatch.setattr(main_module, "NativeChromeLauncher", FakeLauncher)
     monkeypatch.setattr(main_module, "BrowserSessionManager", FakeSessions)
@@ -75,6 +79,7 @@ def test_production_lifespan_wires_and_closes_native_chrome_sessions(
         "launcher": created["launcher"],
     }
     assert created["sessions"].closed is True
+    assert created["discovery_closed"] is True
     assert created["sessions"].close_calls == 1
     assert created["dependencies"].login.sessions is created["sessions"]
     assert created["dependencies"].control.sessions is created["sessions"]

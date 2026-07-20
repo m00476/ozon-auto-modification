@@ -135,10 +135,14 @@ class FakeRepository:
     def __init__(self) -> None:
         self.calls: list[tuple[object, ...]] = []
         self.fail_error: Exception | None = None
+        self.get_error: Exception | None = None
 
     def start(self, target: ScanTarget, requested_samples: int) -> int:
         self.calls.append(("start", target, requested_samples))
         return 41
+
+    def update_progress(self, run_id: int, stage: str, *counts: int) -> None:
+        self.calls.append(("progress", run_id, stage, *counts))
 
     def complete(self, run_id: int, samples, evaluation, **counts):  # type: ignore[no-untyped-def]
         self.calls.append(("complete", run_id, tuple(samples), evaluation, counts))
@@ -150,8 +154,26 @@ class FakeRepository:
 
     def get(self, run_id: int) -> dict[str, object]:
         self.calls.append(("get", run_id))
+        if self.get_error is not None:
+            raise self.get_error
         complete = next((call for call in self.calls if call[0] == "complete"), None)
-        return {"run": {"id": run_id, "state": complete[3].state if complete else "failed"}}
+        failed = next((call for call in self.calls if call[0] == "fail"), None)
+        progress = next(
+            (call for call in reversed(self.calls) if call[0] == "progress"), None
+        )
+        return {
+            "run": {
+                "id": run_id,
+                "state": complete[3].state if complete else "failed" if failed else "running",
+                "stage": (
+                    "finished"
+                    if complete or failed
+                    else progress[2]
+                    if progress
+                    else "listening"
+                ),
+            }
+        }
 
 
 class FakeNetworkObserver:
@@ -1035,3 +1057,107 @@ def test_production_service_has_no_forbidden_business_chain_imports() -> None:
     )
     forbidden = ("candidates", "reviews", "submissions", "seller_api", "ProductScanner")
     assert not any(name in imports for name in forbidden)
+
+
+@pytest.mark.asyncio
+async def test_start_returns_running_detail_before_background_finishes_and_holds_lease() -> None:
+    rig = Rig()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_read = rig.reader.read
+
+    async def blocking_read(page, value):  # type: ignore[no-untyped-def]
+        entered.set()
+        await release.wait()
+        return await original_read(page, value)
+
+    rig.reader.read = blocking_read  # type: ignore[method-assign]
+    service = rig.service([candidate(number) for number in range(1, 31)])
+
+    detail = await service.start(ScanTarget(1, 1))
+    assert detail["run"] == {"id": 41, "state": "running", "stage": "listening"}
+    await entered.wait()
+    with pytest.raises(RuntimeError, match="account browser operation is already active"):
+        service.coordinator.acquire(1)
+
+    release.set()
+    for _ in range(100):
+        if any(call[0] == "complete" for call in rig.repository.calls):
+            break
+        await asyncio.sleep(0)
+    assert service.get(41)["run"]["state"] == "validated"
+    async with service.coordinator.hold(1):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_discover_awaits_registered_task_and_persists_progress_stages() -> None:
+    rig = Rig()
+    service = rig.service([candidate(number) for number in range(1, 31)])
+
+    result = await service.discover(ScanTarget(1, 1))
+
+    assert result["run"]["state"] == "validated"
+    stages = [call[2] for call in rig.repository.calls if call[0] == "progress"]
+    assert stages[0] == "listening"
+    assert "filtering" in stages
+    assert stages.count("page_comparison") == 30
+    assert stages[-1] == "finalizing"
+
+
+@pytest.mark.asyncio
+async def test_cancel_active_terminalizes_and_releases_background_task() -> None:
+    rig = Rig()
+    entered = asyncio.Event()
+
+    async def blocked_read(page, value):  # type: ignore[no-untyped-def]
+        entered.set()
+        await asyncio.Event().wait()
+
+    rig.reader.read = blocked_read  # type: ignore[method-assign]
+    service = rig.service([candidate(number) for number in range(1, 31)])
+    await service.start(ScanTarget(1, 1))
+    await entered.wait()
+
+    await service.cancel_active()
+
+    assert any(call[:3] == ("fail", 41, "CancelledError") for call in rig.repository.calls)
+    async with service.coordinator.hold(1):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_account_lease_remains_held_through_terminal_persistence() -> None:
+    rig = Rig()
+    service = rig.service([candidate(number) for number in range(1, 31)])
+    original_complete = rig.repository.complete
+    lease_was_held = False
+
+    def checked_complete(*args, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal lease_was_held
+        with pytest.raises(RuntimeError, match="account browser operation is already active"):
+            service.coordinator.acquire(1)
+        lease_was_held = True
+        return original_complete(*args, **kwargs)
+
+    rig.repository.complete = checked_complete  # type: ignore[method-assign]
+
+    await service.discover(ScanTarget(1, 1))
+
+    assert lease_was_held is True
+    async with service.coordinator.hold(1):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_start_detail_failure_cancels_registered_task_and_releases_lease() -> None:
+    rig = Rig()
+    rig.repository.get_error = RuntimeError("detail unavailable")
+    service = rig.service([candidate(number) for number in range(1, 31)])
+
+    with pytest.raises(RuntimeError, match="detail unavailable"):
+        await service.start(ScanTarget(1, 1))
+
+    assert any(call[:3] == ("fail", 41, "CancelledError") for call in rig.repository.calls)
+    async with service.coordinator.hold(1):
+        pass

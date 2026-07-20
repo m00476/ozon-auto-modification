@@ -25,7 +25,10 @@ from ozon_repair.error_contract.models import (
 )
 from ozon_repair.error_contract.observer import SellerErrorNetworkObserver
 from ozon_repair.error_contract.page_reader import SellerPageEvidenceReader
-from ozon_repair.orchestration.account_operations import AccountOperationCoordinator
+from ozon_repair.orchestration.account_operations import (
+    AccountOperationCoordinator,
+    AccountOperationLease,
+)
 from ozon_repair.security.redaction import redact as redact_value
 
 
@@ -57,6 +60,10 @@ class ErrorContractRepositoryLike(Protocol):
     ) -> None: ...
 
     def fail(self, run_id: int, error_type: str, error_message: str) -> None: ...
+
+    def update_progress(
+        self, run_id: int, stage: str, *counts: int
+    ) -> None: ...
 
     def get(self, run_id: int) -> dict[str, object]: ...
 
@@ -219,12 +226,63 @@ class ErrorContractDiscoveryService:
         self.response_wait_attempts = response_wait_attempts
         self.response_wait_interval_seconds = float(response_wait_interval_seconds)
         self.coordinator = coordinator or AccountOperationCoordinator()
+        self._tasks: dict[int, asyncio.Task[None]] = {}
 
     async def discover(self, target: ScanTarget) -> dict[str, object]:
-        async with self.coordinator.hold(target.account_id):
-            return await self._discover_locked(target)
+        _, task, run_id = await self._start_internal(target, include_detail=False)
+        await task
+        return self.repository.get(run_id)
 
-    async def _discover_locked(self, target: ScanTarget) -> dict[str, object]:
+    async def start(self, target: ScanTarget) -> dict[str, object]:
+        detail, _, _ = await self._start_internal(target, include_detail=True)
+        assert detail is not None
+        return detail
+
+    async def _start_internal(
+        self, target: ScanTarget, *, include_detail: bool
+    ) -> tuple[dict[str, object] | None, asyncio.Task[None], int]:
+        lease = self.coordinator.acquire(target.account_id)
+        try:
+            _, shop, page = await self._browser_preflight(target)
+        except BaseException:
+            lease.release()
+            raise
+
+        loop = asyncio.get_running_loop()
+        started: asyncio.Future[int] = loop.create_future()
+        registered = asyncio.Event()
+        task = asyncio.create_task(
+            self._run_background(
+                target=target,
+                shop=shop,
+                page=page,
+                lease=lease,
+                started=started,
+                registered=registered,
+            )
+        )
+        try:
+            run_id = await started
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        self._tasks[run_id] = task
+        task.add_done_callback(
+            lambda completed, value=run_id: self._consume_task(value, completed)
+        )
+        registered.set()
+        try:
+            detail = self.repository.get(run_id) if include_detail else None
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        return detail, task, run_id
+
+    async def _browser_preflight(
+        self, target: ScanTarget
+    ) -> tuple[Account, Shop, object]:
         account, shop = self._preflight_target(target)
         if self.sessions is None:
             raise ErrorContractDiscoveryRejected(
@@ -245,6 +303,38 @@ class ErrorContractDiscoveryService:
                 "Ozon login requires employee verification"
             )
 
+        return account, shop, page
+
+    async def _run_background(
+        self,
+        *,
+        target: ScanTarget,
+        shop: Shop,
+        page: object,
+        lease: AccountOperationLease,
+        started: asyncio.Future[int],
+        registered: asyncio.Event,
+    ) -> None:
+        try:
+            await self._run_discovery_task(
+                target=target,
+                shop=shop,
+                page=page,
+                started=started,
+                registered=registered,
+            )
+        finally:
+            lease.release()
+
+    async def _run_discovery_task(
+        self,
+        *,
+        target: ScanTarget,
+        shop: Shop,
+        page: object,
+        started: asyncio.Future[int],
+        registered: asyncio.Event,
+    ) -> None:
         run_id: int | None = None
         samples: tuple[DiscoverySample, ...] = ()
         evaluation: ContractEvaluation | None = None
@@ -255,6 +345,8 @@ class ErrorContractDiscoveryService:
                 async with self.network_observer.capture(page) as observed:
                     buffer = observed
                     run_id = self.repository.start(target, self.REQUESTED_SAMPLES)
+                    started.set_result(run_id)
+                    await registered.wait()
                     baseline = int(observed.arrival_watermark)
                     observed_company = await self.company_observer.observe(page)
                     verify_company(
@@ -264,31 +356,60 @@ class ErrorContractDiscoveryService:
                     self._verify_seller_page(page)
                     await self._verify_seller_page_language(page)
                     first_page = await self._wait_and_drain(observed, baseline)
+                    self.repository.update_progress(
+                        run_id,
+                        "listening",
+                        int(observed.observed_response_count),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    )
                     snapshot, candidate_count = await self._collect_candidates(
+                        run_id=run_id,
                         page=page,
                         shop=shop,
                         observed=observed,
                         first_page=first_page,
                         first_page_baseline=baseline,
                     )
-                    samples = await self._compare_page_evidence(page, snapshot)
+                    samples = await self._compare_page_evidence(
+                        run_id,
+                        page,
+                        snapshot,
+                        observed_response_count=int(observed.observed_response_count),
+                        candidate_count=candidate_count,
+                    )
                     evaluation = evaluate_contract(samples, self.REQUESTED_SAMPLES)
+                    self.repository.update_progress(
+                        run_id,
+                        "finalizing",
+                        int(observed.observed_response_count),
+                        candidate_count,
+                        evaluation.valid_sample_count,
+                        evaluation.matched_count,
+                        evaluation.mismatch_count,
+                        evaluation.missing_count,
+                    )
         except asyncio.CancelledError:
             if run_id is not None:
                 self._record_cancellation(run_id)
             raise
         except BaseException as error:
             if run_id is None:
-                raise ErrorContractDiscoveryRejected(
+                rejection = ErrorContractDiscoveryRejected(
                     "error contract discovery could not start safely"
-                ) from error
+                )
+                if not started.done():
+                    started.set_exception(rejection)
+                return
             self._record_failure(
                 run_id,
                 self._safe_error_type(error),
                 self._safe_message(error),
             )
             raise ErrorContractDiscoveryFailed("error contract discovery failed") from error
-
         assert run_id is not None
         assert evaluation is not None
         try:
@@ -305,7 +426,23 @@ class ErrorContractDiscoveryService:
         except BaseException as error:
             self._record_failure(run_id, type(error).__name__, self._safe_message(error))
             raise ErrorContractDiscoveryFailed("error contract discovery failed") from error
-        return self.repository.get(run_id)
+
+    async def cancel_active(self) -> None:
+        tasks = tuple(self._tasks.values())
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def close(self) -> None:
+        await self.cancel_active()
+
+    def _consume_task(self, run_id: int, task: asyncio.Task[None]) -> None:
+        if self._tasks.get(run_id) is task:
+            self._tasks.pop(run_id, None)
+        if not task.cancelled():
+            task.exception()
 
     def get(self, run_id: int) -> dict[str, object]:
         return self.repository.get(run_id)
@@ -337,6 +474,7 @@ class ErrorContractDiscoveryService:
     async def _collect_candidates(
         self,
         *,
+        run_id: int,
         page: object,
         shop: Shop,
         observed: Any,
@@ -358,6 +496,17 @@ class ErrorContractDiscoveryService:
                 seen.add(key)
                 if len(unique) < self.REQUESTED_SAMPLES:
                     unique.append(value)
+
+            self.repository.update_progress(
+                run_id,
+                "filtering",
+                int(observed.observed_response_count),
+                candidate_count,
+                0,
+                0,
+                0,
+                0,
+            )
 
         accept_page(first_page)
         if len(unique) >= self.REQUESTED_SAMPLES:
@@ -421,8 +570,12 @@ class ErrorContractDiscoveryService:
 
     async def _compare_page_evidence(
         self,
+        run_id: int,
         page: object,
         snapshot: tuple[ResponseCandidate, ...],
+        *,
+        observed_response_count: int,
+        candidate_count: int,
     ) -> tuple[DiscoverySample, ...]:
         samples: list[DiscoverySample] = []
         for order, candidate in enumerate(snapshot, start=1):
@@ -465,6 +618,17 @@ class ErrorContractDiscoveryService:
                     attribute_id=candidate.attribute_id,
                     error_field=candidate.error_field,
                 )
+            )
+            evaluation = evaluate_contract(samples, self.REQUESTED_SAMPLES)
+            self.repository.update_progress(
+                run_id,
+                "page_comparison",
+                observed_response_count,
+                candidate_count,
+                evaluation.valid_sample_count,
+                evaluation.matched_count,
+                evaluation.mismatch_count,
+                evaluation.missing_count,
             )
         return tuple(samples)
 
