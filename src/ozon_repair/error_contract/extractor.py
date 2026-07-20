@@ -78,7 +78,17 @@ _SENSITIVE_KEYS = frozenset(
     }
 )
 _SENSITIVE_KEY_WORDS = frozenset(
-    {"apikey", "authorization", "cookie", "csrf", "passwd", "password", "secret"}
+    {
+        "apikey",
+        "authorization",
+        "cookie",
+        "csrf",
+        "email",
+        "passwd",
+        "password",
+        "phone",
+        "secret",
+    }
 )
 _SENSITIVE_KEY_PAIRS = frozenset(
     {

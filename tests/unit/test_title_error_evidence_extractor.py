@@ -335,7 +335,13 @@ def test_extended_sensitive_key_subtrees_are_not_traversed_or_leaked(
 
 @pytest.mark.parametrize(
     "sensitive_key",
-    ["password_hash", "user_password", "access_token_info"],
+    [
+        "password_hash",
+        "user_password",
+        "access_token_info",
+        "email_address",
+        "phone_number",
+    ],
 )
 def test_tokenized_composite_sensitive_keys_are_not_traversed(
     sensitive_key: str,
@@ -370,6 +376,7 @@ def test_tokenized_composite_sensitive_keys_are_not_traversed(
         "cookieMismatches",
         "password_validation",
         "passwordValidations",
+        "email_errors",
     ],
 )
 def test_sensitive_named_error_containers_are_not_skipped(container_key: str) -> None:
