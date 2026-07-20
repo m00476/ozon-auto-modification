@@ -11,12 +11,18 @@ from ozon_repair.error_contract.extractor import (
     EvidenceExtractionError,
     TitleErrorEvidenceExtractor,
 )
+from ozon_repair.error_contract.guard import ReadOnlyDiscoveryGuard, WriteRequestBlocked
 from ozon_repair.error_contract.models import (
     ComparisonResult,
     ContractEvaluation,
     DiscoverySample,
     PageErrorEvidence,
     ResponseCandidate,
+)
+from ozon_repair.error_contract.observer import (
+    ObservationBuffer,
+    SellerErrorNetworkObserver,
+    SellerResponseObservationError,
 )
 
 __all__ = [
@@ -25,8 +31,13 @@ __all__ = [
     "DiscoverySample",
     "EvidenceExtractionError",
     "PageErrorEvidence",
+    "ObservationBuffer",
+    "ReadOnlyDiscoveryGuard",
     "ResponseCandidate",
+    "SellerErrorNetworkObserver",
+    "SellerResponseObservationError",
     "TitleErrorEvidenceExtractor",
+    "WriteRequestBlocked",
     "contains_title_keyword",
     "evaluate_contract",
     "normalize_error_text",

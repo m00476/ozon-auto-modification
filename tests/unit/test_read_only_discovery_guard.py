@@ -1,0 +1,198 @@
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+
+from ozon_repair.error_contract.guard import (
+    ReadOnlyDiscoveryGuard,
+    WriteRequestBlocked,
+)
+
+
+@dataclass
+class FakeRequest:
+    method: str
+    url: str
+
+
+class FakeRoute:
+    def __init__(self, request: FakeRequest) -> None:
+        self.request = request
+        self.aborted_with: str | None = None
+        self.continued = False
+
+    async def abort(self, error_code: str) -> None:
+        self.aborted_with = error_code
+
+    async def continue_(self) -> None:
+        self.continued = True
+
+
+class FakePage:
+    def __init__(self) -> None:
+        self.routes: list[tuple[str, Any]] = []
+        self.route_calls: list[tuple[str, Any]] = []
+        self.unroute_calls: list[tuple[str, Any]] = []
+        self.unroute_error: Exception | None = None
+
+    async def route(self, pattern: str, handler: Any) -> None:
+        self.route_calls.append((pattern, handler))
+        self.routes.append((pattern, handler))
+
+    async def unroute(self, pattern: str, handler: Any) -> None:
+        self.unroute_calls.append((pattern, handler))
+        self.routes.remove((pattern, handler))
+        if self.unroute_error is not None:
+            raise self.unroute_error
+
+    async def emit(self, method: str, url: str) -> FakeRoute:
+        request = FakeRequest(method=method, url=url)
+        route = FakeRoute(request)
+        assert self.routes
+        await self.routes[-1][1](route, request)
+        return route
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/item/update",
+        "/api/draft_storage/update",
+        "/api/draft_storage/complete",
+        "/api/v1/product/import",
+        "/api/v2/import/items",
+        "/api/v1/item/attribute-update",
+        "/api/v1/item/attribute/update",
+        "/api/v1/items/update",
+        "/api/v1/product/update",
+        "/api/v1/products/update",
+    ],
+)
+async def test_guard_aborts_known_seller_write_paths(path: str) -> None:
+    page = FakePage()
+
+    with pytest.raises(WriteRequestBlocked, match=f"write_request_blocked: {path}"):
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            route = await page.emit("POST", f"https://seller.ozon.ru{path}")
+            assert route.aborted_with == "blockedbyclient"
+            assert route.continued is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/products/list-by-filter",
+        "/api/v1/get-item-attribute-model",
+    ],
+)
+async def test_guard_allows_read_only_seller_post_paths(path: str) -> None:
+    page = FakePage()
+
+    async with ReadOnlyDiscoveryGuard().protect(page):
+        route = await page.emit("POST", f"https://seller.ozon.ru{path}")
+
+    assert route.continued is True
+    assert route.aborted_with is None
+
+
+@pytest.mark.asyncio
+async def test_guard_redacts_query_and_preserves_first_violation() -> None:
+    page = FakePage()
+    first_path = "/api/v1/item/update"
+    second_path = "/api/draft_storage/complete"
+
+    with pytest.raises(WriteRequestBlocked) as caught:
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            first = await page.emit(
+                "POST",
+                f"https://seller.ozon.ru{first_path}?token=query-secret",
+            )
+            second = await page.emit(
+                "POST",
+                f"https://seller.ozon.ru{second_path}?body=payload-secret",
+            )
+
+    assert first.aborted_with == "blockedbyclient"
+    assert second.aborted_with == "blockedbyclient"
+    assert str(caught.value) == f"write_request_blocked: {first_path}"
+    assert "query-secret" not in str(caught.value)
+    assert "payload-secret" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "url"),
+    [
+        ("POST", "https://example.test/api/v1/item/update"),
+        ("GET", "https://seller.ozon.ru/api/v1/item/update"),
+        ("HEAD", "https://seller.ozon.ru/api/v1/item/update"),
+        ("OPTIONS", "https://seller.ozon.ru/api/v1/item/update"),
+        ("POST", "https://seller.ozon.ru/api/v1/items/update-preview"),
+    ],
+)
+async def test_guard_allows_requests_outside_write_boundary(
+    method: str, url: str
+) -> None:
+    page = FakePage()
+
+    async with ReadOnlyDiscoveryGuard().protect(page):
+        route = await page.emit(method, url)
+
+    assert route.continued is True
+    assert route.aborted_with is None
+
+
+@pytest.mark.asyncio
+async def test_guard_violation_takes_precedence_over_page_action_error() -> None:
+    page = FakePage()
+    action_error = RuntimeError("page action swallowed abort")
+
+    with pytest.raises(WriteRequestBlocked) as caught:
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            await page.emit(
+                "PATCH", "https://seller.ozon.ru/api/v1/item/attribute/update"
+            )
+            raise action_error
+
+    assert caught.value.__cause__ is action_error
+
+
+@pytest.mark.asyncio
+async def test_guard_propagates_original_error_when_no_violation() -> None:
+    page = FakePage()
+    action_error = RuntimeError("page action failed")
+
+    with pytest.raises(RuntimeError) as caught:
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            raise action_error
+
+    assert caught.value is action_error
+
+
+@pytest.mark.asyncio
+async def test_guard_unroutes_same_handler_on_exit() -> None:
+    page = FakePage()
+
+    async with ReadOnlyDiscoveryGuard().protect(page):
+        assert len(page.routes) == 1
+
+    assert page.routes == []
+    assert page.route_calls == page.unroute_calls
+    assert page.route_calls[0][0] == "**/*"
+
+
+@pytest.mark.asyncio
+async def test_guard_violation_remains_primary_when_unroute_fails() -> None:
+    page = FakePage()
+    cleanup_error = RuntimeError("unroute failed")
+    page.unroute_error = cleanup_error
+
+    with pytest.raises(WriteRequestBlocked) as caught:
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            await page.emit(
+                "POST", "https://seller.ozon.ru/api/draft_storage/complete"
+            )
+
+    assert caught.value.__cause__ is cleanup_error
