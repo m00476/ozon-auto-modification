@@ -15,7 +15,6 @@ from ozon_repair.error_contract.models import (
 
 _WHITESPACE = re.compile(r"\s+")
 _NUMERIC_PATH_SEGMENT = re.compile(r"(?<=/)\d+(?=/|$)")
-_JSON_ARRAY_INDEX = re.compile(r"\[\d+\]")
 
 
 def normalize_error_text(text: str) -> str:
@@ -41,7 +40,44 @@ def template_response_path(path: str) -> str:
 def template_json_path(path: str) -> str:
     """Template numeric JSON array indexes without changing field names."""
 
-    return _JSON_ARRAY_INDEX.sub("[*]", path)
+    templated: list[str] = []
+    quote: str | None = None
+    escaped = False
+    index = 0
+    while index < len(path):
+        character = path[index]
+        if quote is not None:
+            templated.append(character)
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == quote:
+                quote = None
+            index += 1
+            continue
+
+        if character in ("'", '"'):
+            quote = character
+            templated.append(character)
+            index += 1
+            continue
+
+        if character == "[":
+            closing = index + 1
+            while closing < len(path) and path[closing].isdigit():
+                closing += 1
+            if closing > index + 1 and closing < len(path) and path[closing] == "]":
+                templated.append("[*]")
+                index = closing + 1
+                continue
+
+        templated.append(character)
+        index += 1
+
+    if quote is not None:
+        return path
+    return "".join(templated)
 
 
 def _actual_comparison(sample: DiscoverySample) -> tuple[ComparisonResult, str, str]:
@@ -61,14 +97,23 @@ def _actual_comparison(sample: DiscoverySample) -> tuple[ComparisonResult, str, 
 def _has_duplicate_or_invalid_identity(samples: tuple[DiscoverySample, ...]) -> bool:
     expected_orders = set(range(1, len(samples) + 1))
     orders = {sample.sample_order for sample in samples}
-    item_ids = [sample.item_id for sample in samples]
-    offer_ids = [sample.offer_id for sample in samples]
-    return (
-        orders != expected_orders
-        or len(item_ids) != len(set(item_ids))
-        or len(offer_ids) != len(set(offer_ids))
-        or any(not item_id or not offer_id for item_id, offer_id in zip(item_ids, offer_ids))
-    )
+    if any(
+        not value.strip()
+        for sample in samples
+        for value in (
+            sample.item_id,
+            sample.offer_id,
+            sample.response_method,
+            sample.response_path,
+            sample.response_field_path,
+        )
+    ):
+        return True
+    identities = [
+        (sample.item_id.strip(), normalize_error_text(sample.interface_error_text))
+        for sample in samples
+    ]
+    return orders != expected_orders or len(identities) != len(set(identities))
 
 
 def _fingerprint(
@@ -83,18 +128,20 @@ def _fingerprint(
                 "error_code": sample.error_code,
                 "error_field": sample.error_field,
                 "interface_error_text": interface_text,
-                "item_id": sample.item_id,
-                "offer_id": sample.offer_id,
+                "item_id": sample.item_id.strip(),
+                "offer_id": sample.offer_id.strip(),
                 "page_error_text": page_text,
-                "sample_order": sample.sample_order,
             }
         )
     evidence.sort(
         key=lambda entry: (
-            entry["sample_order"],
             entry["item_id"],
             entry["offer_id"],
             entry["interface_error_text"],
+            entry["page_error_text"],
+            entry["error_code"] or "",
+            entry["attribute_id"] or "",
+            entry["error_field"] or "",
         )
     )
     canonical = json.dumps(
@@ -124,8 +171,10 @@ def evaluate_contract(
     )
 
     methods = {sample.response_method.strip().upper() for sample in sample_tuple}
-    paths = {template_response_path(sample.response_path) for sample in sample_tuple}
-    field_paths = {template_json_path(sample.response_field_path) for sample in sample_tuple}
+    paths = {template_response_path(sample.response_path.strip()) for sample in sample_tuple}
+    field_paths = {
+        template_json_path(sample.response_field_path.strip()) for sample in sample_tuple
+    }
     consistent_contract = not sample_tuple or (
         len(methods) == len(paths) == len(field_paths) == 1
         and "" not in methods
@@ -137,8 +186,7 @@ def evaluate_contract(
     field_path = next(iter(field_paths)) if len(field_paths) == 1 else None
 
     invalid_count = (
-        requested_samples <= 0
-        or requested_samples > 30
+        requested_samples != 30
         or len(sample_tuple) > requested_samples
         or len(sample_tuple) > 30
     )

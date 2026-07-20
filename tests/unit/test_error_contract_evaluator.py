@@ -82,6 +82,21 @@ def test_normalization_keywords_and_path_templates() -> None:
     )
 
 
+def test_json_path_template_preserves_indexes_inside_quoted_properties() -> None:
+    assert template_json_path("$['items[0]'].errors[12].message") == (
+        "$['items[0]'].errors[*].message"
+    )
+    assert template_json_path('$["quoted\\"[0]"][3].message') == (
+        '$["quoted\\"[0]"][*].message'
+    )
+
+
+def test_json_path_template_preserves_unterminated_quoted_input() -> None:
+    malformed = "$['items[0].errors[12]"
+
+    assert template_json_path(malformed) == malformed
+
+
 def test_exactly_thirty_matching_title_samples_validate() -> None:
     result = evaluate_contract([make_sample(order) for order in range(1, 31)], 30)
 
@@ -104,6 +119,12 @@ def test_twenty_nine_clean_samples_are_insufficient() -> None:
     assert result.valid_sample_count == 29
     assert result.matched_count == 29
     assert result.fingerprint_sha256 is None
+
+
+def test_requested_sample_count_other_than_thirty_is_rejected() -> None:
+    result = evaluate_contract([make_sample(order) for order in range(1, 30)], 29)
+
+    assert result.state == "rejected"
 
 
 def test_thirtieth_text_mismatch_rejects_even_when_enum_claims_matched() -> None:
@@ -190,12 +211,83 @@ def test_fingerprint_is_independent_of_input_order() -> None:
     assert forward.fingerprint_sha256 == reverse.fingerprint_sha256
 
 
+def test_fingerprint_ignores_sample_order_after_evidence_is_renumbered() -> None:
+    samples = [make_sample(order) for order in range(1, 31)]
+    reversed_and_renumbered = [
+        replace(sample, sample_order=new_order)
+        for new_order, sample in enumerate(reversed(samples), start=1)
+    ]
+
+    forward = evaluate_contract(samples, 30)
+    renumbered = evaluate_contract(reversed_and_renumbered, 30)
+
+    assert forward.state == renumbered.state == "validated"
+    assert forward.fingerprint_sha256 == renumbered.fingerprint_sha256
+
+
 def test_no_collected_samples_are_insufficient_without_inventing_a_contract() -> None:
     result = evaluate_contract([], 30)
 
     assert result.state == "insufficient_samples"
     assert result.valid_sample_count == 0
     assert result.method is result.path is result.field_path is None
+
+
+def test_same_item_with_distinct_normalized_errors_can_validate() -> None:
+    samples = [
+        replace(
+            make_sample(order),
+            item_id="shared-item",
+            offer_id="shared-offer",
+            interface_error_text=f"商品名称错误 {order}",
+            page_error_text=f"商品名称错误 {order}",
+        )
+        for order in range(1, 31)
+    ]
+
+    assert evaluate_contract(samples, 30).state == "validated"
+
+
+def test_same_item_and_same_normalized_error_is_duplicate() -> None:
+    samples = [make_sample(order) for order in range(1, 31)]
+    samples[-1] = replace(
+        samples[-1],
+        item_id=samples[0].item_id,
+        interface_error_text="  商品名称包含禁止内容\n",
+        page_error_text="商品名称包含禁止内容",
+    )
+
+    assert evaluate_contract(samples, 30).state == "rejected"
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    ["item_id", "offer_id", "response_method", "response_path", "response_field_path"],
+)
+def test_blank_required_identity_or_contract_field_rejects(field_name: str) -> None:
+    samples = [make_sample(order) for order in range(1, 31)]
+    samples[-1] = replace(samples[-1], **{field_name: " \t\n "})
+
+    assert evaluate_contract(samples, 30).state == "rejected"
+
+
+def test_contract_fields_are_stripped_before_templating() -> None:
+    samples = [
+        replace(
+            make_sample(order),
+            response_method=" post ",
+            response_path=f" /api/v2/products/{1_000_000 + order}/errors ",
+            response_field_path=f" result.items[{order - 1}].errors[0].message ",
+        )
+        for order in range(1, 31)
+    ]
+
+    result = evaluate_contract(samples, 30)
+
+    assert result.state == "validated"
+    assert result.method == "POST"
+    assert result.path == "/api/v2/products/{id}/errors"
+    assert result.field_path == "result.items[*].errors[*].message"
 
 
 @pytest.mark.parametrize(
