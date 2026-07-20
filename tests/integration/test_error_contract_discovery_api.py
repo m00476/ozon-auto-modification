@@ -62,6 +62,14 @@ def test_discovery_post_requires_csrf_and_exact_fixed_confirmation(tmp_path) -> 
         headers={"X-CSRF-Token": "invalid"},
         json=_payload(),
     ).status_code == 403
+    missing_confirmation = _payload()
+    missing_confirmation.pop("confirmed")
+    assert web.post(
+        "/api/error-contract-discoveries",
+        headers={"X-CSRF-Token": app.state.csrf_token},
+        json=missing_confirmation,
+    ).status_code == 422
+    assert spy.calls == []
     for invalid in (
         _payload(account_id=2),
         _payload(shop_id=2),
