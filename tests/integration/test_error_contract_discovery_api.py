@@ -1,0 +1,145 @@
+from dataclasses import dataclass, field
+
+import pytest
+from fastapi.testclient import TestClient
+
+from ozon_repair.config import AppSettings
+from ozon_repair.domain.models import ScanTarget
+from ozon_repair.error_contract.service import (
+    ErrorContractDiscoveryFailed,
+    ErrorContractDiscoveryRejected,
+)
+from ozon_repair.main import AppDependencies, create_app
+from ozon_repair.repositories.error_contracts import ErrorContractConflict
+
+
+@dataclass
+class DiscoverySpy:
+    error: Exception | None = None
+    calls: list[ScanTarget] = field(default_factory=list)
+
+    async def discover(self, target: ScanTarget) -> dict[str, object]:
+        self.calls.append(target)
+        if self.error is not None:
+            raise self.error
+        return {"run": {"id": 7, "state": "validated"}, "samples": []}
+
+    def get(self, run_id: int) -> dict[str, object]:
+        if run_id == 404:
+            raise KeyError(run_id)
+        return {
+            "run": {"id": run_id, "state": "validated"},
+            "samples": [{"interface_text_sha256": "safe-hash"}],
+        }
+
+
+def _client(tmp_path, spy: DiscoverySpy):  # type: ignore[no-untyped-def]
+    app = create_app(
+        AppSettings(data_dir=tmp_path),
+        AppDependencies(error_contract_discovery=spy),
+    )
+    return app, TestClient(app, raise_server_exceptions=False)
+
+
+def _payload(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "account_id": 1,
+        "shop_id": 1,
+        "requested_samples": 30,
+        "confirmed": True,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_discovery_post_requires_csrf_and_exact_fixed_confirmation(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    spy = DiscoverySpy()
+    app, web = _client(tmp_path, spy)
+
+    assert web.post("/api/error-contract-discoveries", json=_payload()).status_code == 403
+    assert web.post(
+        "/api/error-contract-discoveries",
+        headers={"X-CSRF-Token": "invalid"},
+        json=_payload(),
+    ).status_code == 403
+    for invalid in (
+        _payload(account_id=2),
+        _payload(shop_id=2),
+        _payload(requested_samples=29),
+        _payload(confirmed=False),
+    ):
+        response = web.post(
+            "/api/error-contract-discoveries",
+            headers={"X-CSRF-Token": app.state.csrf_token},
+            json=invalid,
+        )
+        assert response.status_code == 422
+
+    assert spy.calls == []
+
+    # Match the established request-model convention: unknown fields are ignored.
+    assert web.post(
+        "/api/error-contract-discoveries",
+        headers={"X-CSRF-Token": app.state.csrf_token},
+        json=_payload(extra="ignored"),
+    ).status_code == 200
+    assert spy.calls == [ScanTarget(1, 1)]
+
+
+def test_discovery_post_calls_injected_service_once_with_fixed_target(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    spy = DiscoverySpy()
+    app, web = _client(tmp_path, spy)
+
+    response = web.post(
+        "/api/error-contract-discoveries",
+        headers={"X-CSRF-Token": app.state.csrf_token},
+        json=_payload(),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["run"] == {"id": "7", "state": "validated"}
+    assert spy.calls == [ScanTarget(1, 1)]
+
+
+def test_discovery_get_returns_isolated_safe_detail_and_validates_id(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    _, web = _client(tmp_path, DiscoverySpy())
+
+    response = web.get("/api/error-contract-discoveries/7")
+
+    assert response.status_code == 200
+    assert response.json()["samples"] == [{"interface_text_sha256": "safe-hash"}]
+    assert "raw_response" not in response.text
+    assert web.get("/api/error-contract-discoveries/0").status_code == 422
+    assert web.get("/api/error-contract-discoveries/404").status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (ErrorContractDiscoveryRejected("secret rejection"), 409),
+        (ErrorContractConflict("secret conflict"), 409),
+        (ErrorContractDiscoveryFailed("secret failure"), 502),
+    ],
+)
+def test_discovery_failures_use_safe_redacted_json(
+    tmp_path, error: Exception, status: int
+) -> None:  # type: ignore[no-untyped-def]
+    spy = DiscoverySpy(error)
+    app = create_app(
+        AppSettings(data_dir=tmp_path),
+        AppDependencies(
+            error_contract_discovery=spy,
+            known_secrets=("secret",),
+        ),
+    )
+    web = TestClient(app, raise_server_exceptions=False)
+
+    response = web.post(
+        "/api/error-contract-discoveries",
+        headers={"X-CSRF-Token": app.state.csrf_token},
+        json=_payload(),
+    )
+
+    assert response.status_code == status
+    assert "secret" not in response.text
+    assert response.headers["content-type"].startswith("application/json")

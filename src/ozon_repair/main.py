@@ -29,10 +29,19 @@ from ozon_repair.candidates.service import (
 from ozon_repair.config import AppSettings
 from ozon_repair.db import create_connection_factory, migrate
 from ozon_repair.domain.models import ScanTarget
+from ozon_repair.error_contract.service import (
+    ErrorContractDiscoveryFailed,
+    ErrorContractDiscoveryRejected,
+    ErrorContractDiscoveryService,
+)
 from ozon_repair.orchestration.scheduler import RunScheduler
 from ozon_repair.ozon.transport import RateLimited, ServerUnavailable
 from ozon_repair.repositories.accounts import AccountRepository
 from ozon_repair.repositories.candidates import CandidateRepository
+from ozon_repair.repositories.error_contracts import (
+    ErrorContractConflict,
+    ErrorContractRepository,
+)
 from ozon_repair.repositories.reviews import CandidateReviewRepository
 from ozon_repair.repositories.seller_api_shadow import (
     SellerApiShadowConflict,
@@ -128,6 +137,13 @@ class SellerApiShadowRequest(BaseModel):
     confirmed: Literal[True]
 
 
+class ErrorContractDiscoveryRequest(BaseModel):
+    account_id: Literal[1]
+    shop_id: Literal[1]
+    requested_samples: Literal[30]
+    confirmed: Literal[True]
+
+
 @dataclass(frozen=True)
 class AppDependencies:
     accounts: AccountService | None = None
@@ -139,6 +155,7 @@ class AppDependencies:
     reviews: ReviewService | None = None
     submissions: SubmissionControlService | None = None
     seller_api_shadow: SellerApiShadowScanService | object | None = None
+    error_contract_discovery: ErrorContractDiscoveryService | object | None = None
 
 
 def build_production_dependencies(settings: AppSettings) -> AppDependencies:
@@ -154,6 +171,10 @@ def build_production_dependencies(settings: AppSettings) -> AppDependencies:
         client_factory=SellerApiClient,
         scanner_factory=OfficialProductScanner,
     )
+    error_contract_discovery = ErrorContractDiscoveryService(
+        accounts=account_repository,
+        repository=ErrorContractRepository(factory),
+    )
     return AppDependencies(
         accounts=accounts,
         login=LocalLoginService(account_repository),
@@ -162,6 +183,7 @@ def build_production_dependencies(settings: AppSettings) -> AppDependencies:
         candidates=CandidateGenerationService(CandidateRepository(factory)),
         reviews=CandidateReviewService(CandidateReviewRepository(factory)),
         seller_api_shadow=seller_api_shadow,
+        error_contract_discovery=error_contract_discovery,
         submissions=(
             LocalSubmissionService(
                 repository=SubmissionRepository(factory),
@@ -193,6 +215,10 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             submissions=dependencies.submissions or production.submissions,
             seller_api_shadow=(
                 dependencies.seller_api_shadow or production.seller_api_shadow
+            ),
+            error_contract_discovery=(
+                dependencies.error_contract_discovery
+                or production.error_contract_discovery
             ),
         )
     redactor = Redactor(dependencies.known_secrets)
@@ -254,6 +280,11 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             if isinstance(dependencies.submissions, LocalSubmissionService):
                 dependencies.submissions.sessions = sessions
                 dependencies.submissions.recover_interrupted()
+            if isinstance(
+                dependencies.error_contract_discovery,
+                ErrorContractDiscoveryService,
+            ):
+                dependencies.error_contract_discovery.sessions = sessions
         scheduler.start()
         app.state.scheduler = scheduler
         app.state.submission_tasks = {}
@@ -311,6 +342,8 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     @app.exception_handler(VocabularyConflict)
     @app.exception_handler(SellerApiShadowRejected)
     @app.exception_handler(SellerApiShadowConflict)
+    @app.exception_handler(ErrorContractDiscoveryRejected)
+    @app.exception_handler(ErrorContractConflict)
     async def safe_runtime_error(_: Request, exc: Exception):
         logger.error("runtime error: %s", exc)
         return JSONResponse({"error": redactor.redact(str(exc))}, status_code=409)
@@ -318,6 +351,13 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     @app.exception_handler(SellerApiShadowFailed)
     async def safe_seller_api_error(_: Request, exc: SellerApiShadowFailed):
         logger.error("Seller API shadow scan failed: %s", exc)
+        return JSONResponse({"error": redactor.redact(str(exc))}, status_code=502)
+
+    @app.exception_handler(ErrorContractDiscoveryFailed)
+    async def safe_error_contract_discovery_error(
+        _: Request, exc: ErrorContractDiscoveryFailed
+    ):
+        logger.error("error contract discovery failed: %s", exc)
         return JSONResponse({"error": redactor.redact(str(exc))}, status_code=502)
 
     @app.exception_handler(RateLimited)
@@ -386,6 +426,18 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     @app.get("/api/seller-api-shadow-scans/{run_id}")
     async def seller_api_shadow_detail(run_id: int = ApiPath(ge=1)):
         return dependencies.seller_api_shadow.get(run_id)  # type: ignore[union-attr]
+
+    @app.post("/api/error-contract-discoveries")
+    async def discover_error_contract(payload: ErrorContractDiscoveryRequest):
+        result = await dependencies.error_contract_discovery.discover(  # type: ignore[union-attr]
+            ScanTarget(1, 1)
+        )
+        return redactor.redact(result)
+
+    @app.get("/api/error-contract-discoveries/{run_id}")
+    async def error_contract_discovery_detail(run_id: int = ApiPath(ge=1)):
+        result = dependencies.error_contract_discovery.get(run_id)  # type: ignore[union-attr]
+        return redactor.redact(result)
 
     @app.post("/api/control/candidates")
     async def generate_candidates(

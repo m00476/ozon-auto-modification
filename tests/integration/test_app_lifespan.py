@@ -37,15 +37,34 @@ def test_production_lifespan_wires_and_closes_native_chrome_sessions(
             created["sessions"] = self
             created["session_kwargs"] = kwargs
             self.closed = False
+            self.close_calls = 0
 
         async def close_all(self) -> None:
             self.closed = True
+            self.close_calls += 1
+
+    class FakeDiscovery:
+        def __init__(self, **kwargs: Any) -> None:
+            created["discovery"] = self
+            self.sessions = kwargs.get("sessions")
 
     monkeypatch.setattr(main_module, "async_playwright", FakePlaywrightStarter)
     monkeypatch.setattr(main_module, "NativeChromeLauncher", FakeLauncher)
     monkeypatch.setattr(main_module, "BrowserSessionManager", FakeSessions)
+    monkeypatch.setattr(main_module, "ErrorContractDiscoveryService", FakeDiscovery)
 
-    settings = AppSettings(data_dir=tmp_path)
+    real_builder = main_module.build_production_dependencies
+
+    def capture_dependencies(settings: AppSettings):
+        dependencies = real_builder(settings)
+        created["dependencies"] = dependencies
+        return dependencies
+
+    monkeypatch.setattr(
+        main_module, "build_production_dependencies", capture_dependencies
+    )
+
+    settings = AppSettings(data_dir=tmp_path, submission_enabled=True)
     with TestClient(main_module.create_app(settings)) as client:
         assert client.get("/").status_code == 200
 
@@ -55,4 +74,9 @@ def test_production_lifespan_wires_and_closes_native_chrome_sessions(
         "launcher": created["launcher"],
     }
     assert created["sessions"].closed is True
+    assert created["sessions"].close_calls == 1
+    assert created["dependencies"].login.sessions is created["sessions"]
+    assert created["dependencies"].control.sessions is created["sessions"]
+    assert created["dependencies"].submissions.sessions is created["sessions"]
+    assert created["discovery"].sessions is created["sessions"]
     assert playwright.stopped is True
