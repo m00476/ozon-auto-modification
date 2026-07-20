@@ -37,6 +37,6 @@
 
 ### 紧急停止
 
-只读守卫只允许 Seller 同源的 `GET`、`HEAD`、`OPTIONS`，以及已有真实证据证明为发现链必需的两个精确只读 POST 路径：`/api/v1/products/list-by-filter` 和 `/api/v1/get-item-attribute-model`。其他 Seller 同源 `POST` 以及全部 `PUT`、`PATCH`、`DELETE` 会在网络发送前阻断，并以 `write_request_blocked` 安全结束本次任务。出现此状态后立即停止重试，保留本地发现记录，检查页面或程序为何触发未授权请求；在原因明确并通过本地测试前，不得继续真实页面发现。
+只读守卫在安装页面路由前，通过 Chromium CDP 临时绕过 Service Worker；无法启用该边界时不会进入页面操作。守卫只允许 Seller 同源的 `GET`、`HEAD`、`OPTIONS`，以及已有真实证据证明为发现链必需的两个精确只读 POST 路径：`/api/v1/products/list-by-filter` 和 `/api/v1/get-item-attribute-model`。路径判断以 Chromium 实际发出的最终规范化 URL 为边界，仍拒绝浏览器保留的百分号编码歧义和双斜杠路径。白名单 POST 使用禁止自动重定向的受控读取；任何 3xx 或读取失败都会阻断，不能继续到重定向目标。其他 Seller 同源 `POST` 以及全部 `PUT`、`PATCH`、`DELETE` 会在网络发送前阻断，并以 `write_request_blocked` 安全结束本次任务。出现此状态后立即停止重试，保留本地发现记录，检查页面或程序为何触发未授权请求；在原因明确并通过本地测试前，不得继续真实页面发现。
 
 本阶段不修改商品标题、不点击“发送进行审核”，也不构成任何真实提交授权。真实 Ozon-839 只读验收必须作为独立任务再次明确批准。

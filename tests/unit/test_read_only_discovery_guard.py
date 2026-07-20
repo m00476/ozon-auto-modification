@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +21,10 @@ class FakeRoute:
         self.request = request
         self.aborted_with: str | None = None
         self.continued = False
+        self.fetch_calls: list[dict[str, int]] = []
+        self.response = FakeResponse(status=200)
+        self.fetch_error: BaseException | None = None
+        self.fulfilled_response: FakeResponse | None = None
 
     async def abort(self, error_code: str) -> None:
         self.aborted_with = error_code
@@ -27,19 +32,69 @@ class FakeRoute:
     async def continue_(self) -> None:
         self.continued = True
 
+    async def fetch(self, *, max_redirects: int) -> "FakeResponse":
+        self.fetch_calls.append({"max_redirects": max_redirects})
+        if self.fetch_error is not None:
+            raise self.fetch_error
+        return self.response
+
+    async def fulfill(self, *, response: "FakeResponse") -> None:
+        self.fulfilled_response = response
+
+
+@dataclass
+class FakeResponse:
+    status: int
+
+
+class FakeCDPSession:
+    def __init__(self, events: list[object]) -> None:
+        self.events = events
+        self.send_error: BaseException | None = None
+        self.detach_error: BaseException | None = None
+
+    async def send(self, method: str, params: object | None = None) -> None:
+        self.events.append(("cdp", method, params))
+        if self.send_error is not None:
+            error = self.send_error
+            self.send_error = None
+            raise error
+
+    async def detach(self) -> None:
+        self.events.append(("cdp", "detach"))
+        if self.detach_error is not None:
+            raise self.detach_error
+
+
+class FakeContext:
+    def __init__(self, events: list[object]) -> None:
+        self.events = events
+        self.session = FakeCDPSession(events)
+        self.new_session_error: BaseException | None = None
+
+    async def new_cdp_session(self, page: object) -> FakeCDPSession:
+        self.events.append(("cdp", "new", page))
+        if self.new_session_error is not None:
+            raise self.new_session_error
+        return self.session
+
 
 class FakePage:
     def __init__(self) -> None:
+        self.events: list[object] = []
+        self.context = FakeContext(self.events)
         self.routes: list[tuple[str, Any]] = []
         self.route_calls: list[tuple[str, Any]] = []
         self.unroute_calls: list[tuple[str, Any]] = []
         self.unroute_error: Exception | None = None
 
     async def route(self, pattern: str, handler: Any) -> None:
+        self.events.append(("route", pattern))
         self.route_calls.append((pattern, handler))
         self.routes.append((pattern, handler))
 
     async def unroute(self, pattern: str, handler: Any) -> None:
+        self.events.append(("unroute", pattern))
         self.unroute_calls.append((pattern, handler))
         self.routes.remove((pattern, handler))
         if self.unroute_error is not None:
@@ -127,8 +182,6 @@ async def test_guard_blocks_lookalikes_of_known_write_paths(path: str) -> None:
         "/API/V1/ITEM/UPDATE",
         "/api/v1/item/update/",
         "/api/v1/item/%2575pdate",
-        "/api/v1/item/temporary/../update",
-        "/api/v1/item/./update",
     ],
 )
 async def test_guard_blocks_normalized_write_path_variants(path: str) -> None:
@@ -198,8 +251,118 @@ async def test_guard_allows_read_only_seller_post_paths(path: str) -> None:
     async with ReadOnlyDiscoveryGuard().protect(page):
         route = await page.emit("POST", f"https://seller.ozon.ru{path}")
 
-    assert route.continued is True
+    assert route.continued is False
     assert route.aborted_with is None
+    assert route.fetch_calls == [{"max_redirects": 0}]
+    assert route.fulfilled_response is route.response
+
+
+@pytest.mark.asyncio
+async def test_guard_installs_and_restores_service_worker_bypass() -> None:
+    page = FakePage()
+
+    async with ReadOnlyDiscoveryGuard().protect(page):
+        assert page.events[:4] == [
+            ("cdp", "new", page),
+            ("cdp", "Network.enable", None),
+            ("cdp", "Network.setBypassServiceWorker", {"bypass": True}),
+            ("route", "**/*"),
+        ]
+
+    assert page.events[-3:] == [
+        ("unroute", "**/*"),
+        ("cdp", "Network.setBypassServiceWorker", {"bypass": False}),
+        ("cdp", "detach"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_stage", ["new", "send"])
+async def test_guard_fails_before_body_when_cdp_bypass_is_unavailable(
+    failure_stage: str,
+) -> None:
+    page = FakePage()
+    if failure_stage == "new":
+        page.context.new_session_error = RuntimeError("cdp unavailable")
+    else:
+        page.context.session.send_error = RuntimeError("cdp command failed")
+    body_entered = False
+
+    with pytest.raises(WriteRequestBlocked, match="write_request_guard_failed"):
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            body_entered = True
+
+    assert body_entered is False
+    assert page.route_calls == []
+
+
+@pytest.mark.asyncio
+async def test_guard_preserves_cancellation_during_cdp_setup() -> None:
+    page = FakePage()
+    page.context.session.send_error = asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            pytest.fail("protected body must not run")
+
+    assert page.route_calls == []
+    assert page.events[-1] == ("cdp", "detach")
+
+
+@pytest.mark.asyncio
+async def test_guard_preserves_body_cancellation_when_cdp_cleanup_fails() -> None:
+    page = FakePage()
+
+    with pytest.raises(asyncio.CancelledError) as caught:
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            page.context.session.send_error = RuntimeError("restore failed")
+            raise asyncio.CancelledError()
+
+    assert any("restore failed" in note for note in caught.value.__notes__)
+    assert page.events[-1] == ("cdp", "detach")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+async def test_guard_blocks_redirect_from_allowlisted_post(status: int) -> None:
+    page = FakePage()
+    request = FakeRequest(
+        method="POST",
+        url="https://seller.ozon.ru/api/v1/products/list-by-filter",
+    )
+    route = FakeRoute(request)
+    route.response.status = status
+
+    with pytest.raises(
+        WriteRequestBlocked,
+        match="write_request_blocked: redirect_response",
+    ):
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            await page.routes[-1][1](route, request)
+
+    assert route.fetch_calls == [{"max_redirects": 0}]
+    assert route.aborted_with == "blockedbyclient"
+    assert route.fulfilled_response is None
+    assert route.continued is False
+
+
+@pytest.mark.asyncio
+async def test_guard_fails_closed_when_allowlisted_post_fetch_fails() -> None:
+    page = FakePage()
+    request = FakeRequest(
+        method="POST",
+        url="https://seller.ozon.ru/api/v1/products/list-by-filter",
+    )
+    route = FakeRoute(request)
+    route.fetch_error = RuntimeError("fetch failed")
+
+    with pytest.raises(WriteRequestBlocked, match="write_request_guard_failed"):
+        async with ReadOnlyDiscoveryGuard().protect(page):
+            await page.routes[-1][1](route, request)
+
+    assert route.aborted_with == "blockedbyclient"
+    assert route.continued is False
+    assert route.fulfilled_response is None
 
 
 @pytest.mark.asyncio
@@ -235,8 +398,6 @@ async def test_guard_blocks_every_non_allowlisted_seller_mutation(
         "/api/v1/products/%6cist-by-filter",
         "/api/v1/products/%256cist-by-filter",
         "/api/v1/products//list-by-filter",
-        "/api/v1/products/./list-by-filter",
-        "/api/v1/other/../products/list-by-filter",
     ],
 )
 async def test_guard_blocks_allowlist_lookalikes_and_ambiguous_variants(

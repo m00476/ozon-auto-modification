@@ -1,14 +1,12 @@
 """Temporary fail-closed guard for read-only Seller contract discovery."""
 
-import re
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 _ROUTE_PATTERN = "**/*"
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-_MAX_PERCENT_DECODE_ROUNDS = 2
-_MALFORMED_PERCENT_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
 _READ_ONLY_POST_PATHS = frozenset(
     {
         "/api/v1/products/list-by-filter",
@@ -45,7 +43,6 @@ class ReadOnlyDiscoveryGuard:
                         )
                     elif not self._is_allowed_mutation(
                         method=method,
-                        raw_path=path,
                         normalized_path=normalized_path,
                     ):
                         violation = WriteRequestBlocked(
@@ -54,6 +51,23 @@ class ReadOnlyDiscoveryGuard:
                     if violation is not None:
                         await route.abort(  # type: ignore[attr-defined]
                             "blockedbyclient"
+                        )
+                        return
+                    else:
+                        response = await route.fetch(  # type: ignore[attr-defined]
+                            max_redirects=0
+                        )
+                        status = int(response.status)  # type: ignore[attr-defined]
+                        if 300 <= status < 400:
+                            violation = WriteRequestBlocked(
+                                "write_request_blocked: redirect_response"
+                            )
+                            await route.abort(  # type: ignore[attr-defined]
+                                "blockedbyclient"
+                            )
+                            return
+                        await route.fulfill(  # type: ignore[attr-defined]
+                            response=response
                         )
                         return
                 await route.continue_()  # type: ignore[attr-defined]
@@ -67,25 +81,53 @@ class ReadOnlyDiscoveryGuard:
 
         body_error: BaseException | None = None
         cleanup_error: BaseException | None = None
-        await page.route(_ROUTE_PATTERN, handler)  # type: ignore[attr-defined]
+        cdp_session: object | None = None
+        route_installed = False
+        try:
+            context = page.context  # type: ignore[attr-defined]
+            cdp_session = await context.new_cdp_session(page)
+            await cdp_session.send("Network.enable")  # type: ignore[attr-defined]
+            await cdp_session.send(  # type: ignore[attr-defined]
+                "Network.setBypassServiceWorker", {"bypass": True}
+            )
+            await page.route(_ROUTE_PATTERN, handler)  # type: ignore[attr-defined]
+            route_installed = True
+        except BaseException as error:
+            cleanup_error = await self._cleanup(
+                page=page,
+                handler=handler,
+                cdp_session=cdp_session,
+                route_installed=route_installed,
+            )
+            if cleanup_error is not None:
+                error.add_note(f"guard setup cleanup failed: {cleanup_error!r}")
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            raise WriteRequestBlocked("write_request_guard_failed") from error
         try:
             try:
                 yield
             except BaseException as error:
                 body_error = error
         finally:
-            try:
-                await page.unroute(  # type: ignore[attr-defined]
-                    _ROUTE_PATTERN, handler
-                )
-            except BaseException as error:
-                cleanup_error = error
+            cleanup_error = await self._cleanup(
+                page=page,
+                handler=handler,
+                cdp_session=cdp_session,
+                route_installed=route_installed,
+            )
 
         if violation is not None:
             cause = body_error or cleanup_error
             if cause is not None:
                 raise violation from cause
             raise violation
+        if isinstance(body_error, asyncio.CancelledError):
+            if cleanup_error is not None:
+                body_error.add_note(
+                    f"guard cleanup failed: {cleanup_error!r}"
+                )
+            raise body_error
         if cleanup_error is not None:
             if body_error is not None:
                 raise cleanup_error from body_error
@@ -104,11 +146,10 @@ class ReadOnlyDiscoveryGuard:
 
     @staticmethod
     def _is_allowed_mutation(
-        *, method: str, raw_path: str, normalized_path: str
+        *, method: str, normalized_path: str
     ) -> bool:
         return (
             method == "POST"
-            and raw_path == normalized_path
             and normalized_path in _READ_ONLY_POST_PATHS
         )
 
@@ -117,24 +158,11 @@ class ReadOnlyDiscoveryGuard:
         if not path.startswith("/") or ReadOnlyDiscoveryGuard._has_unsafe_text(path):
             return None
 
-        decoded = path
-        for _ in range(_MAX_PERCENT_DECODE_ROUNDS):
-            if _MALFORMED_PERCENT_ESCAPE.search(decoded):
-                return None
-            if "%" not in decoded:
-                break
-            try:
-                next_decoded = unquote(decoded, errors="strict")
-            except (UnicodeDecodeError, ValueError):
-                return None
-            if ReadOnlyDiscoveryGuard._has_unsafe_text(next_decoded):
-                return None
-            decoded = next_decoded
-        if "%" in decoded:
+        if "%" in path or "//" in path:
             return None
 
         segments: list[str] = []
-        for segment in decoded.split("/"):
+        for segment in path.split("/"):
             if not segment or segment == ".":
                 continue
             if segment == "..":
@@ -142,11 +170,43 @@ class ReadOnlyDiscoveryGuard:
                     return None
                 segments.pop()
                 continue
-            segments.append(segment.casefold())
-        return "/" + "/".join(segments)
+            segments.append(segment)
+        normalized = "/" + "/".join(segments)
+        if path.endswith("/") and normalized != "/":
+            normalized += "/"
+        return normalized
 
     @staticmethod
     def _has_unsafe_text(value: str) -> bool:
         return "\\" in value or any(
             ord(character) < 32 or ord(character) == 127 for character in value
         )
+
+    @staticmethod
+    async def _cleanup(
+        *,
+        page: object,
+        handler: object,
+        cdp_session: object | None,
+        route_installed: bool,
+    ) -> BaseException | None:
+        first_error: BaseException | None = None
+        if route_installed:
+            try:
+                await page.unroute(_ROUTE_PATTERN, handler)  # type: ignore[attr-defined]
+            except BaseException as error:
+                first_error = error
+        if cdp_session is not None:
+            try:
+                await cdp_session.send(  # type: ignore[attr-defined]
+                    "Network.setBypassServiceWorker", {"bypass": False}
+                )
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+            try:
+                await cdp_session.detach()  # type: ignore[attr-defined]
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+        return first_error

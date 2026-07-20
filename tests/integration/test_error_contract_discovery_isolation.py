@@ -181,11 +181,25 @@ class _Route:
         self.sent.append("network-send")
 
 
+class _CDPSession:
+    async def send(self, method: str, params: object | None = None) -> None:
+        assert method in {"Network.enable", "Network.setBypassServiceWorker"}
+
+    async def detach(self) -> None:
+        pass
+
+
+class _BrowserContext:
+    async def new_cdp_session(self, page: object) -> _CDPSession:
+        return _CDPSession()
+
+
 class _Page:
     def __init__(self) -> None:
         self.url = "https://seller.ozon.ru/app/products/?filter=validation_state_fail"
         self.sent: list[str] = []
         self._handler = None
+        self.context = _BrowserContext()
 
     def locator(self, selector: str) -> _HtmlLocator:
         assert selector == "html"
