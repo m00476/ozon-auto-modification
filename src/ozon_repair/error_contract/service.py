@@ -6,7 +6,7 @@ import math
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from ozon_repair.browser.company_observer import ListRequestCompanyObserver
 from ozon_repair.browser.login import LoginState, detect_login_state
@@ -15,7 +15,7 @@ from ozon_repair.browser.shop_context import verify_company
 from ozon_repair.domain.models import Account, ScanTarget, Shop
 from ozon_repair.error_contract.evaluator import evaluate_contract, normalize_error_text
 from ozon_repair.error_contract.extractor import TitleErrorEvidenceExtractor
-from ozon_repair.error_contract.guard import ReadOnlyDiscoveryGuard
+from ozon_repair.error_contract.guard import ReadOnlyDiscoveryGuard, WriteRequestBlocked
 from ozon_repair.error_contract.models import (
     ComparisonResult,
     ContractEvaluation,
@@ -88,11 +88,19 @@ class ListNavigator(Protocol):
     async def page_signature(self, page: object) -> str | None: ...
 
 
+class ListPageIdentityReader(Protocol):
+    async def read(self, page: object) -> tuple[tuple[str, str], ...]: ...
+
+
 _NEXT_PAGE = re.compile(r"^(?:下一页|Следующая|Next)$", re.IGNORECASE)
+_PAGINATION_KEYS = frozenset({"cursor", "offset", "page"})
 
 
 class SellerErrorListNavigator:
     """Click one uniquely visible, enabled semantic next-page button."""
+
+    def __init__(self, identity_reader: ListPageIdentityReader | None = None) -> None:
+        self._identity_reader = identity_reader
 
     async def advance(self, page: object) -> bool:
         buttons = page.get_by_role("button", name=_NEXT_PAGE)  # type: ignore[attr-defined]
@@ -112,9 +120,53 @@ class SellerErrorListNavigator:
         return True
 
     async def page_signature(self, page: object) -> str | None:
-        """Return no identity when the visible page has no proven stable signature."""
+        """Read a stable identity without using title-error candidate evidence."""
 
-        return None
+        normalized_url, has_pagination_identity = self._normalized_list_url(
+            str(page.url)  # type: ignore[attr-defined]
+        )
+        identities: list[tuple[str, str]] = []
+        if self._identity_reader is not None:
+            raw_identities = await self._identity_reader.read(page)
+            for raw_item_id, raw_offer_id in raw_identities:
+                item_id = normalize_error_text(str(raw_item_id))
+                offer_id = normalize_error_text(str(raw_offer_id))
+                if not item_id or not offer_id:
+                    raise RuntimeError("seller list stable identity is unavailable")
+                identities.append((item_id, offer_id))
+        if not identities and not has_pagination_identity:
+            raise RuntimeError("seller list stable identity is unavailable")
+        encoded = "".join(
+            f"|{quote(item_id, safe='')}:{quote(offer_id, safe='')}"
+            for item_id, offer_id in sorted(identities)
+        )
+        return f"{normalized_url}{encoded}"
+
+    @staticmethod
+    def _normalized_list_url(url: str) -> tuple[str, bool]:
+        try:
+            parsed = urlsplit(url)
+            trusted = (
+                parsed.scheme == "https"
+                and parsed.hostname == "seller.ozon.ru"
+                and parsed.port in (None, 443)
+                and parsed.username is None
+                and parsed.password is None
+                and parsed.path.rstrip("/") == "/app/products"
+            )
+            if not trusted:
+                raise ValueError
+            query = sorted(parse_qsl(parsed.query, keep_blank_values=True))
+        except (TypeError, ValueError):
+            raise RuntimeError("seller list stable identity is unavailable") from None
+        has_pagination_identity = any(
+            key.casefold() in _PAGINATION_KEYS and bool(value.strip())
+            for key, value in query
+        )
+        normalized_url = urlunsplit(
+            ("https", "seller.ozon.ru", parsed.path, urlencode(query), "")
+        )
+        return normalized_url, has_pagination_identity
 
 
 class _DiscoveryInvariantError(RuntimeError):
@@ -203,7 +255,7 @@ class ErrorContractDiscoveryService:
                 async with self.network_observer.capture(page) as observed:
                     buffer = observed
                     run_id = self.repository.start(target, self.REQUESTED_SAMPLES)
-                    baseline = int(observed.observed_response_count)
+                    baseline = int(observed.arrival_watermark)
                     observed_company = await self.company_observer.observe(page)
                     verify_company(
                         expected=shop.company_id,
@@ -229,7 +281,11 @@ class ErrorContractDiscoveryService:
                 raise ErrorContractDiscoveryRejected(
                     "error contract discovery could not start safely"
                 ) from error
-            self._record_failure(run_id, type(error).__name__, self._safe_message(error))
+            self._record_failure(
+                run_id,
+                self._safe_error_type(error),
+                self._safe_message(error),
+            )
             raise ErrorContractDiscoveryFailed("error contract discovery failed") from error
 
         assert run_id is not None
@@ -306,7 +362,7 @@ class ErrorContractDiscoveryService:
         for _ in range(self.MAX_PAGE_ACTIONS):
             if len(unique) >= self.REQUESTED_SAMPLES:
                 return tuple(unique), candidate_count
-            baseline = int(observed.observed_response_count)
+            baseline = int(observed.arrival_watermark)
             advanced = await self.list_navigator.advance(page)
             if not advanced:
                 return tuple(unique), candidate_count
@@ -322,15 +378,15 @@ class ErrorContractDiscoveryService:
     ) -> None:
         reader = getattr(self.list_navigator, "page_signature", None)
         if reader is None:
-            return
+            raise _DiscoveryInvariantError("seller list stable identity is unavailable")
         value = reader(page)
         if inspect.isawaitable(value):
             value = await value
         if value is None:
-            return
+            raise _DiscoveryInvariantError("seller list stable identity is unavailable")
         signature = normalize_error_text(str(value))
         if not signature:
-            return
+            raise _DiscoveryInvariantError("seller list stable identity is unavailable")
         if signature in seen:
             raise _DiscoveryInvariantError("seller list repeated a stable page identity")
         seen.add(signature)
@@ -339,16 +395,18 @@ class ErrorContractDiscoveryService:
         self, observed: Any, baseline: int
     ) -> tuple[ResponseCandidate, ...]:
         candidates: list[ResponseCandidate] = []
-        last_observed_count = baseline
+        last_observed_count = -1
         for attempt in range(self.response_wait_attempts):
-            observed_count = int(observed.observed_response_count)
-            drained_count = int(observed.drained_response_count)
+            observed_count = int(observed.observed_response_count_after(baseline))
+            drained_count = int(observed.drained_response_count_after(baseline))
             if drained_count < observed_count:
-                candidates.extend(observed.drain_new_candidates())
-                observed_count = int(observed.observed_response_count)
-                drained_count = int(observed.drained_response_count)
+                candidates.extend(
+                    observed.drain_new_candidates(after_sequence=baseline)
+                )
+                observed_count = int(observed.observed_response_count_after(baseline))
+                drained_count = int(observed.drained_response_count_after(baseline))
             if (
-                observed_count > baseline
+                observed_count > 0
                 and drained_count >= observed_count
                 and observed_count == last_observed_count
             ):
@@ -448,9 +506,17 @@ class ErrorContractDiscoveryService:
 
     @staticmethod
     def _safe_message(error: BaseException) -> str:
+        if isinstance(error, WriteRequestBlocked):
+            return "seller write request was blocked"
         if isinstance(error, _DiscoveryInvariantError):
             return str(error)
         module = type(error).__module__
         if module.startswith("ozon_repair."):
             return str(error)
         return "error contract discovery dependency failed"
+
+    @staticmethod
+    def _safe_error_type(error: BaseException) -> str:
+        if isinstance(error, WriteRequestBlocked):
+            return "write_request_blocked"
+        return type(error).__name__

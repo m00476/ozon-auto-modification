@@ -33,22 +33,39 @@ class Buffer:
     def __init__(self) -> None:
         self.observed_response_count = 0
         self.drained_response_count = 0
-        self.pending: list[ResponseCandidate] = []
-        self.pending_response_count = 0
+        self.arrival_watermark = 0
+        self.pending: list[tuple[int, list[ResponseCandidate]]] = []
+        self.observed_sequences: set[int] = set()
+        self.drained_sequences: set[int] = set()
         self.drain_calls = 0
 
     def add(self, values: list[ResponseCandidate]) -> None:
-        self.pending.extend(values)
-        self.pending_response_count += 1
+        sequence = self.arrival_watermark
+        self.arrival_watermark += 1
+        self.pending.append((sequence, values))
+        self.observed_sequences.add(sequence)
         self.observed_response_count += 1
 
-    def drain_new_candidates(self) -> tuple[ResponseCandidate, ...]:
+    def drain_new_candidates(
+        self, *, after_sequence: int = 0
+    ) -> tuple[ResponseCandidate, ...]:
         self.drain_calls += 1
-        values = tuple(self.pending)
+        values = tuple(
+            candidate
+            for sequence, candidates in self.pending
+            if sequence >= after_sequence
+            for candidate in candidates
+        )
+        self.drained_sequences.update(sequence for sequence, _ in self.pending)
         self.pending.clear()
-        self.drained_response_count += self.pending_response_count
-        self.pending_response_count = 0
+        self.drained_response_count = len(self.drained_sequences)
         return values
+
+    def observed_response_count_after(self, sequence: int) -> int:
+        return sum(value >= sequence for value in self.observed_sequences)
+
+    def drained_response_count_after(self, sequence: int) -> int:
+        return sum(value >= sequence for value in self.drained_sequences)
 
 
 class FakePage:
@@ -176,7 +193,11 @@ class FakeNavigator:
     ) -> None:
         self.network = network
         self.pages = list(pages)
-        self.signatures = signatures or []
+        self.signatures = (
+            signatures
+            if signatures is not None
+            else [f"page-{index}" for index in range(len(pages) + 1)]
+        )
         self.page_index = 0
         self.calls = 0
 
@@ -340,6 +361,8 @@ async def test_detail_reader_stage_never_drains_list_observer_again() -> None:
 async def test_wait_aggregates_out_of_order_contiguous_observation_before_returning() -> None:
     rig = Rig()
     observed = ObservationBuffer()
+    observed._mark_arrived(0)
+    observed._mark_arrived(1)
     observed._mark_observed(0)
     observed._mark_observed(1)
     observed._settle(1, (candidate(2),))
@@ -520,24 +543,30 @@ async def test_consecutive_empty_pages_fail_on_repeated_signature() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "page_signatures",
-    [["cursor-empty-1", "cursor-empty-2"], []],
-)
-async def test_distinct_or_unidentified_empty_pages_continue_until_exhausted(
-    page_signatures: list[str],
-) -> None:
+async def test_distinct_empty_pages_continue_until_exhausted() -> None:
     rig = Rig()
     service = rig.service(
         [],
         [[]],
-        page_signatures=page_signatures,
+        page_signatures=["cursor-empty-1", "cursor-empty-2"],
     )
 
     result = await service.discover(ScanTarget(1, 1))
 
     assert result["run"]["state"] == "insufficient_samples"
     assert rig.navigator.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_missing_stable_identity_after_pagination_fails_closed() -> None:
+    rig = Rig()
+    service = rig.service([], [[]], page_signatures=["cursor-empty-1"])
+
+    with pytest.raises(ErrorContractDiscoveryFailed):
+        await service.discover(ScanTarget(1, 1))
+
+    assert rig.navigator.calls == 1
+    assert any(call[0] == "fail" for call in rig.repository.calls)
 
 
 @pytest.mark.asyncio
@@ -561,6 +590,9 @@ async def test_response_timeout_after_advance_fails() -> None:
     rig = Rig()
 
     class NoResponseNavigator:
+        async def page_signature(self, page) -> str:  # type: ignore[no-untyped-def]
+            return "page-1"
+
         async def advance(self, page) -> bool:  # type: ignore[no-untyped-def]
             return True
 
@@ -578,6 +610,9 @@ async def test_navigator_exception_records_failed() -> None:
     rig = Rig()
 
     class BrokenNavigator:
+        async def page_signature(self, page) -> str:  # type: ignore[no-untyped-def]
+            return "page-1"
+
         async def advance(self, page) -> bool:  # type: ignore[no-untyped-def]
             raise RuntimeError("page body must not be persisted")
 
@@ -606,6 +641,9 @@ async def test_write_violation_after_start_records_failed_without_complete() -> 
         await service.discover(ScanTarget(1, 1))
 
     assert [call[0] for call in rig.repository.calls] == ["start", "fail"]
+    failure = rig.repository.calls[-1]
+    assert failure[2] == "write_request_blocked"
+    assert failure[3] == "seller write request was blocked"
 
 
 @pytest.mark.asyncio
@@ -700,6 +738,27 @@ def test_public_package_exports_discovery_service_and_errors() -> None:
 
 
 @pytest.mark.asyncio
+async def test_default_navigator_accepts_explicit_verified_identity_reader() -> None:
+    class VerifiedReader:
+        async def read(self, page) -> tuple[tuple[str, str], ...]:  # type: ignore[no-untyped-def]
+            return (("202", " offer-b "), ("101", "offer-a"))
+
+    page = type(
+        "Page",
+        (),
+        {"url": "https://seller.ozon.ru/app/products/?filter=errors"},
+    )()
+    navigator = SellerErrorListNavigator(identity_reader=VerifiedReader())
+
+    signature = await navigator.page_signature(page)
+
+    assert signature == (
+        "https://seller.ozon.ru/app/products/?filter=errors"
+        "|101:offer-a|202:offer-b"
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("visible", "enabled", "expected", "clicks"),
     [([], [], False, 0), ([True], [False], False, 0), ([True], [True], True, 1)],
@@ -744,7 +803,6 @@ async def test_default_navigator_only_clicks_one_visible_enabled_semantic_button
 
     assert await SellerErrorListNavigator().advance(Page()) is expected
     assert sum(button.clicks for button in buttons) == clicks
-    assert await SellerErrorListNavigator().page_signature(Page()) is None
 
 
 @pytest.mark.asyncio

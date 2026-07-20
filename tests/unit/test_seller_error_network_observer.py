@@ -286,6 +286,48 @@ async def test_exit_drains_concurrent_responses_in_listener_arrival_order() -> N
 
 
 @pytest.mark.asyncio
+async def test_arrival_watermark_excludes_slow_pre_action_response_from_next_page() -> None:
+    page = EventPage()
+    prior_started = asyncio.Event()
+    prior_gate = asyncio.Event()
+    prior_finished = asyncio.Event()
+    next_finished = asyncio.Event()
+    prior = EventResponse(
+        url="https://seller.ozon.ru/api/v1/errors",
+        body=title_error_payload("prior"),
+        json_started=prior_started,
+        json_gate=prior_gate,
+        json_finished=prior_finished,
+    )
+    next_page = EventResponse(
+        url="https://seller.ozon.ru/api/v1/errors",
+        body=title_error_payload("next"),
+        json_finished=next_finished,
+    )
+
+    async with SellerErrorNetworkObserver(
+        TitleErrorEvidenceExtractor()
+    ).capture(page) as observed:
+        await page.emit("response", prior)
+        await prior_started.wait()
+        action_watermark = observed.arrival_watermark
+        await page.emit("response", next_page)
+        await next_finished.wait()
+
+        assert action_watermark == 1
+        assert observed.observed_response_count_after(action_watermark) == 1
+        assert observed.drain_new_candidates(after_sequence=action_watermark) == ()
+
+        prior_gate.set()
+        await prior_finished.wait()
+        await asyncio.sleep(0)
+        drained = observed.drain_new_candidates(after_sequence=action_watermark)
+
+        assert [candidate.item_id for candidate in drained] == ["next"]
+        assert observed.drained_response_count_after(action_watermark) == 1
+
+
+@pytest.mark.asyncio
 async def test_successful_business_json_without_candidate_still_counts() -> None:
     page = EventPage()
 

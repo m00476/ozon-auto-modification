@@ -50,27 +50,47 @@ class ObservationBuffer:
 
     observed_response_count: int = 0
     drained_response_count: int = 0
+    arrival_watermark: int = 0
     _settled: dict[int, tuple[ResponseCandidate, ...]] = field(
         default_factory=dict, init=False, repr=False
     )
     _observed_sequences: set[int] = field(default_factory=set, init=False, repr=False)
+    _drained_observed_sequences: set[int] = field(
+        default_factory=set, init=False, repr=False
+    )
     _next_to_drain: int = field(default=0, init=False, repr=False)
     _failure: SellerResponseObservationError | None = field(
         default=None, init=False, repr=False
     )
 
-    def drain_new_candidates(self) -> tuple[ResponseCandidate, ...]:
+    def drain_new_candidates(
+        self, *, after_sequence: int = 0
+    ) -> tuple[ResponseCandidate, ...]:
         """Return each newly settled candidate exactly once."""
 
         candidates: list[ResponseCandidate] = []
         while self._next_to_drain in self._settled:
             sequence = self._next_to_drain
-            candidates.extend(self._settled.pop(sequence))
-            if sequence in self._observed_sequences:
-                self._observed_sequences.remove(sequence)
+            settled_candidates = self._settled.pop(sequence)
+            if sequence >= after_sequence:
+                candidates.extend(settled_candidates)
+            if (
+                sequence in self._observed_sequences
+                and sequence not in self._drained_observed_sequences
+            ):
+                self._drained_observed_sequences.add(sequence)
                 self.drained_response_count += 1
             self._next_to_drain += 1
         return tuple(candidates)
+
+    def observed_response_count_after(self, sequence: int) -> int:
+        return sum(value >= sequence for value in self._observed_sequences)
+
+    def drained_response_count_after(self, sequence: int) -> int:
+        return sum(value >= sequence for value in self._drained_observed_sequences)
+
+    def _mark_arrived(self, sequence: int) -> None:
+        self.arrival_watermark = max(self.arrival_watermark, sequence + 1)
 
     def _mark_observed(self, sequence: int) -> None:
         self._observed_sequences.add(sequence)
@@ -144,6 +164,7 @@ class SellerErrorNetworkObserver:
                 return
             sequence = next_sequence
             next_sequence += 1
+            observed._mark_arrived(sequence)
             task = asyncio.create_task(
                 self._observe_response(response, observed, sequence)
             )
