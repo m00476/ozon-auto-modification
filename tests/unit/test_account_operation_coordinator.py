@@ -60,3 +60,28 @@ async def test_operation_is_released_after_cancellation() -> None:
 
     async with coordinator.hold(1):
         pass
+
+
+def test_acquire_returns_idempotent_cross_task_lease() -> None:
+    coordinator = AccountOperationCoordinator()
+    lease = coordinator.acquire(1)
+
+    with pytest.raises(AccountOperationConflict):
+        coordinator.acquire(1)
+
+    lease.release()
+    lease.release()
+    replacement = coordinator.acquire(1)
+    replacement.release()
+
+
+@pytest.mark.asyncio
+async def test_explicit_lease_is_an_async_context_manager() -> None:
+    coordinator = AccountOperationCoordinator()
+
+    async with coordinator.acquire(1):
+        with pytest.raises(AccountOperationConflict):
+            coordinator.acquire(1)
+
+    replacement = coordinator.acquire(1)
+    replacement.release()

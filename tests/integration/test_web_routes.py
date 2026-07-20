@@ -1,15 +1,109 @@
+import asyncio
 import json
 import logging
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from ozon_repair.browser.company_observer import CompanyObservationFailed
 from ozon_repair.browser.shop_context import CompanyMismatch
 from ozon_repair.config import AppSettings
+from ozon_repair.domain.models import ScanTarget
 from ozon_repair.main import AppDependencies, create_app, run
 from ozon_repair.ozon.transport import RateLimited, ServerUnavailable
 from ozon_repair.web.services import LoginRequiredForScan
+
+
+class GatedScanControl:
+    def __init__(self) -> None:
+        self.entered = {1: asyncio.Event(), 2: asyncio.Event()}
+        self.release = asyncio.Event()
+        self.calls: list[ScanTarget] = []
+
+    async def scan(self, target: ScanTarget) -> dict[str, str]:
+        self.calls.append(target)
+        self.entered[target.account_id].set()
+        await self.release.wait()
+        return {"state": "scan"}
+
+    async def simulate(self) -> dict[str, str]:
+        return {"state": "simulate"}
+
+    async def pause(self) -> dict[str, str]:
+        return {"state": "pause"}
+
+    async def resume(self) -> dict[str, str]:
+        return {"state": "resume"}
+
+    async def stop(self) -> dict[str, str]:
+        return {"state": "stop"}
+
+
+def _scan_payload(account_id: int) -> dict[str, object]:
+    return {"mode": "scan", "account_id": account_id, "shop_id": account_id}
+
+
+@pytest.mark.asyncio
+async def test_scan_route_rejects_same_account_without_queue_or_extra_run(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    control = GatedScanControl()
+    app = create_app(AppSettings(data_dir=tmp_path), AppDependencies(control=control))
+    headers = {"X-CSRF-Token": app.state.csrf_token}
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as web:
+        first = asyncio.create_task(
+            web.post("/api/control/scan", headers=headers, json=_scan_payload(1))
+        )
+        await asyncio.wait_for(control.entered[1].wait(), timeout=0.5)
+
+        second = await asyncio.wait_for(
+            web.post("/api/control/scan", headers=headers, json=_scan_payload(1)),
+            timeout=0.5,
+        )
+        history_while_active = (await web.get("/api/history")).json()
+
+        control.release.set()
+        first_response = await first
+        final_history = (await web.get("/api/history")).json()
+
+    assert second.status_code == 409
+    assert second.json() == {"error": "scan operation is already active"}
+    assert first_response.status_code == 200
+    assert control.calls == [ScanTarget(1, 1)]
+    assert len(history_while_active) == 1
+    assert len(final_history) == 1
+    assert final_history[0]["result"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_scan_route_allows_different_accounts_to_reach_service_together(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    control = GatedScanControl()
+    app = create_app(AppSettings(data_dir=tmp_path), AppDependencies(control=control))
+    headers = {"X-CSRF-Token": app.state.csrf_token}
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as web:
+        first = asyncio.create_task(
+            web.post("/api/control/scan", headers=headers, json=_scan_payload(1))
+        )
+        second = asyncio.create_task(
+            web.post("/api/control/scan", headers=headers, json=_scan_payload(2))
+        )
+        await asyncio.wait_for(
+            asyncio.gather(
+                control.entered[1].wait(),
+                control.entered[2].wait(),
+            ),
+            timeout=0.5,
+        )
+        control.release.set()
+        responses = await asyncio.gather(first, second)
+
+    assert [response.status_code for response in responses] == [200, 200]
+    assert set(control.calls) == {ScanTarget(1, 1), ScanTarget(2, 2)}
 
 
 def test_dashboard_is_local_redacted_and_mutations_require_csrf(tmp_path) -> None:  # type: ignore[no-untyped-def]

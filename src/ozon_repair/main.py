@@ -38,7 +38,7 @@ from ozon_repair.orchestration.account_operations import (
     AccountOperationConflict,
     AccountOperationCoordinator,
 )
-from ozon_repair.orchestration.scheduler import RunScheduler
+from ozon_repair.orchestration.scheduler import RunConflict, RunScheduler
 from ozon_repair.ozon.transport import RateLimited, ServerUnavailable
 from ozon_repair.repositories.accounts import AccountRepository
 from ozon_repair.repositories.candidates import CandidateRepository
@@ -326,11 +326,21 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             submission_tasks: dict[int, asyncio.Task[SubmissionRunDetail]] = (
                 app.state.submission_tasks
             )
-            for run_id, task in tuple(submission_tasks.items()):
+            tasks_to_wait = tuple(submission_tasks.items())
+            for run_id, task in tasks_to_wait:
                 if not task.done() and dependencies.submissions is not None:
-                    dependencies.submissions.request_stop(run_id)
-            if submission_tasks:
-                await asyncio.gather(*submission_tasks.values(), return_exceptions=True)
+                    try:
+                        dependencies.submissions.request_stop(run_id)
+                    except Exception as exc:
+                        logger.error(
+                            "submission stop request failed: %s",
+                            redactor.redact(str(exc)),
+                        )
+                    task.cancel()
+            if tasks_to_wait:
+                await asyncio.gather(
+                    *(task for _, task in tasks_to_wait), return_exceptions=True
+                )
             scheduler.shutdown()
             if sessions is not None:
                 await sessions.close_all()
@@ -376,6 +386,7 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
     @app.exception_handler(SellerApiShadowConflict)
     @app.exception_handler(ErrorContractDiscoveryRejected)
     @app.exception_handler(AccountOperationConflict)
+    @app.exception_handler(RunConflict)
     @app.exception_handler(ErrorContractConflict)
     async def safe_runtime_error(_: Request, exc: Exception):
         logger.error("runtime error: %s", exc)
@@ -589,15 +600,21 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         existing = tasks.get(run_id)
         if existing is not None and not existing.done():
             raise HTTPException(409, "submission run is already active")
-        task = asyncio.create_task(
-            service.confirm_and_continue(run_id, payload.reviewer_name)
-        )
+        reservation = service.reserve_confirmation(run_id)
+        try:
+            task = asyncio.create_task(reservation.execute(payload.reviewer_name))
+        except BaseException:
+            reservation.release()
+            raise
         tasks[run_id] = task
 
         def finalize(done: asyncio.Task[SubmissionRunDetail]) -> None:
             tasks.pop(run_id, None)
+            reservation.release()
             try:
                 done.result()
+            except asyncio.CancelledError:
+                pass
             except Exception as exc:
                 logger.error("submission run failed: %s", redactor.redact(str(exc)))
 

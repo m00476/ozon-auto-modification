@@ -16,7 +16,10 @@ from ozon_repair.browser.sessions import BrowserSessionManager
 from ozon_repair.browser.shop_context import verify_company
 from ozon_repair.candidates.service import CandidateGenerationResult
 from ozon_repair.domain.models import ScanTarget
-from ozon_repair.orchestration.account_operations import AccountOperationCoordinator
+from ozon_repair.orchestration.account_operations import (
+    AccountOperationCoordinator,
+    AccountOperationLease,
+)
 from ozon_repair.orchestration.runner import ScanRunner, ScanSummary
 from ozon_repair.orchestration.scheduler import should_offer_makeup_run
 from ozon_repair.ozon.classifier import TitleErrorClassifier
@@ -249,8 +252,18 @@ class SubmissionControlService(Protocol):
         self, run_id: int, reviewer_name: str
     ) -> SubmissionRunDetail: ...
 
+    def reserve_confirmation(
+        self, run_id: int
+    ) -> "SubmissionConfirmationReservation": ...
+
     def request_stop(self, run_id: int) -> SubmissionRunDetail: ...
     def get(self, run_id: int) -> SubmissionRunDetail: ...
+
+
+class SubmissionConfirmationReservation(Protocol):
+    async def execute(self, reviewer_name: str) -> SubmissionRunDetail: ...
+
+    def release(self) -> None: ...
 
 
 class QueryService(Protocol):
@@ -366,6 +379,10 @@ class LocalSubmissionService:
     async def confirm_and_continue(
         self, run_id: int, reviewer_name: str
     ) -> SubmissionRunDetail:
+        reservation = self.reserve_confirmation(run_id)
+        return await reservation.execute(reviewer_name)
+
+    def reserve_confirmation(self, run_id: int) -> "_LocalConfirmationReservation":
         if self.real_contract_diagnostic:
             raise FormalModeDisabled(
                 "real contract diagnostic mode never continues beyond one canary"
@@ -373,14 +390,23 @@ class LocalSubmissionService:
         detail = self.repository.get(run_id)
         if detail.run.state is not SubmissionState.AWAITING_CANARY_CONFIRMATION:
             raise SubmissionConflict("Canary is not awaiting confirmation")
-        async with self.coordinator.hold(detail.run.account_id):
-            async with self._account_lock(detail.run.account_id):
-                detail = self.repository.get(run_id)
-                if detail.run.state is not SubmissionState.AWAITING_CANARY_CONFIRMATION:
-                    raise SubmissionConflict("Canary is not awaiting confirmation")
-                target = ScanTarget(detail.run.account_id, detail.run.shop_id)
-                service = await self._service_for(target)
-                return await service.confirm_and_continue(run_id, reviewer_name)
+        lease = self.coordinator.acquire(detail.run.account_id)
+        return _LocalConfirmationReservation(
+            self, run_id, detail.run.account_id, lease
+        )
+
+    async def _confirm_and_continue_reserved(
+        self, run_id: int, account_id: int, reviewer_name: str
+    ) -> SubmissionRunDetail:
+        async with self._account_lock(account_id):
+            detail = self.repository.get(run_id)
+            if detail.run.account_id != account_id:
+                raise SubmissionConflict("submission confirmation account changed")
+            if detail.run.state is not SubmissionState.AWAITING_CANARY_CONFIRMATION:
+                raise SubmissionConflict("Canary is not awaiting confirmation")
+            target = ScanTarget(detail.run.account_id, detail.run.shop_id)
+            service = await self._service_for(target)
+            return await service.confirm_and_continue(run_id, reviewer_name)
 
     def request_stop(self, run_id: int) -> SubmissionRunDetail:
         self.repository.request_stop(run_id)
@@ -444,6 +470,29 @@ class LocalSubmissionService:
             company_id_for_target=company_id_for_target,
             redact=self.redact,
         )
+
+
+@dataclass
+class _LocalConfirmationReservation:
+    service: LocalSubmissionService
+    run_id: int
+    account_id: int
+    lease: AccountOperationLease
+    _started: bool = field(default=False, init=False, repr=False)
+
+    async def execute(self, reviewer_name: str) -> SubmissionRunDetail:
+        if self._started:
+            raise SubmissionConflict("submission confirmation reservation is already used")
+        self._started = True
+        try:
+            return await self.service._confirm_and_continue_reserved(
+                self.run_id, self.account_id, reviewer_name
+            )
+        finally:
+            self.lease.release()
+
+    def release(self) -> None:
+        self.lease.release()
 
 
 @dataclass

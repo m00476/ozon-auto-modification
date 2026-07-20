@@ -1,12 +1,18 @@
+import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from ozon_repair.config import AppSettings
 from ozon_repair.domain.models import ScanTarget
 from ozon_repair.main import AppDependencies, create_app, run
+from ozon_repair.orchestration.account_operations import (
+    AccountOperationConflict,
+    AccountOperationCoordinator,
+)
 from ozon_repair.submissions.models import (
     SubmissionItem,
     SubmissionItemState,
@@ -14,6 +20,7 @@ from ozon_repair.submissions.models import (
     SubmissionRunDetail,
     SubmissionState,
 )
+from ozon_repair.web.services import LocalSubmissionService
 
 NOW = datetime(2026, 7, 15, tzinfo=UTC)
 
@@ -83,6 +90,159 @@ class SubmissionSpy:
     def get(self, run_id: int) -> SubmissionRunDetail:
         self.gets.append(run_id)
         return _detail(SubmissionState.AWAITING_CANARY_CONFIRMATION)
+
+    def reserve_confirmation(self, run_id: int):  # type: ignore[no-untyped-def]
+        service = self
+
+        class Reservation:
+            async def execute(self, reviewer_name: str) -> SubmissionRunDetail:
+                return await service.confirm_and_continue(run_id, reviewer_name)
+
+            def release(self) -> None:
+                return None
+
+        return Reservation()
+
+
+class ConfirmationRepository:
+    def __init__(self) -> None:
+        self.get_calls = 0
+        self.stop_calls = 0
+        self.stop_error: Exception | None = None
+
+    def get(self, run_id: int) -> SubmissionRunDetail:
+        assert run_id == 7
+        self.get_calls += 1
+        return _detail(SubmissionState.AWAITING_CANARY_CONFIRMATION)
+
+    def request_stop(self, run_id: int) -> None:
+        assert run_id == 7
+        self.stop_calls += 1
+        if self.stop_error is not None:
+            raise self.stop_error
+
+
+class GatedConfirmationCore:
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def confirm_and_continue(
+        self, run_id: int, reviewer_name: str
+    ) -> SubmissionRunDetail:
+        assert (run_id, reviewer_name) == (7, "Reviewer")
+        self.entered.set()
+        await self.release.wait()
+        return _detail(SubmissionState.COMPLETED)
+
+
+def _local_confirmation_app(tmp_path):  # type: ignore[no-untyped-def]
+    repository = ConfirmationRepository()
+    coordinator = AccountOperationCoordinator()
+    service = LocalSubmissionService(
+        repository=repository,  # type: ignore[arg-type]
+        accounts=object(),  # type: ignore[arg-type]
+        coordinator=coordinator,
+    )
+    core = GatedConfirmationCore()
+
+    async def service_for(target: ScanTarget) -> GatedConfirmationCore:
+        assert target == ScanTarget(1, 9)
+        return core
+
+    service._service_for = service_for  # type: ignore[method-assign]
+    app = create_app(
+        AppSettings(data_dir=tmp_path, submission_enabled=True),
+        AppDependencies(submissions=service),
+    )
+    return app, repository, coordinator, core
+
+
+def _confirmation_payload() -> dict[str, object]:
+    return {"reviewer_name": "Reviewer", "confirmed": True}
+
+
+@pytest.mark.asyncio
+async def test_confirm_route_rejects_active_account_before_scheduling(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    app, repository, coordinator, _ = _local_confirmation_app(tmp_path)
+    lease = coordinator.acquire(1)
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as web:
+                response = await web.post(
+                    "/api/submission-runs/7/confirm-canary",
+                    headers={"X-CSRF-Token": app.state.csrf_token},
+                    json=_confirmation_payload(),
+                )
+
+            assert response.status_code == 409
+            assert response.json() == {
+                "error": "account browser operation is already active"
+            }
+            assert app.state.submission_tasks == {}
+            assert repository.get_calls == 1
+            assert repository.stop_calls == 0
+    finally:
+        lease.release()
+
+
+@pytest.mark.asyncio
+async def test_confirm_route_holds_reservation_until_background_task_finishes(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    app, _, coordinator, core = _local_confirmation_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as web:
+            response = await web.post(
+                "/api/submission-runs/7/confirm-canary",
+                headers={"X-CSRF-Token": app.state.csrf_token},
+                json=_confirmation_payload(),
+            )
+        assert response.status_code == 202
+        await asyncio.wait_for(core.entered.wait(), timeout=0.5)
+        with pytest.raises(AccountOperationConflict):
+            coordinator.acquire(1)
+
+        core.release.set()
+        task = app.state.submission_tasks[7]
+        await task
+        await asyncio.sleep(0)
+        lease = coordinator.acquire(1)
+        lease.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_fails", [False, True])
+async def test_shutdown_cancels_confirmation_and_releases_reservation(
+    tmp_path, stop_fails: bool,
+) -> None:  # type: ignore[no-untyped-def]
+    app, repository, coordinator, core = _local_confirmation_app(tmp_path)
+    if stop_fails:
+        repository.stop_error = RuntimeError("stop failed")
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as web:
+            response = await web.post(
+                "/api/submission-runs/7/confirm-canary",
+                headers={"X-CSRF-Token": app.state.csrf_token},
+                json=_confirmation_payload(),
+            )
+        assert response.status_code == 202
+        await asyncio.wait_for(core.entered.wait(), timeout=0.5)
+
+    assert repository.stop_calls == 1
+    lease = coordinator.acquire(1)
+    lease.release()
 
 
 def test_submission_is_disabled_by_default(tmp_path) -> None:  # type: ignore[no-untyped-def]
