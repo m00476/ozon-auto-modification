@@ -68,6 +68,48 @@ def repository(tmp_path):  # type: ignore[no-untyped-def]
     return factory, ErrorContractRepository(factory, clock=lambda: NOW)
 
 
+def _advance_to_finalizing(
+    repo: ErrorContractRepository,
+    run_id: int,
+    samples: tuple[DiscoverySample, ...],
+    *,
+    observed_response_count: int,
+) -> None:
+    evaluation = evaluate_contract(samples, 30)
+    candidate_count = len(samples)
+    repo.update_progress(
+        run_id,
+        "filtering",
+        observed_response_count,
+        candidate_count,
+        0,
+        0,
+        0,
+        0,
+    )
+    if samples:
+        repo.update_progress(
+            run_id,
+            "page_comparison",
+            observed_response_count,
+            candidate_count,
+            evaluation.valid_sample_count,
+            evaluation.matched_count,
+            evaluation.mismatch_count,
+            evaluation.missing_count,
+        )
+    repo.update_progress(
+        run_id,
+        "finalizing",
+        observed_response_count,
+        candidate_count,
+        evaluation.valid_sample_count,
+        evaluation.matched_count,
+        evaluation.mismatch_count,
+        evaluation.missing_count,
+    )
+
+
 def _old_table_counts(factory) -> dict[str, int]:  # type: ignore[no-untyped-def]
     with factory() as connection:
         tables = [
@@ -90,6 +132,7 @@ def test_start_complete_and_get_persist_only_normalized_isolated_evidence(reposi
     evaluation = evaluate_contract(samples, 30)
 
     run_id = repo.start(ScanTarget(1, 1), 30)
+    _advance_to_finalizing(repo, run_id, samples, observed_response_count=31)
     repo.complete(
         run_id,
         samples,
@@ -207,6 +250,7 @@ def test_complete_recomputes_and_rejects_tampered_evaluation(repository, mutatio
     factory, repo = repository
     samples = _samples()
     run_id = repo.start(ScanTarget(1, 1), 30)
+    _advance_to_finalizing(repo, run_id, samples, observed_response_count=30)
 
     with pytest.raises(
         ErrorContractConflict,
@@ -231,33 +275,48 @@ def test_complete_recomputes_and_rejects_tampered_evaluation(repository, mutatio
 
 def test_complete_rejects_tampered_sample_enum_without_leaking_text(repository) -> None:  # type: ignore[no-untyped-def]
     _, repo = repository
-    samples = (_sample(1, comparison=ComparisonResult.MISMATCH),)
+    samples = (
+        _sample(1),
+        _sample(2, comparison=ComparisonResult.MISMATCH),
+    )
     evaluation = evaluate_contract(samples, 30)
     run_id = repo.start(ScanTarget(1, 1), 30)
+    _advance_to_finalizing(repo, run_id, samples, observed_response_count=2)
 
     with pytest.raises(ErrorContractConflict) as caught:
         repo.complete(
             run_id,
             samples,
             evaluation,
-            observed_response_count=1,
-            candidate_count=1,
+            observed_response_count=2,
+            candidate_count=2,
         )
 
     assert str(caught.value) == "Error contract sample comparison does not match evidence"
-    assert samples[0].interface_error_text not in str(caught.value)
+    assert samples[1].interface_error_text not in str(caught.value)
+    detail = repo.get(run_id)
+    assert detail["run"]["stage"] == "finalizing"
+    assert detail["samples"] == []
 
 
 @pytest.mark.parametrize(
-    ("observed", "candidates"), [(-1, 30), (30, -1), (30, 29)]
+    ("observed", "candidates", "message"),
+    [
+        (-1, 30, "observation counts are invalid"),
+        (30, -1, "observation counts are invalid"),
+        (30, 29, "does not match finalizing progress"),
+    ],
 )
-def test_complete_rejects_invalid_observation_counts(repository, observed, candidates) -> None:  # type: ignore[no-untyped-def]
+def test_complete_rejects_invalid_observation_counts(
+    repository, observed, candidates, message
+) -> None:  # type: ignore[no-untyped-def]
     _, repo = repository
     samples = _samples()
     run_id = repo.start(ScanTarget(1, 1), 30)
+    _advance_to_finalizing(repo, run_id, samples, observed_response_count=30)
     with pytest.raises(
         ErrorContractConflict,
-        match="^Error contract observation counts are invalid$",
+        match=message,
     ):
         repo.complete(
             run_id,
@@ -275,8 +334,9 @@ def test_complete_is_atomic_when_database_unique_constraint_rejects_sample(repos
     evaluation = evaluate_contract(samples, 30)
     assert evaluation.state == "rejected"
     run_id = repo.start(ScanTarget(1, 1), 30)
+    _advance_to_finalizing(repo, run_id, samples, observed_response_count=2)
 
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(ErrorContractConflict):
         repo.complete(
             run_id,
             samples,
@@ -310,6 +370,7 @@ def test_complete_persists_evaluator_terminal_states_and_counts(repository) -> N
     evaluation = evaluate_contract(samples, 30)
     assert evaluation.state == "rejected"
     run_id = repo.start(ScanTarget(1, 1), 30)
+    _advance_to_finalizing(repo, run_id, samples, observed_response_count=3)
     repo.complete(
         run_id,
         samples,
@@ -340,13 +401,14 @@ def test_complete_persists_missing_response_as_rejected_evidence(repository) -> 
     evaluation = evaluate_contract(samples, 30)
     assert evaluation.state == "rejected"
     run_id = repo.start(ScanTarget(1, 1), 30)
+    _advance_to_finalizing(repo, run_id, samples, observed_response_count=1)
 
     repo.complete(
         run_id,
         samples,
         evaluation,
         observed_response_count=1,
-        candidate_count=2,
+        candidate_count=1,
     )
     detail = repo.get(run_id)
 
@@ -429,6 +491,7 @@ def test_complete_rejects_validated_full_url_contract_and_rolls_back(repository)
     assert evaluation.state == "validated"
     assert evaluation.fingerprint_sha256 is not None
     run_id = repo.start(ScanTarget(1, 1), 30)
+    _advance_to_finalizing(repo, run_id, samples, observed_response_count=30)
 
     with pytest.raises(
         ErrorContractConflict,
@@ -459,6 +522,7 @@ def test_complete_rejects_response_path_without_absolute_path(repository, respon
     _, repo = repository
     samples = (replace(_sample(1), response_path=response_path),)
     run_id = repo.start(ScanTarget(1, 1), 30)
+    _advance_to_finalizing(repo, run_id, samples, observed_response_count=1)
 
     with pytest.raises(
         ErrorContractConflict,
@@ -479,6 +543,7 @@ def test_sample_rows_cascade_and_get_missing_raises_key_error(repository) -> Non
     factory, repo = repository
     samples = (_sample(1),)
     run_id = repo.start(ScanTarget(1, 1), 30)
+    _advance_to_finalizing(repo, run_id, samples, observed_response_count=1)
     repo.complete(
         run_id,
         samples,
@@ -614,21 +679,112 @@ def test_progress_rollback_preserves_previous_row(repository) -> None:  # type: 
 
 def test_complete_cannot_regress_persisted_progress(repository) -> None:  # type: ignore[no-untyped-def]
     _, repo = repository
+    samples = _samples(3)
     run_id = repo.start(ScanTarget(1, 1), 30)
     repo.update_progress(run_id, "filtering", 2, 3, 0, 0, 0, 0)
-    repo.update_progress(run_id, "page_comparison", 2, 3, 1, 1, 0, 0)
-    samples = (_sample(1),)
+    repo.update_progress(run_id, "page_comparison", 2, 3, 3, 3, 0, 0)
+    repo.update_progress(run_id, "finalizing", 2, 3, 3, 3, 0, 0)
 
-    with pytest.raises(ErrorContractConflict, match="cannot regress"):
+    with pytest.raises(ErrorContractConflict, match="observation counts are invalid"):
         repo.complete(
             run_id,
             samples,
             evaluate_contract(samples, 30),
             observed_response_count=1,
-            candidate_count=1,
+            candidate_count=3,
         )
 
-    assert repo.get(run_id)["run"]["stage"] == "page_comparison"
+    assert repo.get(run_id)["run"]["stage"] == "finalizing"
+
+
+def test_complete_rejects_jump_from_listening_with_forged_candidate_count(
+    repository,
+) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    run_id = repo.start(ScanTarget(1, 1), 30)
+    before = repo.get(run_id)
+
+    with pytest.raises(ErrorContractConflict):
+        repo.complete(
+            run_id,
+            (),
+            evaluate_contract((), 30),
+            observed_response_count=1,
+            candidate_count=30,
+        )
+
+    assert repo.get(run_id) == before
+
+
+def test_complete_rejects_count_drift_from_finalizing_snapshot(repository) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    sample = _sample(1)
+    run_id = repo.start(ScanTarget(1, 1), 30)
+    repo.update_progress(run_id, "filtering", 1, 1, 0, 0, 0, 0)
+    repo.update_progress(run_id, "page_comparison", 1, 1, 1, 1, 0, 0)
+    repo.update_progress(run_id, "finalizing", 1, 1, 1, 1, 0, 0)
+    before = repo.get(run_id)
+
+    with pytest.raises(ErrorContractConflict):
+        repo.complete(
+            run_id,
+            (sample,),
+            evaluate_contract((sample,), 30),
+            observed_response_count=2,
+            candidate_count=2,
+        )
+
+    assert repo.get(run_id) == before
+
+
+def test_complete_rejects_duplicate_sample_identity_before_insert(repository) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    samples = (_sample(1), replace(_sample(2), item_id="item-1"))
+    evaluation = evaluate_contract(samples, 30)
+    assert evaluation.state == "rejected"
+    run_id = repo.start(ScanTarget(1, 1), 30)
+    repo.update_progress(run_id, "filtering", 1, 2, 0, 0, 0, 0)
+    repo.update_progress(run_id, "page_comparison", 1, 2, 2, 2, 0, 0)
+    repo.update_progress(run_id, "finalizing", 1, 2, 2, 2, 0, 0)
+    before = repo.get(run_id)
+
+    with pytest.raises(ErrorContractConflict):
+        repo.complete(
+            run_id,
+            samples,
+            evaluation,
+            observed_response_count=1,
+            candidate_count=2,
+        )
+
+    assert repo.get(run_id) == before
+
+
+@pytest.mark.parametrize("count", [0, 2, 30])
+def test_complete_accepts_finalizing_snapshot_boundaries(
+    repository, count: int
+) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    samples = _samples(count)
+    evaluation = evaluate_contract(samples, 30)
+    run_id = repo.start(ScanTarget(1, 1), 30)
+    observed = int(count > 0)
+    repo.update_progress(run_id, "filtering", observed, count, 0, 0, 0, 0)
+    if count:
+        repo.update_progress(run_id, "page_comparison", observed, count, count, count, 0, 0)
+    repo.update_progress(run_id, "finalizing", observed, count, count, count, 0, 0)
+
+    repo.complete(
+        run_id,
+        samples,
+        evaluation,
+        observed_response_count=observed + 1,
+        candidate_count=count,
+    )
+
+    run = repo.get(run_id)["run"]
+    assert run["state"] == ("validated" if count == 30 else "insufficient_samples")
+    assert run["stage"] == "finished"
 
 
 def test_concurrent_progress_updates_never_commit_a_regression(repository) -> None:  # type: ignore[no-untyped-def]

@@ -200,18 +200,23 @@ class ErrorContractRepository:
             try:
                 connection.execute("BEGIN IMMEDIATE")
                 run = connection.execute(
-                    """SELECT state, requested_samples, observed_response_count,
-                              candidate_count, valid_sample_count, matched_count,
+                    """SELECT state, stage, requested_samples,
+                              observed_response_count, candidate_count,
+                              valid_sample_count, matched_count,
                               mismatch_count, missing_count
                        FROM error_contract_discovery_runs WHERE id=?""",
                     (run_id,),
                 ).fetchone()
                 if run is None or run[0] != "running":
                     raise ErrorContractConflict("Error contract run is not running")
+                if run[1] != "finalizing":
+                    raise ErrorContractConflict(
+                        "Error contract run is not ready to complete"
+                    )
                 if (
                     observed_response_count < 0
                     or candidate_count < 0
-                    or candidate_count < len(samples)
+                    or observed_response_count < int(run[3])
                 ):
                     raise ErrorContractConflict(
                         "Error contract observation counts are invalid"
@@ -221,21 +226,31 @@ class ErrorContractRepository:
                 ):
                     raise ErrorContractConflict("Error contract sample order is invalid")
 
-                recomputed = evaluate_contract(samples, int(run[1]))
-                final_counts = (
-                    observed_response_count,
-                    candidate_count,
+                identities = {
+                    (sample.item_id.strip(), normalize_error_text(sample.interface_error_text))
+                    for sample in samples
+                }
+                if len(identities) != len(samples):
+                    raise ErrorContractConflict("Error contract sample identity is invalid")
+
+                requested_samples = int(run[2])
+                recomputed = evaluate_contract(samples, requested_samples)
+                evidence_counts = (
                     recomputed.valid_sample_count,
                     recomputed.matched_count,
                     recomputed.mismatch_count,
                     recomputed.missing_count,
                 )
-                if any(
-                    new < int(old)
-                    for new, old in zip(final_counts, run[2:], strict=True)
+                if (
+                    candidate_count != int(run[4])
+                    or evidence_counts != tuple(int(value) for value in run[5:9])
+                    or candidate_count != len(samples)
+                    or candidate_count
+                    != recomputed.valid_sample_count + recomputed.missing_count
+                    or candidate_count > requested_samples
                 ):
                     raise ErrorContractConflict(
-                        "Error contract completion cannot regress progress"
+                        "Error contract completion does not match finalizing progress"
                     )
                 if evaluation != recomputed:
                     raise ErrorContractConflict(
@@ -307,7 +322,7 @@ class ErrorContractRepository:
                            missing_count=?, contract_method=?, contract_path=?,
                            response_field_path=?, contract_fingerprint_sha256=?,
                            completed_at=?
-                       WHERE id=? AND state='running'""",
+                       WHERE id=? AND state='running' AND stage='finalizing'""",
                     (
                         evaluation.state,
                         observed_response_count,
