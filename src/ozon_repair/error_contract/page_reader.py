@@ -218,16 +218,13 @@ class SellerPageEvidenceReader:
         return visible
 
     async def _controlled_id(self, disclosure: Any, deadline: float) -> str:
-        relations: list[str] = []
-        for attribute in ("aria-controls", "aria-describedby"):
-            value = await disclosure.get_attribute(
-                attribute, timeout=self._remaining_ms(deadline)
-            )
-            if value is not None and value.strip():
-                relations.append(value.strip())
-        if len(relations) != 1 or _SAFE_ELEMENT_ID.fullmatch(relations[0]) is None:
+        value = await disclosure.get_attribute(
+            "aria-controls", timeout=self._remaining_ms(deadline)
+        )
+        controlled_id = value.strip() if value is not None else ""
+        if _SAFE_ELEMENT_ID.fullmatch(controlled_id) is None:
             raise _EvidenceContractViolation("container_unavailable")
-        return relations[0]
+        return controlled_id
 
     @classmethod
     def _verify_product_url(cls, page: Any, expected_path: str) -> None:

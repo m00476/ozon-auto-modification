@@ -469,14 +469,15 @@ async def test_disclosure_requires_one_safe_controlled_container_id(
 
 
 @pytest.mark.asyncio
-async def test_aria_describedby_can_bind_the_error_container() -> None:
+async def test_aria_describedby_help_text_cannot_bind_the_error_container() -> None:
     page = FakePage(
         disclosures=[Node("商品中的错误", attributes={"aria-describedby": "error-panel"})]
     )
 
-    evidence = await SellerPageEvidenceReader().read(page, candidate())
+    with pytest.raises(PageEvidenceError, match="error container is unavailable"):
+        await SellerPageEvidenceReader().read(page, candidate())
 
-    assert evidence.visible_error_texts == ("名称错误",)
+    assert not any(call[0] == "locator" for call in page.interactions)
 
 
 @pytest.mark.asyncio
