@@ -347,6 +347,87 @@ async def test_successful_business_json_without_candidate_still_counts() -> None
 
 
 @pytest.mark.asyncio
+async def test_list_page_identity_uses_all_product_identities_and_ignores_volatile_fields(
+) -> None:
+    page = EventPage()
+    observer = SellerErrorNetworkObserver(TitleErrorEvidenceExtractor())
+    products = [
+        {"item_id": "101", "part_item": {"offer_id": "offer-101"}},
+        {"item_id": 202, "part_item": {"offer_id": "offer-202"}},
+    ]
+
+    async with observer.capture(page) as observed:
+        await page.emit(
+            "response",
+            EventResponse(
+                url=(
+                    "https://seller.ozon.ru/api/v1/products/list-by-filter"
+                    "?cursor=volatile-secret"
+                ),
+                body={"cursor": "page-one", "total_items": 999, "products": products},
+            ),
+        )
+        await asyncio.sleep(0)
+        observed.drain_new_candidates()
+        first = await observer.read(page)
+
+        await page.emit(
+            "response",
+            EventResponse(
+                url="https://seller.ozon.ru/api/v1/products/list-by-filter?__rr=2",
+                body={
+                    "cursor": "changed",
+                    "total_items": 2,
+                    "products": list(reversed(products)),
+                },
+            ),
+        )
+        await asyncio.sleep(0)
+        observed.drain_new_candidates()
+        second = await observer.read(page)
+
+    assert first == second
+    assert first.startswith("seller-list-products-sha256:")
+    assert "101" not in first
+    assert "offer-101" not in first
+    assert "volatile" not in first
+    with pytest.raises(RuntimeError, match="stable identity is unavailable"):
+        await observer.read(page)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "products",
+    [
+        [],
+        [{"item_id": "101", "part_item": {}}],
+        [
+            {"item_id": "101", "part_item": {"offer_id": "offer-a"}},
+            {"item_id": "101", "part_item": {"offer_id": "offer-b"}},
+        ],
+    ],
+)
+async def test_list_page_identity_fails_closed_on_missing_or_ambiguous_products(
+    products: list[dict[str, object]],
+) -> None:
+    page = EventPage()
+    observer = SellerErrorNetworkObserver(TitleErrorEvidenceExtractor())
+
+    async with observer.capture(page) as observed:
+        await page.emit(
+            "response",
+            EventResponse(
+                url="https://seller.ozon.ru/api/v1/products/list-by-filter",
+                body={"products": products},
+            ),
+        )
+        await asyncio.sleep(0)
+        observed.drain_new_candidates()
+        with pytest.raises(RuntimeError, match="stable identity is unavailable"):
+            await observer.read(page)
+
+
+@pytest.mark.asyncio
 async def test_extractor_limit_failure_is_safely_raised_at_capture_boundary() -> None:
     page = EventPage()
     secret = "raw-secret-payload"

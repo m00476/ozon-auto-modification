@@ -16,7 +16,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from playwright.async_api import async_playwright
-from pydantic import BaseModel, Field, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator
 
 from ozon_repair.browser.company_observer import CompanyObservationFailed
 from ozon_repair.browser.native_chrome import NativeChromeLauncher
@@ -138,10 +138,26 @@ class SellerApiShadowRequest(BaseModel):
 
 
 class ErrorContractDiscoveryRequest(BaseModel):
+    model_config = ConfigDict(strict=True)
+
     account_id: Literal[1]
     shop_id: Literal[1]
     requested_samples: Literal[30]
     confirmed: Literal[True]
+
+    @field_validator("account_id", "shop_id", "requested_samples", mode="before")
+    @classmethod
+    def require_integer_json_values(cls, value: object) -> object:
+        if type(value) is not int:
+            raise ValueError("fixed discovery integer fields must be JSON integers")
+        return value
+
+    @field_validator("confirmed", mode="before")
+    @classmethod
+    def require_boolean_confirmation(cls, value: object) -> object:
+        if type(value) is not bool:
+            raise ValueError("discovery confirmation must be a JSON boolean")
+        return value
 
 
 @dataclass(frozen=True)
@@ -432,12 +448,12 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         result = await dependencies.error_contract_discovery.discover(  # type: ignore[union-attr]
             ScanTarget(1, 1)
         )
-        return redactor.redact(result)
+        return result
 
     @app.get("/api/error-contract-discoveries/{run_id}")
     async def error_contract_discovery_detail(run_id: int = ApiPath(ge=1)):
         result = dependencies.error_contract_discovery.get(run_id)  # type: ignore[union-attr]
-        return redactor.redact(result)
+        return result
 
     @app.post("/api/control/candidates")
     async def generate_candidates(

@@ -203,7 +203,9 @@ class ErrorContractDiscoveryService:
         )
         self.guard = guard or ReadOnlyDiscoveryGuard()
         self.page_reader = page_reader or SellerPageEvidenceReader()
-        self.list_navigator = list_navigator or SellerErrorListNavigator()
+        self.list_navigator = list_navigator or SellerErrorListNavigator(
+            identity_reader=self.network_observer  # type: ignore[arg-type]
+        )
         self.sleep = sleep
         self.redact = redact or (lambda value: str(redact_value(value)))
         self.response_wait_attempts = response_wait_attempts

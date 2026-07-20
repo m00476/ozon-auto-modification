@@ -1,6 +1,8 @@
 """Passive, redacted observation of Seller business JSON responses."""
 
 import asyncio
+import hashlib
+import json
 import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -38,6 +40,7 @@ _STATIC_SUFFIXES = (
     ".woff",
     ".woff2",
 )
+_SELLER_LIST_PATH = "/api/v1/products/list-by-filter"
 
 
 class SellerResponseObservationError(RuntimeError):
@@ -62,6 +65,10 @@ class ObservationBuffer:
     _failure: SellerResponseObservationError | None = field(
         default=None, init=False, repr=False
     )
+    _page_identities: dict[int, str | None] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _page_identity_cursor: int = field(default=0, init=False, repr=False)
 
     def drain_new_candidates(
         self, *, after_sequence: int = 0
@@ -100,6 +107,23 @@ class ObservationBuffer:
         self, sequence: int, candidates: tuple[ResponseCandidate, ...]
     ) -> None:
         self._settled[sequence] = candidates
+
+    def _mark_page_identity(self, sequence: int, identity: str | None) -> None:
+        self._page_identities[sequence] = identity
+
+    def consume_page_identity(self) -> str:
+        pending = [
+            (sequence, identity)
+            for sequence, identity in self._page_identities.items()
+            if sequence >= self._page_identity_cursor
+        ]
+        if not pending:
+            raise RuntimeError("seller list stable identity is unavailable")
+        self._page_identity_cursor = max(sequence for sequence, _ in pending) + 1
+        identities = {identity for _, identity in pending if identity is not None}
+        if any(identity is None for _, identity in pending) or len(identities) != 1:
+            raise RuntimeError("seller list stable identity is unavailable")
+        return identities.pop()
 
     def _fail_safely(self) -> None:
         if self._failure is None:
@@ -145,12 +169,26 @@ class SellerErrorNetworkObserver:
         self._expected_port = parsed_origin.port
         self._response_timeout_seconds = float(response_timeout_seconds)
         self._max_response_events = max_response_events
+        self._active_buffer: ObservationBuffer | None = None
+
+    async def read(self, page: object) -> str:
+        """Return one identity proven inside the currently active capture."""
+
+        del page
+        if self._active_buffer is None:
+            raise RuntimeError("seller list stable identity is unavailable")
+        return self._active_buffer.consume_page_identity()
 
     @asynccontextmanager
     async def capture(self, page: object) -> AsyncIterator[ObservationBuffer]:
         """Attach before navigation, detach on exit, then drain response tasks."""
 
         observed = ObservationBuffer()
+        if self._active_buffer is not None:
+            raise SellerResponseObservationError(
+                "seller response observation failed within safe limits"
+            )
+        self._active_buffer = observed
         pending: set[asyncio.Task[None]] = set()
         next_sequence = 0
         accepting_responses = True
@@ -198,7 +236,10 @@ class SellerErrorNetworkObserver:
             except BaseException as error:
                 detach_error = error
             finally:
-                await self._drain_pending(pending, observed)
+                try:
+                    await self._drain_pending(pending, observed)
+                finally:
+                    self._active_buffer = None
 
         if observed._failure is not None:
             cause = detach_error or body_error
@@ -250,7 +291,11 @@ class SellerErrorNetworkObserver:
             observed._mark_observed(sequence)
             try:
                 request = response.request  # type: ignore[attr-defined]
-                method = str(request.method)
+                method = str(request.method).strip().upper()
+                if path == _SELLER_LIST_PATH and method == "POST":
+                    observed._mark_page_identity(
+                        sequence, _list_page_identity(payload)
+                    )
                 candidates = self._extractor.extract(
                     payload,
                     method=method,
@@ -310,3 +355,41 @@ class SellerErrorNetworkObserver:
         if expected_port is None and self._expected_scheme == "https":
             return port in (None, 443)
         return port == expected_port
+
+
+def _list_page_identity(payload: object) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    products = payload.get("products")
+    if not isinstance(products, list) or not products:
+        return None
+    identities: set[tuple[str, str]] = set()
+    items: dict[str, str] = {}
+    offers: dict[str, str] = {}
+    for product in products:
+        if not isinstance(product, dict):
+            return None
+        item_id = _safe_identity(product.get("item_id"))
+        part_item = product.get("part_item")
+        if not isinstance(part_item, dict):
+            return None
+        offer_id = _safe_identity(part_item.get("offer_id"))
+        if item_id is None or offer_id is None:
+            return None
+        if item_id in items and items[item_id] != offer_id:
+            return None
+        if offer_id in offers and offers[offer_id] != item_id:
+            return None
+        items[item_id] = offer_id
+        offers[offer_id] = item_id
+        identities.add((item_id, offer_id))
+    canonical = json.dumps(sorted(identities), ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"seller-list-products-sha256:{digest}"
+
+
+def _safe_identity(value: object) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    normalized = str(value).strip()
+    return normalized or None

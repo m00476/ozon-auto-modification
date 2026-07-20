@@ -9,7 +9,11 @@ from ozon_repair.error_contract.service import (
     ErrorContractDiscoveryFailed,
     ErrorContractDiscoveryRejected,
 )
-from ozon_repair.main import AppDependencies, create_app
+from ozon_repair.main import (
+    AppDependencies,
+    build_production_dependencies,
+    create_app,
+)
 from ozon_repair.repositories.error_contracts import ErrorContractConflict
 
 
@@ -22,14 +26,32 @@ class DiscoverySpy:
         self.calls.append(target)
         if self.error is not None:
             raise self.error
-        return {"run": {"id": 7, "state": "validated"}, "samples": []}
+        return {
+            "run": {
+                "id": 7,
+                "state": "validated",
+                "accepted": True,
+                "completed_at": None,
+            },
+            "samples": [],
+        }
 
     def get(self, run_id: int) -> dict[str, object]:
         if run_id == 404:
             raise KeyError(run_id)
         return {
-            "run": {"id": run_id, "state": "validated"},
-            "samples": [{"interface_text_sha256": "safe-hash"}],
+            "run": {
+                "id": run_id,
+                "state": "validated",
+                "accepted": False,
+                "error_type": None,
+            },
+            "samples": [
+                {
+                    "interface_text_sha256": "safe-hash",
+                    "contains_title_keyword": True,
+                }
+            ],
         }
 
 
@@ -72,9 +94,13 @@ def test_discovery_post_requires_csrf_and_exact_fixed_confirmation(tmp_path) -> 
     assert spy.calls == []
     for invalid in (
         _payload(account_id=2),
+        _payload(account_id=True),
         _payload(shop_id=2),
+        _payload(shop_id=True),
         _payload(requested_samples=29),
+        _payload(requested_samples="30"),
         _payload(confirmed=False),
+        _payload(confirmed=1),
     ):
         response = web.post(
             "/api/error-contract-discoveries",
@@ -105,7 +131,14 @@ def test_discovery_post_calls_injected_service_once_with_fixed_target(tmp_path) 
     )
 
     assert response.status_code == 200
-    assert response.json()["run"] == {"id": "7", "state": "validated"}
+    assert response.json()["run"] == {
+        "id": 7,
+        "state": "validated",
+        "accepted": True,
+        "completed_at": None,
+    }
+    assert type(response.json()["run"]["id"]) is int
+    assert type(response.json()["run"]["accepted"]) is bool
     assert spy.calls == [ScanTarget(1, 1)]
 
 
@@ -115,7 +148,20 @@ def test_discovery_get_returns_isolated_safe_detail_and_validates_id(tmp_path) -
     response = web.get("/api/error-contract-discoveries/7")
 
     assert response.status_code == 200
-    assert response.json()["samples"] == [{"interface_text_sha256": "safe-hash"}]
+    assert response.json()["run"] == {
+        "id": 7,
+        "state": "validated",
+        "accepted": False,
+        "error_type": None,
+    }
+    assert response.json()["samples"] == [
+        {
+            "interface_text_sha256": "safe-hash",
+            "contains_title_keyword": True,
+        }
+    ]
+    assert type(response.json()["run"]["id"]) is int
+    assert type(response.json()["samples"][0]["contains_title_keyword"]) is bool
     assert "raw_response" not in response.text
     assert web.get("/api/error-contract-discoveries/0").status_code == 422
     assert web.get("/api/error-contract-discoveries/404").status_code == 404
@@ -151,3 +197,12 @@ def test_discovery_failures_use_safe_redacted_json(
     assert response.status_code == status
     assert "secret" not in response.text
     assert response.headers["content-type"].startswith("application/json")
+
+
+def test_production_discovery_binds_navigator_to_observer_identity_reader(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    dependencies = build_production_dependencies(AppSettings(data_dir=tmp_path))
+    service = dependencies.error_contract_discovery
+
+    assert service.list_navigator._identity_reader is service.network_observer
