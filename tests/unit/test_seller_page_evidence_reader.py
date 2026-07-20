@@ -1,12 +1,12 @@
 import asyncio
 import re
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 
 import pytest
 
 from ozon_repair.error_contract.models import ResponseCandidate
 from ozon_repair.error_contract.page_reader import (
-    ERROR_CONTAINER_SELECTOR,
     ERROR_ITEM_SELECTOR,
     PageEvidenceError,
     SellerPageEvidenceReader,
@@ -30,6 +30,9 @@ def candidate(
 class Node:
     text: str = ""
     visible: bool = True
+    visible_after: int = 0
+    attributes: dict[str, str] = field(default_factory=dict)
+    visibility_checks: int = 0
 
 
 class FakeLocator:
@@ -48,7 +51,9 @@ class FakeLocator:
 
     async def is_visible(self, *, timeout: int) -> bool:
         self.page.interactions.append(("is_visible", self.name, timeout))
-        return self.nodes[0].visible
+        node = self.nodes[0]
+        node.visibility_checks += 1
+        return node.visible and node.visibility_checks > node.visible_after
 
     async def click(self, *, timeout: int) -> None:
         self.page.interactions.append(("click", self.name, timeout))
@@ -58,6 +63,10 @@ class FakeLocator:
     async def inner_text(self, *, timeout: int) -> str:
         self.page.interactions.append(("inner_text", self.name, timeout))
         return self.nodes[0].text
+
+    async def get_attribute(self, name: str, *, timeout: int) -> str | None:
+        self.page.interactions.append(("get_attribute", self.name, name, timeout))
+        return self.nodes[0].attributes.get(name)
 
     def locator(self, selector: str) -> "FakeLocator":
         self.page.interactions.append(("locator", self.name, selector))
@@ -77,20 +86,32 @@ class FakePage:
         self,
         *,
         url: str = "https://seller.ozon.ru/app/products/12345/edit/general-info",
+        urls: list[str] | None = None,
         offers: list[Node] | None = None,
         disclosures: list[Node] | None = None,
         containers: list[Node] | None = None,
         items: list[Node] | None = None,
     ) -> None:
-        self.url = url
+        self._urls = [url] if urls is None else urls
+        self._url_reads = 0
         self.offers = [Node("offer-7")] if offers is None else offers
-        self.disclosures = [Node("商品中的错误")] if disclosures is None else disclosures
+        self.disclosures = (
+            [Node("商品中的错误", attributes={"aria-controls": "error-panel"})]
+            if disclosures is None
+            else disclosures
+        )
         self.containers = [Node()] if containers is None else containers
         self.items = [Node("名称错误")] if items is None else items
         self.interactions: list[tuple[object, ...]] = []
         self.dangerous_calls: list[str] = []
         self.goto_error: BaseException | None = None
         self.click_error: BaseException | None = None
+
+    @property
+    def url(self) -> str:
+        index = min(self._url_reads, len(self._urls) - 1)
+        self._url_reads += 1
+        return self._urls[index]
 
     async def goto(self, url: str, *, wait_until: str, timeout: int) -> None:
         self.interactions.append(("goto", url, wait_until, timeout))
@@ -107,7 +128,7 @@ class FakePage:
 
     def locator(self, selector: str) -> FakeLocator:
         self.interactions.append(("locator", selector))
-        if selector == ERROR_CONTAINER_SELECTOR:
+        if selector == '[id="error-panel"]':
             return FakeLocator(self, "container", self.containers)
         raise AssertionError(f"unexpected selector: {selector}")
 
@@ -146,6 +167,7 @@ async def test_reads_all_visible_errors_in_dom_order_normalized_and_deduplicated
             Node("更正"),
             Node("名称 错误"),
             Node("尺寸\n错误"),
+            Node("不要读取的控制文本", attributes={"role": "button"}),
             Node("隐藏错误", visible=False),
             Node("关闭"),
         ]
@@ -162,9 +184,66 @@ async def test_reads_all_visible_errors_in_dom_order_normalized_and_deduplicated
         "domcontentloaded",
         10_000,
     )
-    assert [call[0] for call in page.interactions].count("click") == 1
-    assert ("click", "disclosure[0]", 10_000) in page.interactions
+    click_calls = [call for call in page.interactions if call[0] == "click"]
+    assert len(click_calls) == 1
+    assert click_calls[0][1] == "disclosure[0]"
+    assert 0 < click_calls[0][2] <= 10_000
+    assert [call[0] for call in page.interactions].count("goto") == 1
+    assert set(call[0] for call in page.interactions) <= {
+        "goto",
+        "get_by_text",
+        "count",
+        "nth",
+        "is_visible",
+        "get_attribute",
+        "click",
+        "locator",
+        "inner_text",
+    }
     assert page.dangerous_calls == []
+
+
+@pytest.mark.asyncio
+async def test_waits_for_delayed_offer_disclosure_and_controlled_container() -> None:
+    page = FakePage(
+        offers=[Node("offer-7", visible_after=2)],
+        disclosures=[
+            Node(
+                "商品中的错误:2",
+                visible_after=2,
+                attributes={"aria-controls": "error-panel"},
+            )
+        ],
+        containers=[Node(visible_after=2)],
+    )
+
+    evidence = await SellerPageEvidenceReader(timeout_ms=500).read(page, candidate())
+
+    assert evidence.visible_error_texts == ("名称错误",)
+    assert page.offers[0].visibility_checks >= 3
+    assert page.disclosures[0].visibility_checks >= 3
+    assert page.containers[0].visibility_checks >= 3
+
+
+@pytest.mark.asyncio
+async def test_one_total_deadline_is_shared_across_all_wait_stages() -> None:
+    page = FakePage(
+        offers=[Node("offer-7", visible_after=3)],
+        disclosures=[
+            Node(
+                "商品中的错误",
+                visible_after=3,
+                attributes={"aria-controls": "error-panel"},
+            )
+        ],
+        containers=[Node(visible_after=8)],
+    )
+    started = time.monotonic()
+
+    with pytest.raises(PageEvidenceError, match=r"error (disclosure|container) is unavailable"):
+        await SellerPageEvidenceReader(timeout_ms=100).read(page, candidate())
+
+    assert time.monotonic() - started < 0.25
 
 
 @pytest.mark.asyncio
@@ -208,6 +287,15 @@ async def test_disclosure_prefix_with_business_error_content_is_not_filtered() -
 
 
 @pytest.mark.asyncio
+async def test_similar_business_error_content_is_preserved() -> None:
+    page = FakePage(items=[Node("关闭原因是商品名称错误"), Node("更正前请修复名称")])
+
+    evidence = await SellerPageEvidenceReader().read(page, candidate())
+
+    assert evidence.visible_error_texts == ("关闭原因是商品名称错误", "更正前请修复名称")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("item_id", ["", " ", "12/../../login", "１２３", "abc", "1?x=2"])
 async def test_item_id_must_be_nonempty_ascii_digits(item_id: str) -> None:
     page = FakePage()
@@ -231,6 +319,30 @@ async def test_non_string_item_id_is_safely_rejected() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("offer_id", ["", "   ", "x" * 257, re.compile("offer"), None])
+async def test_offer_id_must_be_a_reasonable_nonblank_string(offer_id: object) -> None:
+    page = FakePage()
+    invalid = candidate()
+    object.__setattr__(invalid, "offer_id", offer_id)
+
+    with pytest.raises(PageEvidenceError, match="invalid offer identity"):
+        await SellerPageEvidenceReader().read(page, invalid)
+
+    assert page.interactions == []
+
+
+@pytest.mark.asyncio
+async def test_offer_regex_metacharacters_are_an_exact_literal() -> None:
+    offer_id = ".*[]()"
+    page = FakePage(offers=[Node(offer_id)])
+
+    evidence = await SellerPageEvidenceReader().read(page, candidate(offer_id=offer_id))
+
+    assert evidence.offer_id == offer_id
+    assert ("get_by_text", offer_id, True) in page.interactions
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "url",
     [
@@ -248,12 +360,26 @@ async def test_redirect_origin_login_or_path_mismatch_fails_closed(url: str) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("safe_reads", [1, 2, 3])
+async def test_spa_url_drift_at_each_security_checkpoint_fails_closed(safe_reads: int) -> None:
+    expected = "https://seller.ozon.ru/app/products/12345/edit/general-info"
+    page = FakePage(urls=[*([expected] * safe_reads), "https://seller.ozon.ru/login"])
+
+    with pytest.raises(PageEvidenceError, match="unexpected product page"):
+        await SellerPageEvidenceReader().read(page, candidate())
+
+    assert [call[0] for call in page.interactions].count("goto") == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "offers", [[], [Node("offer-7"), Node("offer-7")], [Node("offer-7", visible=False)]]
 )
 async def test_offer_must_be_exactly_one_visible_match(offers: list[Node]) -> None:
     with pytest.raises(PageEvidenceError, match="offer identity is unavailable"):
-        await SellerPageEvidenceReader().read(FakePage(offers=offers), candidate())
+        await SellerPageEvidenceReader(timeout_ms=50).read(
+            FakePage(offers=offers), candidate()
+        )
 
 
 @pytest.mark.asyncio
@@ -282,9 +408,46 @@ async def test_disclosure_must_be_one_visible_match(disclosures: list[Node]) -> 
     page = FakePage(disclosures=disclosures)
 
     with pytest.raises(PageEvidenceError, match="error disclosure is unavailable"):
-        await SellerPageEvidenceReader().read(page, candidate())
+        await SellerPageEvidenceReader(timeout_ms=50).read(page, candidate())
 
     assert not any(call[0] == "click" for call in page.interactions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "attributes",
+    [{}, {"aria-controls": "error-panel other"}, {"aria-describedby": "bad id"}],
+)
+async def test_disclosure_requires_one_safe_controlled_container_id(
+    attributes: dict[str, str],
+) -> None:
+    page = FakePage(disclosures=[Node("商品中的错误", attributes=attributes)])
+
+    with pytest.raises(PageEvidenceError, match="error container is unavailable"):
+        await SellerPageEvidenceReader(timeout_ms=50).read(page, candidate())
+
+
+@pytest.mark.asyncio
+async def test_aria_describedby_can_bind_the_error_container() -> None:
+    page = FakePage(
+        disclosures=[Node("商品中的错误", attributes={"aria-describedby": "error-panel"})]
+    )
+
+    evidence = await SellerPageEvidenceReader().read(page, candidate())
+
+    assert evidence.visible_error_texts == ("名称错误",)
+
+
+@pytest.mark.asyncio
+async def test_unrelated_visible_error_dialog_is_never_queried_or_read() -> None:
+    page = FakePage(items=[Node("受控容器错误")])
+    page.unrelated_visible_dialog_text = "无关弹窗秘密"
+
+    evidence = await SellerPageEvidenceReader().read(page, candidate())
+
+    assert evidence.visible_error_texts == ("受控容器错误",)
+    assert ("locator", '[id="error-panel"]') in page.interactions
+    assert not any("dialog" in str(part) for call in page.interactions for part in call)
 
 
 @pytest.mark.asyncio
@@ -323,6 +486,20 @@ async def test_lower_layer_page_evidence_error_is_safely_redacted(failure_point:
     assert str(captured.value) == "seller page evidence read failed"
     assert "secret" not in str(captured.value)
     assert captured.value.__cause__ is None
+    assert captured.value.__context__ is None
+
+
+@pytest.mark.asyncio
+async def test_runtime_error_is_redacted_without_context_or_cause() -> None:
+    page = FakePage()
+    page.goto_error = RuntimeError("secret-token")
+
+    with pytest.raises(PageEvidenceError) as captured:
+        await SellerPageEvidenceReader().read(page, candidate())
+
+    assert str(captured.value) == "seller page evidence read failed"
+    assert captured.value.__cause__ is None
+    assert captured.value.__context__ is None
 
 
 @pytest.mark.asyncio
