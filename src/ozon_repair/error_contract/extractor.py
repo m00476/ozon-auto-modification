@@ -90,19 +90,6 @@ _SENSITIVE_KEY_PAIRS = frozenset(
         ("session", "token"),
     }
 )
-_ERROR_CONTAINER_END_WORDS = frozenset(
-    {
-        "error",
-        "errors",
-        "issue",
-        "issues",
-        "mismatch",
-        "mismatches",
-        "validation",
-        "violation",
-        "violations",
-    }
-)
 
 
 class EvidenceExtractionError(RuntimeError):
@@ -302,7 +289,7 @@ def _is_structured_error_object(payload: dict[object, object]) -> bool:
 def _is_sensitive_key(key: str) -> bool:
     normalized = _KEY_SEPARATOR.sub("", key.lower())
     words = _key_words(key)
-    if words and words[-1] in _ERROR_CONTAINER_END_WORDS:
+    if _is_error_scope_key(key):
         return False
     adjacent_pairs = set(zip(words, words[1:], strict=False))
     return (

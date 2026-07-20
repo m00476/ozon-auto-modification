@@ -357,7 +357,21 @@ def test_tokenized_composite_sensitive_keys_are_not_traversed(
     assert "PRIVATE" not in repr(result)
 
 
-@pytest.mark.parametrize("container_key", ["cookie_errors", "passwordErrors"])
+@pytest.mark.parametrize(
+    "container_key",
+    [
+        "password_error",
+        "cookieErrors",
+        "password_issue",
+        "cookieIssues",
+        "password_violation",
+        "cookieViolations",
+        "password_mismatch",
+        "cookieMismatches",
+        "password_validation",
+        "passwordValidations",
+    ],
+)
 def test_sensitive_named_error_containers_are_not_skipped(container_key: str) -> None:
     payload = {
         "item_id": "1",
