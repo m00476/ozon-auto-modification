@@ -43,7 +43,9 @@ async def test_default_navigator_never_treats_unknown_query_as_page_identity(
         url=f"https://seller.ozon.ru/app/products/?{query}",
     ) as page:
         with pytest.raises(RuntimeError, match="stable identity is unavailable"):
-            await SellerErrorListNavigator().page_signature(page)
+            await SellerErrorListNavigator().page_signature(
+                page, after_sequence=0
+            )
 
 
 @pytest.mark.asyncio
@@ -58,4 +60,6 @@ async def test_default_navigator_signature_fails_without_verified_reader() -> No
         url="https://seller.ozon.ru/app/products/?filter=errors",
     ) as page:
         with pytest.raises(RuntimeError, match="stable identity is unavailable"):
-            await SellerErrorListNavigator().page_signature(page)
+            await SellerErrorListNavigator().page_signature(
+                page, after_sequence=0
+            )

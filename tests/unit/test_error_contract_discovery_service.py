@@ -225,7 +225,10 @@ class FakeNavigator:
         self.page_index += 1
         return True
 
-    async def page_signature(self, page) -> str | None:  # type: ignore[no-untyped-def]
+    async def page_signature(  # type: ignore[no-untyped-def]
+        self, page, *, after_sequence: int
+    ) -> str | None:
+        assert after_sequence >= 0
         self.signature_calls += 1
         if self.page_index >= len(self.signatures):
             return None
@@ -458,6 +461,53 @@ async def test_wait_ignores_unsettled_arrival_before_page_baseline() -> None:
     observed._mark_observed(0)
     observed._settle(0, (candidate(1),))
     assert observed.drain_new_candidates(after_sequence=baseline) == ()
+
+
+@pytest.mark.asyncio
+async def test_page_identity_uses_same_baseline_as_candidate_drain() -> None:
+    rig = Rig()
+    observed = ObservationBuffer()
+    observed._mark_arrived(0)
+    observed._mark_observed(0)
+    observed._mark_page_identity(0, "initial-page")
+    observed._settle(0, (candidate(1),))
+    observed.drain_new_candidates()
+    assert observed.consume_page_identity(after_sequence=0) == "initial-page"
+
+    observed._mark_arrived(1)
+    baseline = observed.arrival_watermark
+    observed._mark_arrived(2)
+    observed._mark_observed(2)
+    observed._mark_page_identity(2, "new-page")
+    observed._settle(2, (candidate(3),))
+    observed._mark_observed(1)
+    observed._mark_page_identity(1, "late-old-page")
+    observed._settle(1, (candidate(2),))
+
+    class BaselineIdentityNavigator:
+        def __init__(self) -> None:
+            self.baselines: list[int] = []
+
+        async def page_signature(
+            self, page: object, *, after_sequence: int
+        ) -> str:
+            self.baselines.append(after_sequence)
+            return observed.consume_page_identity(after_sequence=after_sequence)
+
+    navigator = BaselineIdentityNavigator()
+    service = rig.service()
+    service.list_navigator = navigator  # type: ignore[assignment]
+
+    values = await service._wait_and_drain(observed, baseline)
+    seen = {"initial-page"}
+    await service._record_page_signature(rig.page, seen, baseline)
+
+    assert [value.item_id for value in values] == ["3"]
+    assert seen == {"initial-page", "new-page"}
+    assert navigator.baselines == [baseline]
+    observed._mark_page_identity(1, "late-old-page-after-consume")
+    with pytest.raises(RuntimeError, match="stable identity is unavailable"):
+        observed.consume_page_identity(after_sequence=0)
 
 
 @pytest.mark.asyncio
@@ -703,7 +753,9 @@ async def test_response_timeout_after_advance_fails() -> None:
     rig = Rig()
 
     class NoResponseNavigator:
-        async def page_signature(self, page) -> str:  # type: ignore[no-untyped-def]
+        async def page_signature(  # type: ignore[no-untyped-def]
+            self, page, *, after_sequence: int
+        ) -> str:
             return "page-1"
 
         async def advance(self, page) -> bool:  # type: ignore[no-untyped-def]
@@ -723,7 +775,9 @@ async def test_navigator_exception_records_failed() -> None:
     rig = Rig()
 
     class BrokenNavigator:
-        async def page_signature(self, page) -> str:  # type: ignore[no-untyped-def]
+        async def page_signature(  # type: ignore[no-untyped-def]
+            self, page, *, after_sequence: int
+        ) -> str:
             return "page-1"
 
         async def advance(self, page) -> bool:  # type: ignore[no-untyped-def]
@@ -853,7 +907,10 @@ def test_public_package_exports_discovery_service_and_errors() -> None:
 @pytest.mark.asyncio
 async def test_default_navigator_accepts_explicit_verified_identity_reader() -> None:
     class VerifiedReader:
-        async def read(self, page) -> str:  # type: ignore[no-untyped-def]
+        async def read(  # type: ignore[no-untyped-def]
+            self, page, *, after_sequence: int
+        ) -> str:
+            assert after_sequence == 7
             return "  items:101:offer-a | 202:offer-b  "
 
     page = type(
@@ -863,7 +920,7 @@ async def test_default_navigator_accepts_explicit_verified_identity_reader() -> 
     )()
     navigator = SellerErrorListNavigator(identity_reader=VerifiedReader())
 
-    signature = await navigator.page_signature(page)
+    signature = await navigator.page_signature(page, after_sequence=7)
 
     assert signature == "items:101:offer-a | 202:offer-b"
 
@@ -871,7 +928,9 @@ async def test_default_navigator_accepts_explicit_verified_identity_reader() -> 
 @pytest.mark.asyncio
 async def test_default_navigator_rejects_empty_verified_identity() -> None:
     class EmptyReader:
-        async def read(self, page) -> str:  # type: ignore[no-untyped-def]
+        async def read(  # type: ignore[no-untyped-def]
+            self, page, *, after_sequence: int
+        ) -> str:
             return "  \t "
 
     page = type("Page", (), {"url": "https://seller.ozon.ru/app/products/?__rr=1"})()
@@ -879,7 +938,7 @@ async def test_default_navigator_rejects_empty_verified_identity() -> None:
     with pytest.raises(RuntimeError, match="stable identity is unavailable"):
         await SellerErrorListNavigator(
             identity_reader=EmptyReader()
-        ).page_signature(page)
+        ).page_signature(page, after_sequence=0)
 
 
 @pytest.mark.asyncio
@@ -888,7 +947,9 @@ async def test_default_navigator_rejects_non_string_verified_identity(
     raw_identity: object,
 ) -> None:
     class InvalidReader:
-        async def read(self, page) -> object:  # type: ignore[no-untyped-def]
+        async def read(  # type: ignore[no-untyped-def]
+            self, page, *, after_sequence: int
+        ) -> object:
             return raw_identity
 
     page = type("Page", (), {"url": "https://seller.ozon.ru/app/products/"})()
@@ -896,7 +957,7 @@ async def test_default_navigator_rejects_non_string_verified_identity(
     with pytest.raises(RuntimeError, match="stable identity is unavailable"):
         await SellerErrorListNavigator(
             identity_reader=InvalidReader()  # type: ignore[arg-type]
-        ).page_signature(page)
+        ).page_signature(page, after_sequence=0)
 
 
 @pytest.mark.asyncio

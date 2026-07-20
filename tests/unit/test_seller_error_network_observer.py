@@ -6,6 +6,7 @@ import pytest
 
 from ozon_repair.error_contract.extractor import TitleErrorEvidenceExtractor
 from ozon_repair.error_contract.observer import (
+    ObservationBuffer,
     SellerErrorNetworkObserver,
     SellerResponseObservationError,
 )
@@ -368,6 +369,7 @@ async def test_list_page_identity_uses_all_product_identities_and_ignores_volati
     ]
 
     async with observer.capture(page) as observed:
+        first_baseline = observed.arrival_watermark
         await page.emit(
             "response",
             EventResponse(
@@ -380,8 +382,9 @@ async def test_list_page_identity_uses_all_product_identities_and_ignores_volati
         )
         await asyncio.sleep(0)
         observed.drain_new_candidates()
-        first = await observer.read(page)
+        first = await observer.read(page, after_sequence=first_baseline)
 
+        second_baseline = observed.arrival_watermark
         await page.emit(
             "response",
             EventResponse(
@@ -395,7 +398,7 @@ async def test_list_page_identity_uses_all_product_identities_and_ignores_volati
         )
         await asyncio.sleep(0)
         observed.drain_new_candidates()
-        second = await observer.read(page)
+        second = await observer.read(page, after_sequence=second_baseline)
 
     assert first == second
     assert first.startswith("seller-list-products-sha256:")
@@ -403,7 +406,7 @@ async def test_list_page_identity_uses_all_product_identities_and_ignores_volati
     assert "offer-101" not in first
     assert "volatile" not in first
     with pytest.raises(RuntimeError, match="stable identity is unavailable"):
-        await observer.read(page)
+        await observer.read(page, after_sequence=0)
 
 
 @pytest.mark.asyncio
@@ -435,7 +438,29 @@ async def test_list_page_identity_fails_closed_on_missing_or_ambiguous_products(
         await asyncio.sleep(0)
         observed.drain_new_candidates()
         with pytest.raises(RuntimeError, match="stable identity is unavailable"):
-            await observer.read(page)
+            await observer.read(page, after_sequence=0)
+
+
+def test_page_identity_baseline_is_inclusive_and_accepts_consistent_responses() -> None:
+    observed = ObservationBuffer()
+    observed._mark_page_identity(0, "old-page")
+    observed._mark_page_identity(1, "new-page")
+    observed._mark_page_identity(2, "new-page")
+
+    assert observed.consume_page_identity(after_sequence=1) == "new-page"
+    with pytest.raises(RuntimeError, match="stable identity is unavailable"):
+        observed.consume_page_identity(after_sequence=0)
+
+
+def test_ambiguous_page_identities_are_consumed_when_rejected() -> None:
+    observed = ObservationBuffer()
+    observed._mark_page_identity(0, "page-a")
+    observed._mark_page_identity(1, "page-b")
+
+    with pytest.raises(RuntimeError, match="stable identity is unavailable"):
+        observed.consume_page_identity(after_sequence=0)
+    with pytest.raises(RuntimeError, match="stable identity is unavailable"):
+        observed.consume_page_identity(after_sequence=0)
 
 
 @pytest.mark.asyncio

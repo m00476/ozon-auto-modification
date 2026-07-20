@@ -85,13 +85,15 @@ class PageReader(Protocol):
 class ListNavigator(Protocol):
     async def advance(self, page: object) -> bool: ...
 
-    async def page_signature(self, page: object) -> str | None: ...
+    async def page_signature(
+        self, page: object, *, after_sequence: int
+    ) -> str | None: ...
 
 
 class VerifiedListPageIdentityReader(Protocol):
     """Provide an identity proven from stable Seller list-page evidence."""
 
-    async def read(self, page: object) -> str: ...
+    async def read(self, page: object, *, after_sequence: int) -> str: ...
 
 
 _NEXT_PAGE = re.compile(r"^(?:下一页|Следующая|Next)$", re.IGNORECASE)
@@ -122,13 +124,17 @@ class SellerErrorListNavigator:
         await button.click()
         return True
 
-    async def page_signature(self, page: object) -> str | None:
+    async def page_signature(
+        self, page: object, *, after_sequence: int
+    ) -> str | None:
         """Read a stable identity without using title-error candidate evidence."""
 
         self._verify_list_url(str(page.url))  # type: ignore[attr-defined]
         if self._identity_reader is None:
             raise RuntimeError("seller list stable identity is unavailable")
-        raw_signature = await self._identity_reader.read(page)
+        raw_signature = await self._identity_reader.read(
+            page, after_sequence=after_sequence
+        )
         if not isinstance(raw_signature, str):
             raise RuntimeError("seller list stable identity is unavailable")
         signature = normalize_error_text(raw_signature)
@@ -256,6 +262,7 @@ class ErrorContractDiscoveryService:
                         shop=shop,
                         observed=observed,
                         first_page=first_page,
+                        first_page_baseline=baseline,
                     )
                     samples = await self._compare_page_evidence(page, snapshot)
                     evaluation = evaluate_contract(samples, self.REQUESTED_SAMPLES)
@@ -327,6 +334,7 @@ class ErrorContractDiscoveryService:
         shop: Shop,
         observed: Any,
         first_page: tuple[ResponseCandidate, ...],
+        first_page_baseline: int,
     ) -> tuple[tuple[ResponseCandidate, ...], int]:
         unique: list[ResponseCandidate] = []
         seen: set[tuple[int, str, str]] = set()
@@ -347,7 +355,9 @@ class ErrorContractDiscoveryService:
         accept_page(first_page)
         if len(unique) >= self.REQUESTED_SAMPLES:
             return tuple(unique), candidate_count
-        await self._record_page_signature(page, page_signatures)
+        await self._record_page_signature(
+            page, page_signatures, first_page_baseline
+        )
         for _ in range(self.MAX_PAGE_ACTIONS):
             if len(unique) >= self.REQUESTED_SAMPLES:
                 return tuple(unique), candidate_count
@@ -356,19 +366,19 @@ class ErrorContractDiscoveryService:
             if not advanced:
                 return tuple(unique), candidate_count
             values = await self._wait_and_drain(observed, baseline)
-            await self._record_page_signature(page, page_signatures)
+            await self._record_page_signature(page, page_signatures, baseline)
             accept_page(values)
         if len(unique) < self.REQUESTED_SAMPLES:
             raise _DiscoveryInvariantError("seller list page-action limit was reached")
         return tuple(unique), candidate_count
 
     async def _record_page_signature(
-        self, page: object, seen: set[str]
+        self, page: object, seen: set[str], baseline: int
     ) -> None:
         reader = getattr(self.list_navigator, "page_signature", None)
         if reader is None:
             raise _DiscoveryInvariantError("seller list stable identity is unavailable")
-        value = reader(page)
+        value = reader(page, after_sequence=baseline)
         if inspect.isawaitable(value):
             value = await value
         if not isinstance(value, str):

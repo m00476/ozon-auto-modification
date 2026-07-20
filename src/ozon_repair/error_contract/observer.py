@@ -70,7 +70,7 @@ class ObservationBuffer:
     _page_identities: dict[int, str | None] = field(
         default_factory=dict, init=False, repr=False
     )
-    _page_identity_cursor: int = field(default=0, init=False, repr=False)
+    _page_identity_floor: int = field(default=0, init=False, repr=False)
 
     def drain_new_candidates(
         self, *, after_sequence: int = 0
@@ -132,17 +132,22 @@ class ObservationBuffer:
         self._settled_sequences.add(sequence)
 
     def _mark_page_identity(self, sequence: int, identity: str | None) -> None:
+        if sequence < self._page_identity_floor:
+            return
         self._page_identities[sequence] = identity
 
-    def consume_page_identity(self) -> str:
-        pending = [
-            (sequence, identity)
-            for sequence, identity in self._page_identities.items()
-            if sequence >= self._page_identity_cursor
-        ]
+    def consume_page_identity(self, *, after_sequence: int) -> str:
+        self._page_identity_floor = max(
+            self._page_identity_floor, after_sequence
+        )
+        for sequence in tuple(self._page_identities):
+            if sequence < self._page_identity_floor:
+                self._page_identities.pop(sequence)
+        pending = sorted(self._page_identities.items())
         if not pending:
             raise RuntimeError("seller list stable identity is unavailable")
-        self._page_identity_cursor = max(sequence for sequence, _ in pending) + 1
+        for sequence, _ in pending:
+            self._page_identities.pop(sequence)
         identities = {identity for _, identity in pending if identity is not None}
         if any(identity is None for _, identity in pending) or len(identities) != 1:
             raise RuntimeError("seller list stable identity is unavailable")
@@ -194,13 +199,15 @@ class SellerErrorNetworkObserver:
         self._max_response_events = max_response_events
         self._active_buffer: ObservationBuffer | None = None
 
-    async def read(self, page: object) -> str:
+    async def read(self, page: object, *, after_sequence: int) -> str:
         """Return one identity proven inside the currently active capture."""
 
         del page
         if self._active_buffer is None:
             raise RuntimeError("seller list stable identity is unavailable")
-        return self._active_buffer.consume_page_identity()
+        return self._active_buffer.consume_page_identity(
+            after_sequence=after_sequence
+        )
 
     @asynccontextmanager
     async def capture(self, page: object) -> AsyncIterator[ObservationBuffer]:
