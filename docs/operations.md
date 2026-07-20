@@ -20,7 +20,18 @@
 
 ### 数据边界
 
-允许保留的数据仅包括：发现任务状态、计数、规范化的方法/路径/字段路径、契约指纹、逐样本哈希、比较结果以及必要的非秘密错误元数据。
+#### SQLite 本地证据
+
+发现数据库会保留两层证据：
+
+- 任务级：账号和店铺 ID、状态、请求/响应/候选/有效/匹配/不匹配/缺失计数、规范化的契约方法/路径/字段路径、契约指纹、开始/完成时间以及脱敏后的失败类型和消息。
+- 样本级：样本顺序、`item_id`、`offer_id`、响应方法、精确响应路径、精确字段路径、规范化后的 `interface_error_text` 和 `page_error_text`、两者的 SHA-256、比较结果、是否包含标题关键词、可选的错误代码/属性 ID/错误字段以及观察/比较时间。
+
+这些字段只进入隔离的 `error_contract_discovery_runs` 和 `error_contract_discovery_samples` 表，用于复核接口证据与页面可见证据是否一致。
+
+#### GET API 安全投影
+
+本地 GET API 返回任务级结果，以及样本的 ID、方法、路径、哈希、比较结果、非秘密错误元数据和时间。GET API 不返回完整错误文本，即不返回 SQLite 中的 `interface_error_text` 或 `page_error_text`，也不返回原始响应或请求内容。
 
 禁止保存或返回：Cookie、访问令牌、刷新令牌、Authorization/CSRF 请求头、完整请求头、请求体、原始响应、截图及其他登录秘密。发现流程不得写入 `product_errors`、`repair_tasks`、`translations`、候选审核、提交、通用 `runs` 或 Seller API shadow 表。
 

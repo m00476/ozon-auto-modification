@@ -375,3 +375,15 @@ def test_operations_document_states_the_discovery_stop_boundary() -> None:
     assert "write_request_blocked" in text
     assert "不修改商品标题" in text
     assert "不授权提交" in text
+    assert "SQLite 本地证据" in text
+    assert "GET API 安全投影" in text
+    for retained_field in (
+        "item_id",
+        "offer_id",
+        "interface_error_text",
+        "page_error_text",
+        "精确响应路径",
+        "精确字段路径",
+    ):
+        assert retained_field in text
+    assert "GET API 不返回完整错误文本" in text
