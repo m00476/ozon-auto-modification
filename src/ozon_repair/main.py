@@ -84,8 +84,27 @@ from ozon_repair.web.services import (
     ReviewService,
     ScanControlService,
     ScanTargetRejected,
+    SubmissionConfirmationReservation,
     SubmissionControlService,
 )
+
+
+def _finalize_submission_task(
+    tasks: dict[int, asyncio.Task[SubmissionRunDetail]],
+    run_id: int,
+    done: asyncio.Task[SubmissionRunDetail],
+    reservation: SubmissionConfirmationReservation,
+) -> Exception | None:
+    if tasks.get(run_id) is done:
+        tasks.pop(run_id, None)
+    reservation.release()
+    try:
+        done.result()
+    except asyncio.CancelledError:
+        return None
+    except Exception as exc:
+        return exc
+    return None
 
 
 class AccountCreate(BaseModel):
@@ -609,13 +628,8 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         tasks[run_id] = task
 
         def finalize(done: asyncio.Task[SubmissionRunDetail]) -> None:
-            tasks.pop(run_id, None)
-            reservation.release()
-            try:
-                done.result()
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:
+            exc = _finalize_submission_task(tasks, run_id, done, reservation)
+            if exc is not None:
                 logger.error("submission run failed: %s", redactor.redact(str(exc)))
 
         task.add_done_callback(finalize)

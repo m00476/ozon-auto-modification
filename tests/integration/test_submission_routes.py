@@ -8,7 +8,12 @@ from fastapi.testclient import TestClient
 
 from ozon_repair.config import AppSettings
 from ozon_repair.domain.models import ScanTarget
-from ozon_repair.main import AppDependencies, create_app, run
+from ozon_repair.main import (
+    AppDependencies,
+    _finalize_submission_task,
+    create_app,
+    run,
+)
 from ozon_repair.orchestration.account_operations import (
     AccountOperationConflict,
     AccountOperationCoordinator,
@@ -70,6 +75,7 @@ class SubmissionSpy:
         self.confirmations: list[tuple[int, str]] = []
         self.stops: list[int] = []
         self.gets: list[int] = []
+        self.reservations: list[int] = []
 
     async def submit_canary(
         self, target: ScanTarget, review_batch_id: int
@@ -93,6 +99,7 @@ class SubmissionSpy:
 
     def reserve_confirmation(self, run_id: int):  # type: ignore[no-untyped-def]
         service = self
+        self.reservations.append(run_id)
 
         class Reservation:
             async def execute(self, reviewer_name: str) -> SubmissionRunDetail:
@@ -102,6 +109,28 @@ class SubmissionSpy:
                 return None
 
         return Reservation()
+
+
+class CompletedTask:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.result_consumed = False
+        self.error = error
+
+    def result(self) -> SubmissionRunDetail:
+        self.result_consumed = True
+        if self.error is not None:
+            raise self.error
+        return _detail(SubmissionState.COMPLETED)
+
+
+class LeaseReservation:
+    def __init__(self, lease) -> None:  # type: ignore[no-untyped-def]
+        self.lease = lease
+        self.release_calls = 0
+
+    def release(self) -> None:
+        self.release_calls += 1
+        self.lease.release()
 
 
 class ConfirmationRepository:
@@ -243,6 +272,70 @@ async def test_shutdown_cancels_confirmation_and_releases_reservation(
     assert repository.stop_calls == 1
     lease = coordinator.acquire(1)
     lease.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_fails", [False, True])
+async def test_late_old_callback_preserves_and_shutdown_tracks_retried_task(
+    tmp_path, old_fails: bool,
+) -> None:  # type: ignore[no-untyped-def]
+    coordinator = AccountOperationCoordinator()
+    old_lease = coordinator.acquire(1)
+    old_lease.release()
+    old_reservation = LeaseReservation(old_lease)
+    new_lease = coordinator.acquire(1)
+    new_entered = asyncio.Event()
+
+    async def retried_confirmation() -> SubmissionRunDetail:
+        new_entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            new_lease.release()
+        raise AssertionError("unreachable")
+
+    spy = SubmissionSpy()
+    app = create_app(
+        AppSettings(data_dir=tmp_path, submission_enabled=True),
+        AppDependencies(submissions=spy),
+    )
+    async with app.router.lifespan_context(app):
+        new_task = asyncio.create_task(retried_confirmation())
+        app.state.submission_tasks[7] = new_task
+        await new_entered.wait()
+        old_error = RuntimeError("old failed") if old_fails else None
+        old_task = CompletedTask(old_error)
+
+        error = _finalize_submission_task(
+            app.state.submission_tasks,
+            7,
+            old_task,  # type: ignore[arg-type]
+            old_reservation,  # type: ignore[arg-type]
+        )
+
+        assert error is old_error
+        assert old_task.result_consumed is True
+        assert old_reservation.release_calls == 1
+        assert app.state.submission_tasks[7] is new_task
+        with pytest.raises(AccountOperationConflict):
+            coordinator.acquire(1)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as web:
+            response = await web.post(
+                "/api/submission-runs/7/confirm-canary",
+                headers={"X-CSRF-Token": app.state.csrf_token},
+                json=_confirmation_payload(),
+            )
+        assert response.status_code == 409
+        assert spy.reservations == []
+
+    assert new_task.cancelled()
+    assert spy.stops == [7]
+    replacement = coordinator.acquire(1)
+    replacement.release()
 
 
 def test_submission_is_disabled_by_default(tmp_path) -> None:  # type: ignore[no-untyped-def]
