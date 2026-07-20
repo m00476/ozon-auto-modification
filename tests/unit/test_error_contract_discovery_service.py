@@ -9,6 +9,7 @@ from ozon_repair.browser.login import LoginState
 from ozon_repair.domain.models import Account, AccountStatus, ScanTarget, Shop
 from ozon_repair.error_contract.guard import WriteRequestBlocked
 from ozon_repair.error_contract.models import PageErrorEvidence, ResponseCandidate
+from ozon_repair.error_contract.observer import ObservationBuffer
 from ozon_repair.error_contract.service import (
     ErrorContractDiscoveryFailed,
     ErrorContractDiscoveryRejected,
@@ -31,15 +32,22 @@ def candidate(number: int, *, text: str = "名称 错误") -> ResponseCandidate:
 class Buffer:
     def __init__(self) -> None:
         self.observed_response_count = 0
+        self.drained_response_count = 0
         self.pending: list[ResponseCandidate] = []
+        self.pending_response_count = 0
+        self.drain_calls = 0
 
     def add(self, values: list[ResponseCandidate]) -> None:
         self.pending.extend(values)
+        self.pending_response_count += 1
         self.observed_response_count += 1
 
     def drain_new_candidates(self) -> tuple[ResponseCandidate, ...]:
+        self.drain_calls += 1
         values = tuple(self.pending)
         self.pending.clear()
+        self.drained_response_count += self.pending_response_count
+        self.pending_response_count = 0
         return values
 
 
@@ -205,6 +213,7 @@ class Rig:
     ) -> ErrorContractDiscoveryService:
         navigator = FakeNavigator(self.network, pages or [])
         self.navigator = navigator
+        kwargs.setdefault("sleep", lambda _: asyncio.sleep(0))
         return ErrorContractDiscoveryService(
             accounts=self.accounts,
             repository=self.repository,
@@ -215,7 +224,6 @@ class Rig:
             guard=self.guard,
             page_reader=self.reader,
             list_navigator=navigator,
-            sleep=lambda _: asyncio.sleep(0),
             response_wait_attempts=3,
             **kwargs,
         )
@@ -288,6 +296,52 @@ async def test_thirty_matches_complete_validated_after_context_cleanup() -> None
     complete = next(call for call in rig.repository.calls if call[0] == "complete")
     assert complete[4] == {"observed_response_count": 1, "candidate_count": 30}
     assert rig.repository.calls.index(complete) > 0
+
+
+@pytest.mark.asyncio
+async def test_detail_reader_stage_never_drains_list_observer_again() -> None:
+    rig = Rig()
+    original_read = rig.reader.read
+
+    async def read_with_detail_response(
+        page: object, value: ResponseCandidate
+    ) -> PageErrorEvidence:
+        if not rig.reader.calls:
+            rig.network.buffer.add([candidate(999)])
+        return await original_read(page, value)
+
+    rig.reader.read = read_with_detail_response  # type: ignore[method-assign]
+    service = rig.service([candidate(number) for number in range(1, 31)])
+
+    await service.discover(ScanTarget(1, 1))
+
+    assert len(rig.reader.calls) == 30
+    assert "999" not in rig.reader.calls
+    assert rig.network.buffer.drain_calls == 1
+    complete = next(call for call in rig.repository.calls if call[0] == "complete")
+    assert complete[4] == {"observed_response_count": 2, "candidate_count": 30}
+
+
+@pytest.mark.asyncio
+async def test_wait_aggregates_out_of_order_contiguous_observation_before_returning() -> None:
+    rig = Rig()
+    observed = ObservationBuffer()
+    observed._mark_observed(0)
+    observed._mark_observed(1)
+    observed._settle(1, (candidate(2),))
+    sleep_calls = 0
+
+    async def settle_missing_first(_: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        observed._settle(0, (candidate(1),))
+
+    service = rig.service(sleep=settle_missing_first)
+
+    values = await service._wait_and_drain(observed, 0)
+
+    assert [value.item_id for value in values] == ["1", "2"]
+    assert sleep_calls >= 1
 
 
 @pytest.mark.asyncio
@@ -436,6 +490,18 @@ async def test_repeated_page_signature_is_order_independent() -> None:
 
 
 @pytest.mark.asyncio
+async def test_consecutive_empty_pages_fail_on_repeated_signature() -> None:
+    rig = Rig()
+    service = rig.service([], [[]])
+
+    with pytest.raises(ErrorContractDiscoveryFailed):
+        await service.discover(ScanTarget(1, 1))
+
+    assert rig.navigator.calls == 1
+    assert any(call[0] == "fail" for call in rig.repository.calls)
+
+
+@pytest.mark.asyncio
 async def test_response_timeout_after_advance_fails() -> None:
     rig = Rig()
 
@@ -490,7 +556,11 @@ async def test_write_violation_after_start_records_failed_without_complete() -> 
 @pytest.mark.asyncio
 async def test_one_hundred_page_action_cap_fails_closed() -> None:
     rig = Rig()
-    service = rig.service([candidate(1)], [[] for _ in range(100)])
+    pages = [
+        [replace(candidate(1), offer_id=f"offer-page-{page_number}")]
+        for page_number in range(1, 101)
+    ]
+    service = rig.service([candidate(1)], pages)
 
     with pytest.raises(ErrorContractDiscoveryFailed):
         await service.discover(ScanTarget(1, 1))
@@ -524,6 +594,21 @@ async def test_cancellation_records_failed_then_propagates() -> None:
 
     failure = next(call for call in rig.repository.calls if call[0] == "fail")
     assert failure[2] == "CancelledError"
+
+
+@pytest.mark.asyncio
+async def test_cancellation_propagates_unchanged_when_failure_recording_also_fails() -> None:
+    rig = Rig()
+    cancellation = asyncio.CancelledError("caller cancellation")
+    rig.reader.overrides["1"] = cancellation
+    rig.repository.fail_error = RuntimeError("database unavailable")
+    service = rig.service([candidate(1)])
+
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await service.discover(ScanTarget(1, 1))
+
+    assert caught.value is cancellation
+    assert any(call[0] == "fail" for call in rig.repository.calls)
 
 
 @pytest.mark.asyncio

@@ -49,9 +49,11 @@ class ObservationBuffer:
     """Incrementally expose extracted candidates without retaining responses."""
 
     observed_response_count: int = 0
+    drained_response_count: int = 0
     _settled: dict[int, tuple[ResponseCandidate, ...]] = field(
         default_factory=dict, init=False, repr=False
     )
+    _observed_sequences: set[int] = field(default_factory=set, init=False, repr=False)
     _next_to_drain: int = field(default=0, init=False, repr=False)
     _failure: SellerResponseObservationError | None = field(
         default=None, init=False, repr=False
@@ -62,9 +64,17 @@ class ObservationBuffer:
 
         candidates: list[ResponseCandidate] = []
         while self._next_to_drain in self._settled:
-            candidates.extend(self._settled.pop(self._next_to_drain))
+            sequence = self._next_to_drain
+            candidates.extend(self._settled.pop(sequence))
+            if sequence in self._observed_sequences:
+                self._observed_sequences.remove(sequence)
+                self.drained_response_count += 1
             self._next_to_drain += 1
         return tuple(candidates)
+
+    def _mark_observed(self, sequence: int) -> None:
+        self._observed_sequences.add(sequence)
+        self.observed_response_count += 1
 
     def _settle(
         self, sequence: int, candidates: tuple[ResponseCandidate, ...]
@@ -216,7 +226,7 @@ class SellerErrorNetworkObserver:
                 payload = await response.json()  # type: ignore[attr-defined]
             except Exception:
                 return
-            observed.observed_response_count += 1
+            observed._mark_observed(sequence)
             try:
                 request = response.request  # type: ignore[attr-defined]
                 method = str(request.method)

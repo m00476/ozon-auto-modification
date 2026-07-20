@@ -214,7 +214,7 @@ class ErrorContractDiscoveryService:
                     evaluation = evaluate_contract(samples, self.REQUESTED_SAMPLES)
         except asyncio.CancelledError:
             if run_id is not None:
-                self._record_failure(run_id, "CancelledError", "discovery cancelled")
+                self._record_cancellation(run_id)
             raise
         except BaseException as error:
             if run_id is None:
@@ -235,7 +235,7 @@ class ErrorContractDiscoveryService:
                 candidate_count=candidate_count,
             )
         except asyncio.CancelledError:
-            self._record_failure(run_id, "CancelledError", "discovery cancelled")
+            self._record_cancellation(run_id)
             raise
         except BaseException as error:
             self._record_failure(run_id, type(error).__name__, self._safe_message(error))
@@ -295,12 +295,9 @@ class ErrorContractDiscoveryService:
                     for value in values
                 )
             )
-            if signature:
-                if signature in signatures:
-                    raise _DiscoveryInvariantError(
-                        "seller list repeated a non-empty evidence page"
-                    )
-                signatures.add(signature)
+            if signature in signatures:
+                raise _DiscoveryInvariantError("seller list repeated an evidence page")
+            signatures.add(signature)
             for value in values:
                 key = (shop.id, value.item_id, normalize_error_text(value.error_text))
                 if key in seen:
@@ -326,9 +323,22 @@ class ErrorContractDiscoveryService:
     async def _wait_and_drain(
         self, observed: Any, baseline: int
     ) -> tuple[ResponseCandidate, ...]:
+        candidates: list[ResponseCandidate] = []
+        last_observed_count = baseline
         for attempt in range(self.response_wait_attempts):
-            if int(observed.observed_response_count) > baseline:
-                return tuple(observed.drain_new_candidates())
+            observed_count = int(observed.observed_response_count)
+            drained_count = int(observed.drained_response_count)
+            if drained_count < observed_count:
+                candidates.extend(observed.drain_new_candidates())
+                observed_count = int(observed.observed_response_count)
+                drained_count = int(observed.drained_response_count)
+            if (
+                observed_count > baseline
+                and drained_count >= observed_count
+                and observed_count == last_observed_count
+            ):
+                return tuple(candidates)
+            last_observed_count = observed_count
             if attempt + 1 < self.response_wait_attempts:
                 await self.sleep(self.response_wait_interval_seconds)
         raise _DiscoveryInvariantError("seller list response observation timed out")
@@ -410,6 +420,16 @@ class ErrorContractDiscoveryService:
             raise ErrorContractDiscoveryFailed(
                 "error contract discovery could not record failure"
             ) from error
+
+    def _record_cancellation(self, run_id: int) -> None:
+        try:
+            self.repository.fail(
+                run_id,
+                "CancelledError",
+                str(self.redact("discovery cancelled")),
+            )
+        except BaseException:
+            pass
 
     @staticmethod
     def _safe_message(error: BaseException) -> str:
