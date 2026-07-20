@@ -28,18 +28,28 @@ from ozon_repair.error_contract.page_reader import (
     PageEvidenceError,
     SellerPageEvidenceReader,
 )
+from ozon_repair.error_contract.service import (
+    ErrorContractDiscoveryFailed,
+    ErrorContractDiscoveryRejected,
+    ErrorContractDiscoveryService,
+    SellerErrorListNavigator,
+)
 
 __all__ = [
     "ComparisonResult",
     "ContractEvaluation",
     "DiscoverySample",
     "EvidenceExtractionError",
+    "ErrorContractDiscoveryFailed",
+    "ErrorContractDiscoveryRejected",
+    "ErrorContractDiscoveryService",
     "PageErrorEvidence",
     "ObservationBuffer",
     "PageEvidenceError",
     "ReadOnlyDiscoveryGuard",
     "ResponseCandidate",
     "SellerErrorNetworkObserver",
+    "SellerErrorListNavigator",
     "SellerPageEvidenceReader",
     "SellerResponseObservationError",
     "TitleErrorEvidenceExtractor",
