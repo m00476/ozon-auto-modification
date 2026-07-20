@@ -168,9 +168,16 @@ class FakeCompanyObserver:
 
 
 class FakeNavigator:
-    def __init__(self, network: FakeNetworkObserver, pages: list[list[ResponseCandidate]]) -> None:
+    def __init__(
+        self,
+        network: FakeNetworkObserver,
+        pages: list[list[ResponseCandidate]],
+        signatures: list[str | None] | None = None,
+    ) -> None:
         self.network = network
         self.pages = list(pages)
+        self.signatures = signatures or []
+        self.page_index = 0
         self.calls = 0
 
     async def advance(self, page) -> bool:  # type: ignore[no-untyped-def]
@@ -178,7 +185,13 @@ class FakeNavigator:
         if not self.pages:
             return False
         self.network.buffer.add(self.pages.pop(0))
+        self.page_index += 1
         return True
+
+    async def page_signature(self, page) -> str | None:  # type: ignore[no-untyped-def]
+        if self.page_index >= len(self.signatures):
+            return None
+        return self.signatures[self.page_index]
 
 
 class FakeReader:
@@ -209,9 +222,10 @@ class Rig:
         self,
         first: list[ResponseCandidate] | None = None,
         pages: list[list[ResponseCandidate]] | None = None,
+        page_signatures: list[str | None] | None = None,
         **kwargs,  # type: ignore[no-untyped-def]
     ) -> ErrorContractDiscoveryService:
-        navigator = FakeNavigator(self.network, pages or [])
+        navigator = FakeNavigator(self.network, pages or [], page_signatures)
         self.navigator = navigator
         kwargs.setdefault("sleep", lambda _: asyncio.sleep(0))
         return ErrorContractDiscoveryService(
@@ -469,7 +483,7 @@ async def test_company_origin_or_language_failure_records_failed(problem: str) -
 async def test_repeated_nonempty_page_signature_fails() -> None:
     rig = Rig()
     same = [candidate(1)]
-    service = rig.service(same, [same])
+    service = rig.service(same, [same], page_signatures=["cursor-1", "cursor-1"])
 
     with pytest.raises(ErrorContractDiscoveryFailed):
         await service.discover(ScanTarget(1, 1))
@@ -478,10 +492,14 @@ async def test_repeated_nonempty_page_signature_fails() -> None:
 
 
 @pytest.mark.asyncio
-async def test_repeated_page_signature_is_order_independent() -> None:
+async def test_repeated_real_page_signature_ignores_candidate_order() -> None:
     rig = Rig()
     first = [candidate(1), candidate(2)]
-    service = rig.service(first, [list(reversed(first))])
+    service = rig.service(
+        first,
+        [list(reversed(first))],
+        page_signatures=[" full-page-1 ", "full-page-1"],
+    )
 
     with pytest.raises(ErrorContractDiscoveryFailed):
         await service.discover(ScanTarget(1, 1))
@@ -492,13 +510,50 @@ async def test_repeated_page_signature_is_order_independent() -> None:
 @pytest.mark.asyncio
 async def test_consecutive_empty_pages_fail_on_repeated_signature() -> None:
     rig = Rig()
-    service = rig.service([], [[]])
+    service = rig.service([], [[]], page_signatures=["cursor-empty", "cursor-empty"])
 
     with pytest.raises(ErrorContractDiscoveryFailed):
         await service.discover(ScanTarget(1, 1))
 
     assert rig.navigator.calls == 1
     assert any(call[0] == "fail" for call in rig.repository.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "page_signatures",
+    [["cursor-empty-1", "cursor-empty-2"], []],
+)
+async def test_distinct_or_unidentified_empty_pages_continue_until_exhausted(
+    page_signatures: list[str],
+) -> None:
+    rig = Rig()
+    service = rig.service(
+        [],
+        [[]],
+        page_signatures=page_signatures,
+    )
+
+    result = await service.discover(ScanTarget(1, 1))
+
+    assert result["run"]["state"] == "insufficient_samples"
+    assert rig.navigator.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_same_candidates_on_distinct_real_pages_do_not_imply_repeat() -> None:
+    rig = Rig()
+    same = [candidate(1)]
+    service = rig.service(
+        same,
+        [same],
+        page_signatures=["cursor-1", "cursor-2"],
+    )
+
+    result = await service.discover(ScanTarget(1, 1))
+
+    assert result["run"]["state"] == "insufficient_samples"
+    assert rig.navigator.calls == 2
 
 
 @pytest.mark.asyncio
@@ -689,6 +744,7 @@ async def test_default_navigator_only_clicks_one_visible_enabled_semantic_button
 
     assert await SellerErrorListNavigator().advance(Page()) is expected
     assert sum(button.clicks for button in buttons) == clicks
+    assert await SellerErrorListNavigator().page_signature(Page()) is None
 
 
 @pytest.mark.asyncio

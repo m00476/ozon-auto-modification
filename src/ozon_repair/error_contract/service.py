@@ -1,6 +1,7 @@
 """Fail-closed orchestration for read-only Seller error-contract discovery."""
 
 import asyncio
+import inspect
 import math
 import re
 from collections.abc import Awaitable, Callable
@@ -84,6 +85,8 @@ class PageReader(Protocol):
 class ListNavigator(Protocol):
     async def advance(self, page: object) -> bool: ...
 
+    async def page_signature(self, page: object) -> str | None: ...
+
 
 _NEXT_PAGE = re.compile(r"^(?:下一页|Следующая|Next)$", re.IGNORECASE)
 
@@ -107,6 +110,11 @@ class SellerErrorListNavigator:
             return False
         await button.click()
         return True
+
+    async def page_signature(self, page: object) -> str | None:
+        """Return no identity when the visible page has no proven stable signature."""
+
+        return None
 
 
 class _DiscoveryInvariantError(RuntimeError):
@@ -279,25 +287,12 @@ class ErrorContractDiscoveryService:
     ) -> tuple[tuple[ResponseCandidate, ...], int]:
         unique: list[ResponseCandidate] = []
         seen: set[tuple[int, str, str]] = set()
-        signatures: set[tuple[tuple[str, str, str], ...]] = set()
+        page_signatures: set[str] = set()
         candidate_count = 0
 
         def accept_page(values: tuple[ResponseCandidate, ...]) -> None:
             nonlocal candidate_count
             candidate_count += len(values)
-            signature = tuple(
-                sorted(
-                    (
-                        value.item_id,
-                        value.offer_id,
-                        normalize_error_text(value.error_text),
-                    )
-                    for value in values
-                )
-            )
-            if signature in signatures:
-                raise _DiscoveryInvariantError("seller list repeated an evidence page")
-            signatures.add(signature)
             for value in values:
                 key = (shop.id, value.item_id, normalize_error_text(value.error_text))
                 if key in seen:
@@ -306,6 +301,7 @@ class ErrorContractDiscoveryService:
                 if len(unique) < self.REQUESTED_SAMPLES:
                     unique.append(value)
 
+        await self._record_page_signature(page, page_signatures)
         accept_page(first_page)
         for _ in range(self.MAX_PAGE_ACTIONS):
             if len(unique) >= self.REQUESTED_SAMPLES:
@@ -315,10 +311,29 @@ class ErrorContractDiscoveryService:
             if not advanced:
                 return tuple(unique), candidate_count
             values = await self._wait_and_drain(observed, baseline)
+            await self._record_page_signature(page, page_signatures)
             accept_page(values)
         if len(unique) < self.REQUESTED_SAMPLES:
             raise _DiscoveryInvariantError("seller list page-action limit was reached")
         return tuple(unique), candidate_count
+
+    async def _record_page_signature(
+        self, page: object, seen: set[str]
+    ) -> None:
+        reader = getattr(self.list_navigator, "page_signature", None)
+        if reader is None:
+            return
+        value = reader(page)
+        if inspect.isawaitable(value):
+            value = await value
+        if value is None:
+            return
+        signature = normalize_error_text(str(value))
+        if not signature:
+            return
+        if signature in seen:
+            raise _DiscoveryInvariantError("seller list repeated a stable page identity")
+        seen.add(signature)
 
     async def _wait_and_drain(
         self, observed: Any, baseline: int
