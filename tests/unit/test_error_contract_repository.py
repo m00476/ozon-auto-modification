@@ -139,8 +139,39 @@ def test_start_complete_and_get_persist_only_normalized_isolated_evidence(reposi
             "WHERE run_id=? AND sample_order=1",
             (run_id,),
         ).fetchone()[0]
+        stored_samples = connection.execute(
+            """SELECT sample_order, item_id, offer_id, response_method,
+                      response_path, response_field_path, interface_error_text,
+                      page_error_text, comparison_result, error_code,
+                      attribute_id, error_field
+               FROM error_contract_discovery_samples
+               WHERE run_id=? ORDER BY sample_order""",
+            (run_id,),
+        ).fetchall()
     assert stored_path == "/api/items/1001/errors"
     assert "secret" not in stored_path
+    reconstructed = tuple(
+        DiscoverySample(
+            sample_order=row["sample_order"],
+            item_id=row["item_id"],
+            offer_id=row["offer_id"],
+            response_method=row["response_method"],
+            response_path=row["response_path"],
+            response_field_path=row["response_field_path"],
+            interface_error_text=row["interface_error_text"],
+            page_error_text=row["page_error_text"],
+            comparison_result=ComparisonResult(row["comparison_result"]),
+            error_code=row["error_code"],
+            attribute_id=row["attribute_id"],
+            error_field=row["error_field"],
+        )
+        for row in stored_samples
+    )
+    rebuilt_evaluation = evaluate_contract(reconstructed, 30)
+    assert rebuilt_evaluation.state == "validated"
+    assert rebuilt_evaluation.fingerprint_sha256 == detail["run"][
+        "contract_fingerprint_sha256"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -380,39 +411,45 @@ def test_fail_strips_and_truncates_long_error_type(repository) -> None:  # type:
     assert run["error_type"] == "T" * 128
 
 
-def test_complete_removes_origin_query_and_fragment_from_full_url(repository) -> None:  # type: ignore[no-untyped-def]
+def test_complete_rejects_validated_full_url_contract_and_rolls_back(repository) -> None:  # type: ignore[no-untyped-def]
     factory, repo = repository
-    sample = replace(
-        _sample(1),
-        response_path="https://seller.ozon.ru/api/items/1001/errors?trace=secret#private",
+    samples = tuple(
+        replace(
+            _sample(order),
+            response_path=(
+                f"https://user@seller.ozon.ru/api/items/{1000 + order}/errors"
+                "?trace=secret#private"
+            ),
+        )
+        for order in range(1, 31)
     )
-    samples = (sample,)
     evaluation = evaluate_contract(samples, 30)
+    assert evaluation.state == "validated"
+    assert evaluation.fingerprint_sha256 is not None
     run_id = repo.start(ScanTarget(1, 1), 30)
 
-    repo.complete(
-        run_id,
-        samples,
-        evaluation,
-        observed_response_count=1,
-        candidate_count=1,
-    )
+    with pytest.raises(
+        ErrorContractConflict,
+        match="^Error contract response path is invalid$",
+    ):
+        repo.complete(
+            run_id,
+            samples,
+            evaluation,
+            observed_response_count=30,
+            candidate_count=30,
+        )
 
     detail = repo.get(run_id)
-    assert detail["run"]["contract_path"] == "/api/items/{id}/errors"
-    assert detail["samples"][0]["response_path"] == "/api/items/1001/errors"
+    assert detail["run"]["state"] == "running"
+    assert detail["run"]["contract_path"] is None
+    assert detail["run"]["contract_fingerprint_sha256"] is None
+    assert detail["samples"] == []
     with factory() as connection:
-        stored = connection.execute(
-            """SELECT runs.contract_path, samples.response_path
-               FROM error_contract_discovery_runs AS runs
-               JOIN error_contract_discovery_samples AS samples ON samples.run_id=runs.id
-               WHERE runs.id=?""",
+        assert connection.execute(
+            "SELECT COUNT(*) FROM error_contract_discovery_samples WHERE run_id=?",
             (run_id,),
-        ).fetchone()
-    assert tuple(stored) == ("/api/items/{id}/errors", "/api/items/1001/errors")
-    assert "seller.ozon.ru" not in repr(detail)
-    assert "secret" not in repr(detail)
-    assert "private" not in repr(detail)
+        ).fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("response_path", ["", "relative/path", "https://seller.ozon.ru"])

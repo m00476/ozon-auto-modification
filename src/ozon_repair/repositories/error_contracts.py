@@ -278,11 +278,14 @@ class ErrorContractRepository:
     @staticmethod
     def _clean_response_path(value: str) -> str:
         try:
-            path = urlsplit(value.strip()).path
+            parsed = urlsplit(value.strip())
         except ValueError as error:
             raise ErrorContractConflict(
                 "Error contract response path is invalid"
             ) from error
+        if parsed.scheme or parsed.netloc:
+            raise ErrorContractConflict("Error contract response path is invalid")
+        path = parsed.path
         if not path or not path.startswith("/"):
             raise ErrorContractConflict("Error contract response path is invalid")
         return path
