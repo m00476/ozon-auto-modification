@@ -219,39 +219,63 @@ class SellerErrorNetworkObserver:
                 observed._fail_observation_safely()
 
         page_api = page  # Keep dynamic browser API access local to this capture.
-        page_api.on("response", on_response)  # type: ignore[attr-defined]
+        listener_installed = False
         body_error: BaseException | None = None
-        detach_error: BaseException | None = None
+        cleanup_error: BaseException | None = None
         try:
             try:
-                yield observed
+                page_api.on("response", on_response)  # type: ignore[attr-defined]
+                listener_installed = True
             except BaseException as error:
                 body_error = error
+            if body_error is None:
+                try:
+                    yield observed
+                except BaseException as error:
+                    body_error = error
         finally:
             accepting_responses = False
-            try:
-                page_api.remove_listener(  # type: ignore[attr-defined]
-                    "response", on_response
-                )
-            except BaseException as error:
-                detach_error = error
-            finally:
+            if listener_installed:
                 try:
-                    await self._drain_pending(pending, observed)
-                finally:
-                    self._active_buffer = None
+                    page_api.remove_listener(  # type: ignore[attr-defined]
+                        "response", on_response
+                    )
+                except BaseException as error:
+                    cleanup_error = error
+            try:
+                await self._drain_pending(pending, observed)
+            except BaseException as error:
+                if cleanup_error is None:
+                    cleanup_error = error
+                else:
+                    _add_cleanup_note(cleanup_error, error)
+            finally:
+                self._active_buffer = None
 
-        if observed._failure is not None:
-            cause = detach_error or body_error
-            if cause is not None:
-                raise observed._failure from cause
-            raise observed._failure
-        if detach_error is not None:
-            if body_error is not None:
-                raise detach_error from body_error
-            raise detach_error
-        if body_error is not None:
+        if isinstance(body_error, asyncio.CancelledError):
+            if observed._failure is not None:
+                _add_cleanup_note(body_error, observed._failure)
+            if cleanup_error is not None:
+                _add_cleanup_note(body_error, cleanup_error)
             raise body_error
+        if isinstance(cleanup_error, asyncio.CancelledError):
+            if body_error is not None:
+                _add_cleanup_note(cleanup_error, body_error)
+            if observed._failure is not None:
+                _add_cleanup_note(cleanup_error, observed._failure)
+            raise cleanup_error
+        if body_error is not None:
+            if observed._failure is not None:
+                _add_cleanup_note(body_error, observed._failure)
+            if cleanup_error is not None:
+                _add_cleanup_note(body_error, cleanup_error)
+            raise body_error
+        if observed._failure is not None:
+            if cleanup_error is not None:
+                _add_cleanup_note(observed._failure, cleanup_error)
+            raise observed._failure
+        if cleanup_error is not None:
+            raise cleanup_error
 
     async def _drain_pending(
         self,
@@ -393,3 +417,9 @@ def _safe_identity(value: object) -> str | None:
         return None
     normalized = str(value).strip()
     return normalized or None
+
+
+def _add_cleanup_note(primary: BaseException, secondary: BaseException) -> None:
+    primary.add_note(
+        f"secondary seller response cleanup failure: {type(secondary).__name__}"
+    )

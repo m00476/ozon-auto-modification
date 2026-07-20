@@ -64,11 +64,14 @@ class EventResponse:
 class EventPage:
     def __init__(self) -> None:
         self.listeners: dict[str, list[object]] = {}
+        self.on_error: Exception | None = None
         self.remove_calls: list[tuple[str, object]] = []
         self.remove_error: Exception | None = None
         self.remove_before_error = True
 
     def on(self, event: str, callback: object) -> None:
+        if self.on_error is not None:
+            raise self.on_error
         self.listeners.setdefault(event, []).append(callback)
 
     def remove_listener(self, event: str, callback: object) -> None:
@@ -659,3 +662,62 @@ async def test_failed_detach_leaves_stale_listener_inert() -> None:
     assert [candidate.item_id for candidate in observed.drain_new_candidates()] == [
         "captured"
     ]
+
+
+@pytest.mark.asyncio
+async def test_listener_install_failure_clears_active_capture_for_retry() -> None:
+    page = EventPage()
+    install_error = RuntimeError("listener install failed")
+    page.on_error = install_error
+    observer = SellerErrorNetworkObserver(TitleErrorEvidenceExtractor())
+
+    with pytest.raises(RuntimeError) as caught:
+        async with observer.capture(page):
+            pytest.fail("capture body must not run after listener install failure")
+
+    assert caught.value is install_error
+    assert page.remove_calls == []
+    page.on_error = None
+    async with observer.capture(page):
+        pass
+    assert len(page.remove_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_body_error_outranks_detach_cleanup_and_allows_retry() -> None:
+    page = EventPage()
+    body_error = ValueError("body failed")
+    page.remove_error = RuntimeError("detach failed")
+    observer = SellerErrorNetworkObserver(TitleErrorEvidenceExtractor())
+
+    with pytest.raises(ValueError) as caught:
+        async with observer.capture(page):
+            raise body_error
+
+    assert caught.value is body_error
+    assert caught.value.__notes__ == [
+        "secondary seller response cleanup failure: RuntimeError"
+    ]
+    page.remove_error = None
+    async with observer.capture(page):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_cancellation_outranks_detach_cleanup_and_clears_active_capture() -> None:
+    page = EventPage()
+    cancellation = asyncio.CancelledError("caller cancelled")
+    page.remove_error = RuntimeError("detach failed")
+    observer = SellerErrorNetworkObserver(TitleErrorEvidenceExtractor())
+
+    with pytest.raises(asyncio.CancelledError) as caught:
+        async with observer.capture(page):
+            raise cancellation
+
+    assert caught.value is cancellation
+    assert caught.value.__notes__ == [
+        "secondary seller response cleanup failure: RuntimeError"
+    ]
+    page.remove_error = None
+    async with observer.capture(page):
+        pass
