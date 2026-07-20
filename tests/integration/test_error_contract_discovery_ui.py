@@ -213,43 +213,45 @@ def test_discovery_disables_only_its_button_and_clears_on_target_change() -> Non
         browser = playwright.chromium.launch(headless=True)
         page = browser.new_page()
         requests: list[dict[str, Any]] = []
-        page.route("**/*", lambda route: _serve(route, requests))
+        pending_discoveries: list[Route] = []
+        page_errors: list[str] = []
+
+        def handle(route: Route) -> None:
+            if urlparse(route.request.url).path == "/api/error-contract-discoveries":
+                pending_discoveries.append(route)
+                return
+            _serve(route, requests)
+
+        page.route("**/*", handle)
+        page.on("pageerror", lambda error: page_errors.append(str(error)))
         page.on("dialog", lambda dialog: dialog.accept())
         page.goto("http://local.test/")
         page.select_option("#scan-account", "1")
         expect(page.locator("#scan-shop option")).to_have_count(2)
         page.select_option("#scan-shop", "1")
 
-        page.evaluate(
-            """
-            () => {
-              const originalFetch = window.fetch;
-              window.releaseDiscovery = null;
-              window.fetch = (path, options) => {
-                if (String(path) === '/api/error-contract-discoveries') {
-                  return new Promise(resolve => {
-                    window.releaseDiscovery = () => resolve(new Response(
-                      JSON.stringify({run:{id:17,state:'validated'},samples:[]}),
-                      {status:200,headers:{'Content-Type':'application/json'}}
-                    ));
-                  });
-                }
-                return originalFetch(path, options);
-              };
-            }
-            """
-        )
         discovery = page.locator('[data-error-contract-discovery="start"]')
         discovery.click()
         expect(discovery).to_be_disabled()
+        assert len(pending_discoveries) == 1
         expect(page.locator('[data-seller-api-shadow="scan"]')).to_be_enabled()
         expect(page.locator('[data-control="candidates"]')).to_be_enabled()
-        page.evaluate("window.releaseDiscovery()")
-        expect(discovery).to_be_enabled()
-        expect(page.locator("#error-contract-status")).to_contain_text("validated")
 
         page.select_option("#scan-shop", "")
         expect(page.locator("#error-contract-status")).to_contain_text("已切换")
-        expect(page.locator("#error-contract-summary")).not_to_contain_text("validated")
+        expect(discovery).to_be_disabled()
+
+        pending_discoveries[0].fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(_detail(), ensure_ascii=False),
+        )
+        expect(discovery).to_be_enabled()
+        expect(page.locator("#error-contract-status")).to_contain_text("已切换")
+        expect(page.locator("#error-contract-summary")).not_to_contain_text(
+            "/api/products/list"
+        )
         expect(page.locator("#error-contract-samples")).to_contain_text("尚无")
+        expect(page.locator("#error-contract-samples")).not_to_contain_text(MALICIOUS)
+        assert page_errors == []
         browser.close()
