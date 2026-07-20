@@ -35,6 +35,8 @@ class Buffer:
         self.drained_response_count = 0
         self.arrival_watermark = 0
         self.pending: list[tuple[int, list[ResponseCandidate]]] = []
+        self.arrived_sequences: set[int] = set()
+        self.settled_sequences: set[int] = set()
         self.observed_sequences: set[int] = set()
         self.drained_sequences: set[int] = set()
         self.drain_calls = 0
@@ -43,6 +45,8 @@ class Buffer:
         sequence = self.arrival_watermark
         self.arrival_watermark += 1
         self.pending.append((sequence, values))
+        self.arrived_sequences.add(sequence)
+        self.settled_sequences.add(sequence)
         self.observed_sequences.add(sequence)
         self.observed_response_count += 1
 
@@ -63,6 +67,17 @@ class Buffer:
 
     def observed_response_count_after(self, sequence: int) -> int:
         return sum(value >= sequence for value in self.observed_sequences)
+
+    def arrived_response_count_after(self, sequence: int) -> int:
+        return sum(value >= sequence for value in self.arrived_sequences)
+
+    def settled_response_count_after(self, sequence: int) -> int:
+        return sum(value >= sequence for value in self.settled_sequences)
+
+    def pending_response_count_after(self, sequence: int) -> int:
+        return self.arrived_response_count_after(
+            sequence
+        ) - self.settled_response_count_after(sequence)
 
     def drained_response_count_after(self, sequence: int) -> int:
         return sum(value >= sequence for value in self.drained_sequences)
@@ -251,6 +266,7 @@ class Rig:
         navigator = FakeNavigator(self.network, pages or [], page_signatures)
         self.navigator = navigator
         kwargs.setdefault("sleep", lambda _: asyncio.sleep(0))
+        response_wait_attempts = kwargs.pop("response_wait_attempts", 3)
         return ErrorContractDiscoveryService(
             accounts=self.accounts,
             repository=self.repository,
@@ -261,7 +277,7 @@ class Rig:
             guard=self.guard,
             page_reader=self.reader,
             list_navigator=navigator,
-            response_wait_attempts=3,
+            response_wait_attempts=response_wait_attempts,
             **kwargs,
         )
 
@@ -395,6 +411,87 @@ async def test_wait_aggregates_out_of_order_contiguous_observation_before_return
 
     assert [value.item_id for value in values] == ["1", "2"]
     assert sleep_calls >= 1
+
+
+@pytest.mark.asyncio
+async def test_wait_does_not_return_until_all_new_arrivals_settle() -> None:
+    rig = Rig()
+    observed = ObservationBuffer()
+    observed._mark_arrived(0)
+    observed._mark_arrived(1)
+    observed._mark_observed(0)
+    observed._settle(0, (candidate(1),))
+    sleep_calls = 0
+
+    async def settle_slow_second(_: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls == 3:
+            observed._mark_observed(1)
+            observed._settle(1, (candidate(2),))
+
+    service = rig.service(
+        sleep=settle_slow_second,
+        response_wait_attempts=6,
+    )
+
+    values = await service._wait_and_drain(observed, 0)
+
+    assert sleep_calls >= 3
+    assert [value.item_id for value in values] == ["1", "2"]
+
+
+@pytest.mark.asyncio
+async def test_wait_ignores_unsettled_arrival_before_page_baseline() -> None:
+    rig = Rig()
+    observed = ObservationBuffer()
+    observed._mark_arrived(0)
+    baseline = observed.arrival_watermark
+    observed._mark_arrived(1)
+    observed._mark_observed(1)
+    observed._settle(1, (candidate(2),))
+    service = rig.service(response_wait_attempts=3)
+
+    values = await service._wait_and_drain(observed, baseline)
+
+    assert [value.item_id for value in values] == ["2"]
+    observed._mark_observed(0)
+    observed._settle(0, (candidate(1),))
+    assert observed.drain_new_candidates(after_sequence=baseline) == ()
+
+
+@pytest.mark.asyncio
+async def test_wait_rejects_settled_ignored_responses_as_business_success() -> None:
+    rig = Rig()
+    observed = ObservationBuffer()
+    observed._mark_arrived(0)
+    observed._settle(0, ())
+    service = rig.service(response_wait_attempts=2)
+
+    with pytest.raises(RuntimeError, match="response observation timed out"):
+        await service._wait_and_drain(observed, 0)
+
+
+@pytest.mark.asyncio
+async def test_wait_fails_closed_when_arrival_watermark_never_becomes_quiet() -> None:
+    rig = Rig()
+    observed = ObservationBuffer()
+    observed._mark_arrived(0)
+    observed._mark_observed(0)
+    observed._settle(0, (candidate(1),))
+
+    async def add_another_settled_response(_: float) -> None:
+        sequence = observed.arrival_watermark
+        observed._mark_arrived(sequence)
+        observed._settle(sequence, ())
+
+    service = rig.service(
+        sleep=add_another_settled_response,
+        response_wait_attempts=4,
+    )
+
+    with pytest.raises(RuntimeError, match="response observation timed out"):
+        await service._wait_and_drain(observed, 0)
 
 
 @pytest.mark.asyncio

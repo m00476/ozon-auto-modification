@@ -383,24 +383,21 @@ class ErrorContractDiscoveryService:
     async def _wait_and_drain(
         self, observed: Any, baseline: int
     ) -> tuple[ResponseCandidate, ...]:
-        candidates: list[ResponseCandidate] = []
-        last_observed_count = -1
+        last_arrival_watermark = -1
         for attempt in range(self.response_wait_attempts):
+            arrival_watermark = int(observed.arrival_watermark)
+            arrived_count = int(observed.arrived_response_count_after(baseline))
+            settled_count = int(observed.settled_response_count_after(baseline))
             observed_count = int(observed.observed_response_count_after(baseline))
-            drained_count = int(observed.drained_response_count_after(baseline))
-            if drained_count < observed_count:
-                candidates.extend(
-                    observed.drain_new_candidates(after_sequence=baseline)
-                )
-                observed_count = int(observed.observed_response_count_after(baseline))
-                drained_count = int(observed.drained_response_count_after(baseline))
             if (
                 observed_count > 0
-                and drained_count >= observed_count
-                and observed_count == last_observed_count
+                and settled_count >= arrived_count
+                and arrival_watermark == last_arrival_watermark
             ):
-                return tuple(candidates)
-            last_observed_count = observed_count
+                return tuple(
+                    observed.drain_new_candidates(after_sequence=baseline)
+                )
+            last_arrival_watermark = arrival_watermark
             if attempt + 1 < self.response_wait_attempts:
                 await self.sleep(self.response_wait_interval_seconds)
         raise _DiscoveryInvariantError("seller list response observation timed out")

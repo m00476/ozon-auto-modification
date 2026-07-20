@@ -187,6 +187,9 @@ async def test_observer_ignores_non_business_responses(response: EventResponse) 
         await page.emit("response", response)
 
     assert observed.observed_response_count == 0
+    assert observed.arrived_response_count_after(0) == 1
+    assert observed.settled_response_count_after(0) == 1
+    assert observed.pending_response_count_after(0) == 0
     assert observed.drain_new_candidates() == ()
 
 
@@ -204,6 +207,9 @@ async def test_invalid_json_is_ignored_without_counting_or_crashing() -> None:
         await page.emit("response", response)
 
     assert observed.observed_response_count == 0
+    assert observed.arrived_response_count_after(0) == 1
+    assert observed.settled_response_count_after(0) == 1
+    assert observed.pending_response_count_after(0) == 0
     assert observed.drain_new_candidates() == ()
 
 
@@ -322,14 +328,13 @@ async def test_arrival_watermark_excludes_slow_pre_action_response_from_next_pag
 
         assert action_watermark == 1
         assert observed.observed_response_count_after(action_watermark) == 1
-        assert observed.drain_new_candidates(after_sequence=action_watermark) == ()
+        drained = observed.drain_new_candidates(after_sequence=action_watermark)
+        assert [candidate.item_id for candidate in drained] == ["next"]
 
         prior_gate.set()
         await prior_finished.wait()
         await asyncio.sleep(0)
-        drained = observed.drain_new_candidates(after_sequence=action_watermark)
-
-        assert [candidate.item_id for candidate in drained] == ["next"]
+        assert observed.drain_new_candidates(after_sequence=action_watermark) == ()
         assert observed.drained_response_count_after(action_watermark) == 1
 
 

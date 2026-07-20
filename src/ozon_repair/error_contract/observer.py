@@ -57,11 +57,13 @@ class ObservationBuffer:
     _settled: dict[int, tuple[ResponseCandidate, ...]] = field(
         default_factory=dict, init=False, repr=False
     )
+    _arrived_sequences: set[int] = field(default_factory=set, init=False, repr=False)
+    _settled_sequences: set[int] = field(default_factory=set, init=False, repr=False)
     _observed_sequences: set[int] = field(default_factory=set, init=False, repr=False)
     _drained_observed_sequences: set[int] = field(
         default_factory=set, init=False, repr=False
     )
-    _next_to_drain: int = field(default=0, init=False, repr=False)
+    _drained_sequences: set[int] = field(default_factory=set, init=False, repr=False)
     _failure: SellerResponseObservationError | None = field(
         default=None, init=False, repr=False
     )
@@ -76,19 +78,38 @@ class ObservationBuffer:
         """Return each newly settled candidate exactly once."""
 
         candidates: list[ResponseCandidate] = []
-        while self._next_to_drain in self._settled:
-            sequence = self._next_to_drain
+        for sequence in sorted(value for value in self._settled if value < after_sequence):
+            self._settled.pop(sequence)
+            self._drained_sequences.add(sequence)
+            if sequence in self._observed_sequences:
+                self._drained_observed_sequences.add(sequence)
+                self.drained_response_count += 1
+        for sequence in range(after_sequence, self.arrival_watermark):
+            if sequence in self._drained_sequences:
+                continue
+            if sequence not in self._settled:
+                break
             settled_candidates = self._settled.pop(sequence)
-            if sequence >= after_sequence:
-                candidates.extend(settled_candidates)
+            candidates.extend(settled_candidates)
+            self._drained_sequences.add(sequence)
             if (
                 sequence in self._observed_sequences
                 and sequence not in self._drained_observed_sequences
             ):
                 self._drained_observed_sequences.add(sequence)
                 self.drained_response_count += 1
-            self._next_to_drain += 1
         return tuple(candidates)
+
+    def arrived_response_count_after(self, sequence: int) -> int:
+        return sum(value >= sequence for value in self._arrived_sequences)
+
+    def settled_response_count_after(self, sequence: int) -> int:
+        return sum(value >= sequence for value in self._settled_sequences)
+
+    def pending_response_count_after(self, sequence: int) -> int:
+        return self.arrived_response_count_after(
+            sequence
+        ) - self.settled_response_count_after(sequence)
 
     def observed_response_count_after(self, sequence: int) -> int:
         return sum(value >= sequence for value in self._observed_sequences)
@@ -97,6 +118,7 @@ class ObservationBuffer:
         return sum(value >= sequence for value in self._drained_observed_sequences)
 
     def _mark_arrived(self, sequence: int) -> None:
+        self._arrived_sequences.add(sequence)
         self.arrival_watermark = max(self.arrival_watermark, sequence + 1)
 
     def _mark_observed(self, sequence: int) -> None:
@@ -107,6 +129,7 @@ class ObservationBuffer:
         self, sequence: int, candidates: tuple[ResponseCandidate, ...]
     ) -> None:
         self._settled[sequence] = candidates
+        self._settled_sequences.add(sequence)
 
     def _mark_page_identity(self, sequence: int, identity: str | None) -> None:
         self._page_identities[sequence] = identity
