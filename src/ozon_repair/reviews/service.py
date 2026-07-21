@@ -49,6 +49,8 @@ class ApprovedReview:
 class CandidateReviewStore(Protocol):
     def prepare(self, target: ScanTarget) -> PreparedReview: ...
 
+    def current(self, target: ScanTarget) -> PreparedReview | None: ...
+
     def get(self, target: ScanTarget, batch_id: int) -> PreparedReview: ...
 
     def approve(
@@ -67,6 +69,9 @@ class CandidateReviewService:
 
     def prepare(self, target: ScanTarget) -> PreparedReview:
         return self._repository.prepare(target)
+
+    def current(self, target: ScanTarget) -> PreparedReview | None:
+        return self._repository.current(target)
 
     def get(self, target: ScanTarget, batch_id: int) -> PreparedReview:
         return self._repository.get(target, batch_id)

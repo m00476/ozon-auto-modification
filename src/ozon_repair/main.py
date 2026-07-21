@@ -605,6 +605,16 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
         )
         return asdict(result)
 
+    @app.get("/api/candidate-reviews/current")
+    async def get_current_candidate_review(
+        account_id: int = Query(ge=1),
+        shop_id: int = Query(ge=1),
+    ):
+        result = dependencies.reviews.current(  # type: ignore[union-attr]
+            ScanTarget(account_id, shop_id)
+        )
+        return asdict(result) if result is not None else None
+
     @app.get("/api/candidate-reviews/{batch_id}")
     async def get_candidate_review(
         batch_id: int = ApiPath(ge=1),

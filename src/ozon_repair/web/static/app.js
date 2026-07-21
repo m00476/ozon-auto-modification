@@ -271,6 +271,36 @@ function reviewTargetIsCurrent(generation,accountId,shopId){
     &&Number(shopSelect.value)===shopId;
 }
 
+async function loadCurrentReview(){
+  const target=selectedTarget();
+  if(!target)return;
+  const {accountId,shopId}=target;
+  const generation=++reviewGeneration;
+  reviewRequestsInFlight+=1;
+  reviewPrepare.disabled=true;
+  reviewStatus.textContent='正在恢复当前店铺的审核批次…';
+  try{
+    const current=await api(
+      '/api/candidate-reviews/current?account_id='+encodeURIComponent(accountId)
+        +'&shop_id='+encodeURIComponent(shopId)
+    );
+    if(!reviewTargetIsCurrent(generation,accountId,shopId))return;
+    if(current){
+      renderReview(current);
+    }else{
+      clearReviewState('当前店铺暂无审核批次，请先准备抽样审核。');
+    }
+  }catch{
+    if(reviewTargetIsCurrent(generation,accountId,shopId)){
+      clearReviewState('恢复审核批次失败；提交控制保持禁用。');
+    }
+  }finally{
+    reviewRequestsInFlight-=1;
+    reviewPrepare.disabled=reviewRequestsInFlight>0;
+    updateReviewApprovalState();
+  }
+}
+
 function updateReviewApprovalState(){
   const boxes=[...reviewSamples.querySelectorAll('input[data-review-sample]')];
   const allChecked=boxes.length>0&&boxes.every(box=>box.checked);
@@ -568,6 +598,7 @@ shopSelect.onchange=()=>{
   invalidateCandidatePreview('店铺已切换，候选预览已清除。');
   invalidateReview('店铺已切换，抽样审核已清除。');
   clearSubmissionState('店铺已切换，提交状态已清除。');
+  void loadCurrentReview();
 };
 loadAccounts();
 

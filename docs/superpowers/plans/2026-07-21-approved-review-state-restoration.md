@@ -17,10 +17,10 @@
 - Modify: `src/ozon_repair/reviews/service.py`
 - Modify: `src/ozon_repair/repositories/reviews.py`
 
-- [ ] Add repository tests that create batches for multiple targets and assert `current(target)` returns the highest-ID batch for only that target, plus `None` for a target with no batch.
-- [ ] Run the focused repository tests and confirm they fail because `current` is missing.
-- [ ] Add `current(target) -> PreparedReview | None` to the store protocol, service, and repository. Query `candidate_review_batches` by exact account/shop ordered by `id DESC LIMIT 1`, then reuse `_load_prepared`.
-- [ ] Re-run the focused repository tests and confirm they pass.
+- [x] Add repository tests that create batches for multiple targets and assert `current(target)` returns the highest-ID batch for only that target, plus `None` for a target with no batch.
+- [x] Run the focused repository tests and confirm they fail because `current` is missing.
+- [x] Add `current(target) -> PreparedReview | None` to the store protocol, service, and repository. Query `candidate_review_batches` by exact account/shop ordered by `id DESC LIMIT 1`, then reuse `_load_prepared`.
+- [x] Re-run the focused repository tests and confirm they pass.
 
 ### Task 2: Expose the current batch through a local read route
 
@@ -28,10 +28,10 @@
 - Modify: `tests/integration/test_candidate_review_routes.py`
 - Modify: `src/ozon_repair/main.py`
 
-- [ ] Extend the route spy and test `GET /api/candidate-reviews/current` for explicit target delegation and JSON `null`.
-- [ ] Run the focused route tests and confirm they fail because the route is missing.
-- [ ] Register the static `current` route before `/{batch_id}` and serialize the optional result with `asdict` only when present.
-- [ ] Re-run the focused route tests and confirm they pass.
+- [x] Extend the route spy and test `GET /api/candidate-reviews/current` for explicit target delegation and JSON `null`.
+- [x] Run the focused route tests and confirm they fail because the route is missing.
+- [x] Register the static `current` route before `/{batch_id}` and serialize the optional result with `asdict` only when present.
+- [x] Re-run the focused route tests and confirm they pass.
 
 ### Task 3: Restore review state when a shop is selected
 
@@ -40,18 +40,18 @@
 - Modify: `tests/integration/test_candidate_review_ui.py`
 - Modify: `src/ozon_repair/web/static/app.js`
 
-- [ ] Add Playwright coverage for restoring an approved batch, enabling the fixed three-item preview in diagnostic mode, leaving an empty target unprepared, and discarding delayed old-target responses.
-- [ ] Run the focused UI tests and confirm they fail because no current-batch request is made.
-- [ ] Add `loadCurrentReview()` using the existing generation/target guards, call it after shop selection, and render only a non-null response. On failure, clear review state and keep submission disabled.
-- [ ] Re-run the focused UI tests and confirm they pass.
+- [x] Add Playwright coverage for restoring an approved batch, enabling the fixed three-item preview in diagnostic mode, leaving an empty target unprepared, and discarding delayed old-target responses.
+- [x] Run the focused UI tests and confirm they fail because no current-batch request is made.
+- [x] Add `loadCurrentReview()` using the existing generation/target guards, call it after shop selection, and render only a non-null response. On failure, clear review state and keep submission disabled.
+- [x] Re-run the focused UI tests and confirm they pass.
 
 ### Task 4: Verify the complete local fix
 
 **Files:**
 - Modify: `docs/superpowers/plans/2026-07-21-approved-review-state-restoration.md`
 
-- [ ] Run all focused review repository, route, and UI tests.
-- [ ] Run the full pytest suite.
-- [ ] Run Ruff, `compileall`, and `node --check src/ozon_repair/web/static/app.js`.
-- [ ] Confirm `git diff --check` passes and inspect the final diff for unrelated changes.
-- [ ] Mark this plan's checkboxes complete only after the corresponding evidence is observed.
+- [x] Run all focused review repository, route, and UI tests.
+- [x] Run the full pytest suite.
+- [x] Run Ruff, `compileall`, and `node --check src/ozon_repair/web/static/app.js`.
+- [x] Confirm `git diff --check` passes and inspect the final diff for unrelated changes.
+- [x] Mark this plan's checkboxes complete only after the corresponding evidence is observed.

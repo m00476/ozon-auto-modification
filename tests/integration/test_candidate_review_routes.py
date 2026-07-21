@@ -42,9 +42,11 @@ def _prepared(batch_id: int = 17) -> PreparedReview:
 @dataclass
 class ReviewSpy:
     failure: Exception | None = None
+    has_current: bool = True
 
     def __post_init__(self) -> None:
         self.prepared: list[ScanTarget] = []
+        self.current_targets: list[ScanTarget] = []
         self.gotten: list[tuple[ScanTarget, int]] = []
         self.approved: list[tuple[ScanTarget, int, str, tuple[int, ...], bool]] = []
 
@@ -55,6 +57,10 @@ class ReviewSpy:
     def get(self, target: ScanTarget, batch_id: int) -> PreparedReview:
         self.gotten.append((target, batch_id))
         return _prepared(batch_id)
+
+    def current(self, target: ScanTarget) -> PreparedReview | None:
+        self.current_targets.append(target)
+        return _prepared(23) if self.has_current else None
 
     def approve(
         self,
@@ -128,6 +134,29 @@ def test_review_routes_use_explicit_target_and_record_approval_run(tmp_path: Pat
     assert reviews.approved == [(ScanTarget(4, 9), 17, "员工-17", (11, 20), True)]
     row = client.get("/api/history").json()[0]
     assert (row["mode"], row["result"]) == ("candidate_review_approval", "succeeded")
+
+
+def test_current_review_route_is_target_scoped_and_returns_null(tmp_path: Path) -> None:
+    reviews = ReviewSpy()
+    _, client = _client(tmp_path, reviews)
+
+    current = client.get(
+        "/api/candidate-reviews/current",
+        params={"account_id": 4, "shop_id": 9},
+    )
+
+    assert current.status_code == 200
+    assert current.json()["batch_id"] == 23
+    assert reviews.current_targets == [ScanTarget(4, 9)]
+
+    empty_reviews = ReviewSpy(has_current=False)
+    _, empty_client = _client(tmp_path, empty_reviews)
+    empty = empty_client.get(
+        "/api/candidate-reviews/current",
+        params={"account_id": 4, "shop_id": 9},
+    )
+    assert empty.status_code == 200
+    assert empty.json() is None
 
 
 def test_review_mutations_require_csrf_and_validate_contract(tmp_path: Path) -> None:

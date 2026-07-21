@@ -106,6 +106,20 @@ class CandidateReviewRepository:
             self._validate_target(connection, target)
             return self._load_prepared(connection, target, batch_id)
 
+    def current(self, target: ScanTarget) -> PreparedReview | None:
+        with closing(self._connection_factory()) as connection:
+            connection.execute("BEGIN")
+            self._validate_target(connection, target)
+            row = connection.execute(
+                """SELECT id FROM candidate_review_batches
+                   WHERE account_id = ? AND shop_id = ?
+                   ORDER BY id DESC LIMIT 1""",
+                (target.account_id, target.shop_id),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._load_prepared(connection, target, int(row[0]))
+
     def approve(
         self,
         target: ScanTarget,

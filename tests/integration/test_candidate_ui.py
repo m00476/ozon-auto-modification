@@ -3,7 +3,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from playwright.sync_api import Browser, Page, Route, expect, sync_playwright
@@ -25,12 +25,17 @@ class LocalApi:
     defer_candidate_post: bool = False
     defer_candidate_get: bool = False
     defer_review_prepare: bool = False
+    submission_enabled: bool = False
+    real_contract_diagnostic: bool = False
+    current_review: dict[str, object] | None = None
+    deferred_current_review_shops: set[int] = field(default_factory=set)
     deferred_shop_accounts: set[int] = field(default_factory=set)
     requests: list[dict[str, Any]] = field(default_factory=list)
     outside_requests: list[str] = field(default_factory=list)
     pending_candidate_posts: list[Route] = field(default_factory=list)
     pending_candidate_gets: list[Route] = field(default_factory=list)
     pending_review_prepares: list[Route] = field(default_factory=list)
+    pending_current_reviews: dict[int, list[Route]] = field(default_factory=dict)
     pending_shop_requests: dict[int, list[Route]] = field(default_factory=dict)
 
     def handle(self, route: Route) -> None:
@@ -48,6 +53,13 @@ class LocalApi:
         if parsed.path == "/":
             html = INDEX_HTML.read_text(encoding="utf-8").replace(
                 "{{ csrf_token }}", "ui-test-csrf"
+            )
+            html = html.replace(
+                "{{ 'true' if submission_enabled else 'false' }}",
+                str(self.submission_enabled).lower(),
+            ).replace(
+                "{{ 'true' if real_contract_diagnostic else 'false' }}",
+                str(self.real_contract_diagnostic).lower(),
             )
             route.fulfill(status=200, content_type="text/html", body=html)
         elif parsed.path == "/static/app.js":
@@ -91,6 +103,12 @@ class LocalApi:
                 self.pending_review_prepares.append(route)
             else:
                 self.fulfill_review_prepare(route)
+        elif parsed.path == "/api/candidate-reviews/current":
+            shop_id = int(parse_qs(parsed.query)["shop_id"][0])
+            if shop_id in self.deferred_current_review_shops:
+                self.pending_current_reviews.setdefault(shop_id, []).append(route)
+            else:
+                self._json(route, self.current_review)
         elif parsed.path == "/api/candidate-reviews/17/approve":
             self._json(
                 route,
@@ -194,6 +212,25 @@ class LocalApi:
                 "samples": self.review_samples(),
             },
         )
+
+    def fulfill_current_review(
+        self, shop_id: int, review: dict[str, object] | None = None
+    ) -> None:
+        pending = self.pending_current_reviews[shop_id].pop(0)
+        self._json(pending, self.current_review if review is None else review)
+
+    def approved_review(self) -> dict[str, object]:
+        return {
+            "batch_id": 17,
+            "status": "approved",
+            "task_count": 64,
+            "vocabulary_version": "manual-v1",
+            "sample_policy_version": "category-spread-v1",
+            "candidate_digest": "a" * 64,
+            "reviewer_name": "employee-17",
+            "approved_at": "2026-07-15T12:00:00+00:00",
+            "samples": self.review_samples(confirmed=True),
+        }
 
     def fulfill_shops(self, account_id: int, route: Route | None = None) -> None:
         pending = route or self.pending_shop_requests[account_id].pop(0)
@@ -461,6 +498,52 @@ def test_review_requires_target_all_samples_reviewer_and_confirmation(
     assert api.outside_requests == []
 
 
+def test_selecting_shop_restores_approved_review_and_enables_pilot_preview(
+    open_ui: Callable[[LocalApi], Page],
+) -> None:
+    api = LocalApi(submission_enabled=True, real_contract_diagnostic=True)
+    api.current_review = api.approved_review()
+    page = open_ui(api)
+
+    select_target(page)
+
+    expect(page.locator("#review-status")).to_contain_text("ready=64")
+    expect(page.locator('[data-submission="preview-three-item-pilot"]')).to_be_enabled()
+    requests = api.api_requests("/api/candidate-reviews/current")
+    assert requests == [
+        {
+            "method": "GET",
+            "path": "/api/candidate-reviews/current?account_id=1&shop_id=1",
+            "body": None,
+        }
+    ]
+    assert api.outside_requests == []
+
+
+def test_delayed_current_review_for_old_shop_is_discarded(
+    open_ui: Callable[[LocalApi], Page],
+) -> None:
+    api = LocalApi(deferred_current_review_shops={1})
+    page = open_ui(api)
+    page.locator("#scan-account").select_option("1")
+    expect(page.locator("#scan-shop option")).to_have_count(3)
+    with page.expect_request(
+        "**/api/candidate-reviews/current?account_id=1&shop_id=1"
+    ):
+        page.locator("#scan-shop").select_option("1")
+    expect(page.locator("#review-status")).to_have_text(
+        "正在恢复当前店铺的审核批次…"
+    )
+    assert len(api.pending_current_reviews[1]) == 1
+
+    page.locator("#scan-shop").select_option("2")
+    api.fulfill_current_review(1, api.approved_review())
+
+    expect(page.locator("#review-samples tbody tr")).to_have_count(0)
+    expect(page.locator('[data-submission="preview-three-item-pilot"]')).to_be_disabled()
+    assert api.outside_requests == []
+
+
 def test_switch_target_clears_review_and_discards_delayed_prepare(
     open_ui: Callable[[LocalApi], Page],
 ) -> None:
@@ -476,7 +559,7 @@ def test_switch_target_clears_review_and_discards_delayed_prepare(
     api.fulfill_review_prepare()
 
     expect(page.locator("#review-samples tbody tr")).to_have_count(0)
-    expect(page.locator("#review-status")).to_contain_text("店铺已切换")
+    expect(page.locator("#review-status")).to_contain_text("暂无审核批次")
     expect(page.locator('[data-review="approve"]')).to_be_disabled()
     assert api.outside_requests == []
 

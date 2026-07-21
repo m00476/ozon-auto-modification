@@ -12,6 +12,7 @@ def test_review_script_has_target_race_xss_and_confirmation_guards() -> None:
     ).read_text(encoding="utf-8")
 
     assert "candidate-reviews/prepare" in script
+    assert "candidate-reviews/current" in script
     assert "confirmed_sample_ids" in script
     assert "reviewer_name" in script
     assert "confirmed:true" in script

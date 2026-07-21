@@ -136,6 +136,36 @@ def test_prepare_creates_new_digest_when_valid_candidate_set_changes(review_db) 
     assert second.task_count == 2
 
 
+def test_current_returns_latest_batch_for_exact_target_or_none(review_db) -> None:
+    _seed_category(review_db, "閽卞寘", "袣芯褕械谢械泻", [1])
+    repository = CandidateReviewRepository(review_db)
+    first = repository.prepare(ScanTarget(1, 10))
+    with review_db() as connection:
+        translation_id = connection.execute(
+            "SELECT id FROM translations WHERE normalized_chinese = '閽卞寘'"
+        ).fetchone()[0]
+        connection.execute(
+            """INSERT INTO product_errors
+               (shop_id, item_id, offer_id, current_name, chinese_category,
+                error_code, description, first_seen_at, last_seen_at)
+               VALUES (10, 'item-2', 'offer-2', 'Current 2', '閽卞寘', 'title',
+                       'bad title', '2026-07-14', '2026-07-15')"""
+        )
+        connection.execute(
+            """INSERT INTO repair_tasks
+               (id, shop_id, item_id, rule_version, original_name, proposed_name,
+                translation_id, status, created_at, updated_at)
+               VALUES (2, 10, 'item-2', 'rule-v1', 'Current 2', '袣芯褕械谢械泻', ?,
+                       'awaiting_translation', '2026-07-15', '2026-07-15')""",
+            (translation_id,),
+        )
+    second = repository.prepare(ScanTarget(1, 10))
+
+    assert second.batch_id > first.batch_id
+    assert repository.current(ScanTarget(1, 10)) == second
+    assert repository.current(ScanTarget(2, 20)) is None
+
+
 @pytest.mark.parametrize(
     ("source", "approval_state", "version", "match"),
     [
