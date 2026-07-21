@@ -99,6 +99,16 @@ class SubmissionBatchPreview:
 
 
 @dataclass(frozen=True)
+class SubmissionDiagnosticPreview:
+    account_id: int
+    shop_id: int
+    review_batch_id: int
+    approved_digest: str
+    selection_digest: str
+    candidate: SubmissionCandidate
+
+
+@dataclass(frozen=True)
 class SubmissionRunDetail:
     run: SubmissionRun
     items: tuple[SubmissionItem, ...]

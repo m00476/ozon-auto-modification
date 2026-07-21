@@ -166,6 +166,128 @@ def test_batch_preview_rejects_drift_from_canonical_approved_snapshot(
         )
 
 
+def test_single_diagnostic_preview_selects_first_canonical_eligible_task(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=4)
+    _canonical_submission_snapshot(database)
+    with closing(database.factory()) as connection, connection:  # type: ignore[operator]
+        connection.execute(
+            "UPDATE repair_tasks SET status='submitted', attempts=1, submitted_at=? WHERE id=?",
+            ("2026-07-21T00:00:00+00:00", database.task_ids[0]),
+        )
+        connection.execute(
+            "UPDATE repair_tasks SET status='page_changed', attempts=1 WHERE id=?",
+            (database.task_ids[1],),
+        )
+
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_single_diagnostic(
+        ScanTarget(1, 1), database.batch_id
+    )
+
+    assert preview.account_id == 1
+    assert preview.shop_id == 1
+    assert preview.review_batch_id == database.batch_id
+    assert preview.candidate.position == 1
+    assert preview.candidate.task_id == database.task_ids[2]
+    assert preview.candidate.item_id == "item-3"
+    assert len(preview.selection_digest) == 64
+    assert preview == repository.preview_single_diagnostic(
+        ScanTarget(1, 1), database.batch_id
+    )
+
+
+def test_create_single_diagnostic_snapshots_exactly_one_canary(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=4)
+    _canonical_submission_snapshot(database)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_single_diagnostic(
+        ScanTarget(1, 1), database.batch_id
+    )
+
+    run = repository.create_single_diagnostic(
+        ScanTarget(1, 1),
+        database.batch_id,
+        expected_task_id=preview.candidate.task_id,
+        expected_item_id=preview.candidate.item_id,
+        expected_selection_digest=preview.selection_digest,
+    )
+    detail = repository.get(run.id)
+
+    assert run.state is SubmissionState.CANARY_RUNNING
+    assert run.canary_task_id == preview.candidate.task_id
+    assert run.total_count == 1
+    assert [item.task_id for item in detail.items] == [preview.candidate.task_id]
+    claimed = repository.claim_canary(run.id)
+    assert claimed.task_id == preview.candidate.task_id
+    with pytest.raises(SubmissionConflict):
+        repository.claim_canary(run.id)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("expected_task_id", 999),
+        ("expected_item_id", "wrong-item"),
+        ("expected_selection_digest", "0" * 64),
+    ],
+)
+def test_create_single_diagnostic_rejects_stale_selection(
+    tmp_path, field: str, value: int | str
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=4)
+    _canonical_submission_snapshot(database)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_single_diagnostic(
+        ScanTarget(1, 1), database.batch_id
+    )
+    arguments: dict[str, int | str] = {
+        "expected_task_id": preview.candidate.task_id,
+        "expected_item_id": preview.candidate.item_id,
+        "expected_selection_digest": preview.selection_digest,
+    }
+    arguments[field] = value
+
+    with pytest.raises(SubmissionConflict, match="selection changed"):
+        repository.create_single_diagnostic(
+            ScanTarget(1, 1), database.batch_id, **arguments  # type: ignore[arg-type]
+        )
+
+    with closing(database.factory()) as connection:  # type: ignore[arg-type]
+        count = connection.execute(
+            "SELECT count(*) FROM submission_runs WHERE state='canary_running'"
+        ).fetchone()[0]
+    assert count == 0
+
+
+def test_single_diagnostic_rejects_canonical_snapshot_drift(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=4)
+    _canonical_submission_snapshot(database)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_single_diagnostic(
+        ScanTarget(1, 1), database.batch_id
+    )
+    with closing(database.factory()) as connection, connection:  # type: ignore[operator]
+        connection.execute(
+            "UPDATE repair_tasks SET proposed_name='Changed' WHERE id=?",
+            (preview.candidate.task_id,),
+        )
+
+    with pytest.raises(SubmissionConflict, match="approved snapshot"):
+        repository.create_single_diagnostic(
+            ScanTarget(1, 1),
+            database.batch_id,
+            expected_task_id=preview.candidate.task_id,
+            expected_item_id=preview.candidate.item_id,
+            expected_selection_digest=preview.selection_digest,
+        )
+
+
 def test_create_batch_snapshots_exactly_ten_items_in_running_state(
     tmp_path,
 ) -> None:  # type: ignore[no-untyped-def]

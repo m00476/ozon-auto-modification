@@ -12,6 +12,7 @@ from ozon_repair.repair.diagnostic_acceptance import contract_acknowledgements
 from ozon_repair.submissions.models import (
     SubmissionBatchPreview,
     SubmissionCandidate,
+    SubmissionDiagnosticPreview,
     SubmissionItem,
     SubmissionItemState,
     SubmissionPhase,
@@ -48,6 +49,51 @@ class SubmissionRepository:
             return self._preview_batch_in_transaction(
                 connection, target, review_batch_id, limit=limit
             )
+
+    def preview_single_diagnostic(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+    ) -> SubmissionDiagnosticPreview:
+        with closing(self._connection_factory()) as connection:
+            connection.execute("BEGIN")
+            return self._preview_single_diagnostic_in_transaction(
+                connection, target, review_batch_id
+            )
+
+    def _preview_single_diagnostic_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        target: ScanTarget,
+        review_batch_id: int,
+    ) -> SubmissionDiagnosticPreview:
+        self._validate_target(connection, target)
+        batch = self._approved_batch(connection, target, review_batch_id)
+        canonical = self._canonical_approved_candidates(
+            connection, target, review_batch_id, batch
+        )
+        candidate = next(
+            (candidate for candidate in canonical if candidate["eligible"]),
+            None,
+        )
+        if candidate is None:
+            raise SubmissionConflict("No approved ready task remains")
+        selected = SubmissionCandidate(
+            position=1,
+            task_id=int(candidate["task_id"]),
+            item_id=str(candidate["item_id"]),
+            offer_id=str(candidate["offer_id"]),
+            original_name=str(candidate["current_name"]),
+            proposed_name=str(candidate["proposed_name"]),
+        )
+        return SubmissionDiagnosticPreview(
+            account_id=target.account_id,
+            shop_id=target.shop_id,
+            review_batch_id=review_batch_id,
+            approved_digest=str(batch[4]),
+            selection_digest=self._selection_digest((selected,)),
+            candidate=selected,
+        )
 
     def _preview_batch_in_transaction(
         self,
@@ -295,6 +341,75 @@ class SubmissionRepository:
                             SubmissionItemState.PENDING,
                         ),
                     )
+                connection.commit()
+                return self._load_run(connection, run_id)
+            except sqlite3.IntegrityError as error:
+                connection.rollback()
+                raise SubmissionConflict(
+                    "A submission run already exists for this shop"
+                ) from error
+            except Exception:
+                connection.rollback()
+                raise
+
+    def create_single_diagnostic(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        expected_task_id: int,
+        expected_item_id: str,
+        expected_selection_digest: str,
+    ) -> SubmissionRun:
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                preview = self._preview_single_diagnostic_in_transaction(
+                    connection, target, review_batch_id
+                )
+                if (
+                    preview.candidate.task_id != expected_task_id
+                    or preview.candidate.item_id != expected_item_id
+                    or preview.selection_digest != expected_selection_digest
+                ):
+                    raise SubmissionConflict(
+                        "Approved diagnostic selection changed before start"
+                    )
+                now = self._clock().isoformat()
+                cursor = connection.execute(
+                    """INSERT INTO submission_runs
+                       (review_batch_id, account_id, shop_id, candidate_digest,
+                        state, canary_task_id, stop_requested,
+                        created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+                    (
+                        review_batch_id,
+                        target.account_id,
+                        target.shop_id,
+                        preview.selection_digest,
+                        SubmissionState.CANARY_RUNNING,
+                        preview.candidate.task_id,
+                        now,
+                        now,
+                    ),
+                )
+                run_id = int(cursor.lastrowid)
+                candidate = preview.candidate
+                connection.execute(
+                    """INSERT INTO submission_run_items
+                       (run_id, task_id, position, item_id, offer_id,
+                        original_name, proposed_name, state)
+                       VALUES (?, ?, 1, ?, ?, ?, ?, ?)""",
+                    (
+                        run_id,
+                        candidate.task_id,
+                        candidate.item_id,
+                        candidate.offer_id,
+                        candidate.original_name,
+                        candidate.proposed_name,
+                        SubmissionItemState.PENDING,
+                    ),
+                )
                 connection.commit()
                 return self._load_run(connection, run_id)
             except sqlite3.IntegrityError as error:
