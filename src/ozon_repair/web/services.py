@@ -272,6 +272,19 @@ class SubmissionControlService(Protocol):
         expected_selection_digest: str,
     ) -> "SubmissionBatchReservation": ...
 
+    def preview_three_item_pilot(
+        self, target: ScanTarget, review_batch_id: int
+    ) -> SubmissionBatchPreview: ...
+
+    def reserve_three_item_pilot(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        reviewer_name: str,
+        expected_selection_digest: str,
+    ) -> "SubmissionThreeItemPilotReservation": ...
+
     def preview_single_diagnostic(
         self, target: ScanTarget, review_batch_id: int
     ) -> SubmissionDiagnosticPreview: ...
@@ -297,6 +310,14 @@ class SubmissionConfirmationReservation(Protocol):
 
 
 class SubmissionBatchReservation(Protocol):
+    run_id: int
+
+    async def execute(self) -> SubmissionRunDetail: ...
+
+    def release(self) -> None: ...
+
+
+class SubmissionThreeItemPilotReservation(Protocol):
     run_id: int
 
     async def execute(self) -> SubmissionRunDetail: ...
@@ -445,6 +466,44 @@ class LocalSubmissionService:
         self, target: ScanTarget, review_batch_id: int, *, limit: int
     ) -> SubmissionBatchPreview:
         return self.repository.preview_batch(target, review_batch_id, limit=limit)
+
+    def preview_three_item_pilot(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+    ) -> SubmissionBatchPreview:
+        if not self.real_contract_diagnostic:
+            raise FormalModeDisabled(
+                "three-item pilot requires real contract diagnostic mode"
+            )
+        return self.repository.preview_three_item_pilot(target, review_batch_id)
+
+    def reserve_three_item_pilot(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        reviewer_name: str,
+        expected_selection_digest: str,
+    ) -> "_LocalThreeItemPilotReservation":
+        if not self.real_contract_diagnostic:
+            raise FormalModeDisabled(
+                "three-item pilot requires real contract diagnostic mode"
+            )
+        lease = self.coordinator.acquire(target.account_id)
+        try:
+            run = self.repository.create_three_item_pilot(
+                target,
+                review_batch_id,
+                reviewer_name=reviewer_name,
+                expected_selection_digest=expected_selection_digest,
+            )
+        except BaseException:
+            lease.release()
+            raise
+        return _LocalThreeItemPilotReservation(
+            self, run.id, target.account_id, lease
+        )
 
     def preview_single_diagnostic(
         self,
@@ -631,6 +690,43 @@ class _LocalBatchReservation:
                 target = ScanTarget(detail.run.account_id, detail.run.shop_id)
                 core = await self.service._service_for(target)
                 return await core.run_batch(self.run_id)
+        except BaseException as error:
+            try:
+                self.service.repository.request_stop(self.run_id)
+            except BaseException as stop_error:
+                _add_secondary_error(error, stop_error)
+            raise
+        finally:
+            self.lease.release()
+
+    def release(self) -> None:
+        try:
+            if not self._started:
+                self.service.repository.request_stop(self.run_id)
+        finally:
+            self.lease.release()
+
+
+@dataclass
+class _LocalThreeItemPilotReservation:
+    service: LocalSubmissionService
+    run_id: int
+    account_id: int
+    lease: AccountOperationLease
+    _started: bool = field(default=False, init=False, repr=False)
+
+    async def execute(self) -> SubmissionRunDetail:
+        if self._started:
+            raise SubmissionConflict("three-item pilot reservation is already used")
+        self._started = True
+        try:
+            async with self.service._account_lock(self.account_id):
+                detail = self.service.repository.get(self.run_id)
+                if detail.run.account_id != self.account_id:
+                    raise SubmissionConflict("three-item pilot account changed")
+                target = ScanTarget(detail.run.account_id, detail.run.shop_id)
+                core = await self.service._service_for(target)
+                return await core.run_three_item_pilot(self.run_id)
         except BaseException as error:
             try:
                 self.service.repository.request_stop(self.run_id)

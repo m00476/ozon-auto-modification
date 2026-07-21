@@ -19,6 +19,7 @@ from ozon_repair.orchestration.account_operations import (
 from ozon_repair.repair.worker import SubmissionResult
 from ozon_repair.repositories.submissions import SubmissionConflict
 from ozon_repair.submissions.models import (
+    SubmissionBatchPreview,
     SubmissionCandidate,
     SubmissionDiagnosticPreview,
     SubmissionItem,
@@ -426,6 +427,36 @@ class SuccessfulBatchRepository(RetirementRepository):
         raise AssertionError("successful batch must not record a failure")
 
 
+class SuccessfulThreeItemPilotRepository(SuccessfulBatchRepository):
+    def __init__(self) -> None:
+        super().__init__()
+        self.run = replace(
+            self.run,
+            state=SubmissionState.RUNNING,
+            total_count=3,
+            canary_task_id=None,
+            confirmed_by="马允杰",
+            candidate_digest="a" * 64,
+        )
+        self.items = [
+            _retirement_item(task_id, task_id) for task_id in range(1, 4)
+        ]
+
+    def create_three_item_pilot(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        reviewer_name: str,
+        expected_selection_digest: str,
+    ) -> SubmissionRun:
+        assert target == ScanTarget(1, 9)
+        assert review_batch_id == 1
+        assert reviewer_name == "马允杰"
+        assert expected_selection_digest == "a" * 64
+        return self.run
+
+
 def _detail(
     state: SubmissionState = SubmissionState.AWAITING_CANARY_CONFIRMATION,
     *,
@@ -640,6 +671,131 @@ class CompletedDiagnosticCore:
         if self.error is not None:
             raise self.error
         return _detail(SubmissionState.STOPPED, account_id=1, shop_id=1)
+
+
+class ThreeItemPilotReservationRepository:
+    def __init__(self) -> None:
+        self.preview_calls: list[tuple[ScanTarget, int]] = []
+        self.create_calls: list[tuple[ScanTarget, int, str, str]] = []
+        self.stop_calls: list[int] = []
+        detail = _detail(SubmissionState.RUNNING, account_id=1, shop_id=1)
+        self.detail = SubmissionRunDetail(
+            replace(
+                detail.run,
+                total_count=3,
+                canary_task_id=None,
+                confirmed_by="马允杰",
+                candidate_digest="a" * 64,
+            ),
+            detail.items,
+        )
+
+    def preview_three_item_pilot(
+        self, target: ScanTarget, review_batch_id: int
+    ) -> SubmissionBatchPreview:
+        self.preview_calls.append((target, review_batch_id))
+        return SubmissionBatchPreview(
+            account_id=1,
+            shop_id=1,
+            review_batch_id=1,
+            limit=3,
+            approved_digest="b" * 64,
+            selection_digest="a" * 64,
+            items=tuple(
+                SubmissionCandidate(
+                    position,
+                    position,
+                    f"item-{position}",
+                    f"offer-{position}",
+                    f"Old {position}",
+                    f"New {position}",
+                )
+                for position in range(1, 4)
+            ),
+        )
+
+    def create_three_item_pilot(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        reviewer_name: str,
+        expected_selection_digest: str,
+    ) -> SubmissionRun:
+        self.create_calls.append(
+            (target, review_batch_id, reviewer_name, expected_selection_digest)
+        )
+        return self.detail.run
+
+    def get(self, run_id: int) -> SubmissionRunDetail:
+        assert run_id == 7
+        return self.detail
+
+    def request_stop(self, run_id: int) -> None:
+        assert run_id == 7
+        self.stop_calls.append(run_id)
+
+
+class CompletedThreeItemPilotCore:
+    def __init__(self) -> None:
+        self.run_ids: list[int] = []
+
+    async def run_three_item_pilot(self, run_id: int) -> SubmissionRunDetail:
+        self.run_ids.append(run_id)
+        detail = _detail(SubmissionState.COMPLETED, account_id=1, shop_id=1)
+        return SubmissionRunDetail(
+            replace(detail.run, total_count=3, canary_task_id=None),
+            detail.items,
+        )
+
+
+def test_three_item_pilot_preview_requires_diagnostic_mode() -> None:
+    repository = ThreeItemPilotReservationRepository()
+    service = LocalSubmissionService(
+        repository=repository,  # type: ignore[arg-type]
+        accounts=object(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(FormalModeDisabled, match="three-item pilot"):
+        service.preview_three_item_pilot(ScanTarget(1, 1), 1)
+
+    assert repository.preview_calls == []
+
+
+@pytest.mark.asyncio
+async def test_three_item_pilot_reservation_runs_and_releases_account() -> None:
+    repository = ThreeItemPilotReservationRepository()
+    coordinator = AccountOperationCoordinator()
+    service = LocalSubmissionService(
+        repository=repository,  # type: ignore[arg-type]
+        accounts=object(),  # type: ignore[arg-type]
+        coordinator=coordinator,
+        real_contract_diagnostic=True,
+    )
+    core = CompletedThreeItemPilotCore()
+
+    async def service_for(target: ScanTarget) -> CompletedThreeItemPilotCore:
+        assert target == ScanTarget(1, 1)
+        return core
+
+    service._service_for = service_for  # type: ignore[method-assign]
+    preview = service.preview_three_item_pilot(ScanTarget(1, 1), 1)
+    reservation = service.reserve_three_item_pilot(
+        ScanTarget(1, 1),
+        1,
+        reviewer_name="马允杰",
+        expected_selection_digest=preview.selection_digest,
+    )
+    with pytest.raises(AccountOperationConflict):
+        coordinator.acquire(1)
+
+    result = await reservation.execute()
+
+    assert result.run.total_count == 3
+    assert core.run_ids == [7]
+    assert repository.stop_calls == []
+    replacement = coordinator.acquire(1)
+    replacement.release()
 
 
 def test_single_diagnostic_preview_requires_diagnostic_mode() -> None:
@@ -1090,6 +1246,47 @@ async def test_confirmed_batch_public_path_owns_distinct_pages_and_transports(
     assert [page.close_calls for page in context.new_pages] == [1, 1]
     assert control_page.route_calls == 0
     assert control_page.unroute_calls == 0
+    assert control_page.close_calls == 0
+    assert all(page is control_page for page in observer.pages)
+    assert sessions.close_calls == []
+
+
+@pytest.mark.asyncio
+async def test_three_item_pilot_uses_distinct_pages_and_direct_submitters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = SuccessfulThreeItemPilotRepository()
+    (
+        local,
+        _,
+        control_page,
+        context,
+        sessions,
+        observer,
+        workers,
+        transports,
+    ) = await _production_submission_service(
+        monkeypatch,
+        repository=repository,
+        real_contract_diagnostic=True,
+    )
+    reservation = local.reserve_three_item_pilot(
+        ScanTarget(1, 9),
+        1,
+        reviewer_name="马允杰",
+        expected_selection_digest="a" * 64,
+    )
+
+    result = await reservation.execute()
+
+    assert result.run.state is SubmissionState.COMPLETED
+    assert repository.submitted == [1, 2, 3]
+    assert repository.claim_next_calls == 3
+    assert len(context.new_pages) == 3
+    assert len({id(page) for page in context.new_pages}) == 3
+    assert [worker.page for worker in workers.instances] == context.new_pages
+    assert transports.instances == []
+    assert [page.close_calls for page in context.new_pages] == [1, 1, 1]
     assert control_page.close_calls == 0
     assert all(page is control_page for page in observer.pages)
     assert sessions.close_calls == []

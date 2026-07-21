@@ -140,6 +140,19 @@ class SubmissionService:
             if detail.run.state is not SubmissionState.RUNNING:
                 return detail
 
+    async def run_three_item_pilot(self, run_id: int) -> SubmissionRunDetail:
+        detail = self._repository.get(run_id)
+        if (
+            detail.run.state is not SubmissionState.RUNNING
+            or detail.run.canary_task_id is not None
+            or detail.run.total_count != 3
+            or len(detail.items) != 3
+        ):
+            raise SubmissionConflict(
+                "Three-item pilot must contain exactly three items"
+            )
+        return await self.run_batch(run_id)
+
     def request_stop(self, run_id: int) -> SubmissionRunDetail:
         self._repository.request_stop(run_id)
         return self._repository.get(run_id)

@@ -432,6 +432,26 @@ async def test_run_single_diagnostic_rejects_multi_item_canary() -> None:
 
 
 @pytest.mark.asyncio
+async def test_three_item_pilot_runs_exactly_three_items_sequentially() -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=3)
+    worker = FakeWorker({})
+
+    result = await _service(repository, worker).run_three_item_pilot(1)
+
+    assert worker.calls == [(1, "company-1"), (2, "company-1"), (3, "company-1")]
+    assert result.run.state is SubmissionState.COMPLETED
+    assert len(result.items) == 3
+
+
+@pytest.mark.asyncio
+async def test_three_item_pilot_rejects_non_three_item_snapshot() -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=4)
+
+    with pytest.raises(SubmissionConflict, match="exactly three"):
+        await _service(repository, FakeWorker({})).run_three_item_pilot(1)
+
+
+@pytest.mark.asyncio
 async def test_confirmed_batch_is_sequential_and_stops_on_first_error() -> None:
     repository = FakeSubmissionRepository()
     repository.run = replace(
