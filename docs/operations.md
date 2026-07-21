@@ -1,5 +1,9 @@
 # 本地运维说明
 
+固定三商品真实提交试运行请严格按照
+[`docs/runbooks/ozon-839-three-item-live-pilot.md`](runbooks/ozon-839-three-item-live-pilot.md)
+执行；必须先完成双预览一致性检查并重新取得当次授权。
+
 ## Ozon-839 页面错误契约发现
 
 此功能只用于确认 Ozon Seller 页面中“名称/标题错误”的只读数据契约，不修改商品标题，也不授权提交或发送审核。
