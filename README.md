@@ -16,3 +16,7 @@
 该模式不会自动重试，也不允许继续剩余批次；调用 `/confirm-canary` 固定返回
 冲突/禁用响应。必须根据重新打开的 Ozon 商品页和脱敏证据共同判断结果，不能仅凭
 HTTP 2xx 认定成功。
+
+固定 Ozon-839 十商品真实标题批次必须遵循
+`docs/runbooks/ozon-839-ten-item-live-submission.md`。不得用单金丝雀诊断命令替代，
+也不得添加 `--real-contract-diagnostic`。
