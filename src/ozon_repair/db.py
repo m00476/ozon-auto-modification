@@ -495,3 +495,20 @@ def migrate(connection: sqlite3.Connection) -> None:
         except Exception:
             connection.rollback()
             raise
+        version = 8
+    if version < 9:
+        try:
+            connection.execute("BEGIN")
+            connection.execute(
+                "ALTER TABLE error_contract_discovery_runs "
+                "ADD COLUMN blocked_request_method TEXT"
+            )
+            connection.execute(
+                "ALTER TABLE error_contract_discovery_runs "
+                "ADD COLUMN blocked_request_path TEXT"
+            )
+            connection.execute("PRAGMA user_version=9")
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise

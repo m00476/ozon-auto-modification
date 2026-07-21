@@ -17,6 +17,7 @@ from ozon_repair.error_contract.models import (
     ComparisonResult,
     ContractEvaluation,
     DiscoverySample,
+    blocked_request_diagnostic,
 )
 
 
@@ -346,22 +347,37 @@ class ErrorContractRepository:
                 connection.rollback()
                 raise
 
-    def fail(self, run_id: int, error_type: str, error_message: str) -> None:
+    def fail(
+        self,
+        run_id: int,
+        error_type: str,
+        error_message: str,
+        *,
+        blocked_request_method: object = None,
+        blocked_request_path: object = None,
+    ) -> None:
         safe_error_type = str(error_type or "").strip() or "Error"
         safe_error_type = safe_error_type[:128]
         safe_error_message = str(error_message or "")[:1000]
+        diagnostic = blocked_request_diagnostic(
+            blocked_request_method,
+            blocked_request_path,
+        )
         with closing(self._connection_factory()) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
                 cursor = connection.execute(
                     """UPDATE error_contract_discovery_runs
                        SET state='failed', stage='finished', completed_at=?,
-                           error_type=?, error_message=?
+                           error_type=?, error_message=?, blocked_request_method=?,
+                           blocked_request_path=?
                        WHERE id=? AND state='running'""",
                     (
                         self._clock().isoformat(),
                         safe_error_type,
                         safe_error_message,
+                        diagnostic.method if diagnostic is not None else None,
+                        diagnostic.path if diagnostic is not None else None,
                         run_id,
                     ),
                 )
@@ -398,7 +414,8 @@ class ErrorContractRepository:
                           matched_count, mismatch_count, missing_count, contract_method,
                           contract_path, response_field_path,
                           contract_fingerprint_sha256, started_at, completed_at,
-                          error_type, error_message
+                          error_type, error_message, blocked_request_method,
+                          blocked_request_path
                    FROM error_contract_discovery_runs WHERE id=?""",
                 (run_id,),
             ).fetchone()

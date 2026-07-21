@@ -164,6 +164,8 @@ def test_start_complete_and_get_persist_only_normalized_isolated_evidence(reposi
         "completed_at": NOW.isoformat(),
         "error_type": None,
         "error_message": None,
+        "blocked_request_method": None,
+        "blocked_request_path": None,
     }
     assert [row["sample_order"] for row in detail["samples"]] == list(range(1, 31))
     first = detail["samples"][0]
@@ -477,6 +479,62 @@ def test_fail_strips_and_truncates_long_error_type(repository) -> None:  # type:
     run = repo.get(run_id)["run"]
     assert run["state"] == "failed"
     assert run["error_type"] == "T" * 128
+
+
+def test_fail_persists_safe_blocked_request_diagnostic(repository) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    run_id = repo.start(ScanTarget(1, 1), 30)
+
+    repo.fail(
+        run_id,
+        "write_request_blocked",
+        "seller write request was blocked",
+        blocked_request_method="post",
+        blocked_request_path="/api/example",
+    )
+
+    run = repo.get(run_id)["run"]
+    assert run["blocked_request_method"] == "POST"
+    assert run["blocked_request_path"] == "/api/example"
+    assert run["error_message"] == "seller write request was blocked"
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/api/example"),
+        ("POST", "api/example"),
+        ("POST", "//seller.ozon.ru/api/example"),
+        ("POST", "/api/example?token=secret"),
+        ("POST", "/api/example#fragment"),
+        ("POST", "/api\\example"),
+        ("POST", "/https://seller.ozon.ru/api/example"),
+        ("POST", "/api/%3Ftoken"),
+        ("POST", "/user@example/api"),
+        ("POST", "/api/example\x00secret"),
+        (None, "/api/example"),
+        ("POST", None),
+    ],
+)
+def test_fail_discards_unsafe_blocked_request_diagnostic(
+    repository, method: object, path: object
+) -> None:  # type: ignore[no-untyped-def]
+    _, repo = repository
+    run_id = repo.start(ScanTarget(1, 1), 30)
+
+    repo.fail(
+        run_id,
+        "write_request_blocked",
+        "seller write request was blocked",
+        blocked_request_method=method,
+        blocked_request_path=path,
+    )
+
+    run = repo.get(run_id)["run"]
+    assert run["state"] == "failed"
+    assert run["blocked_request_method"] is None
+    assert run["blocked_request_path"] is None
+    assert run["error_message"] == "seller write request was blocked"
 
 
 def test_complete_rejects_validated_full_url_contract_and_rolls_back(repository) -> None:  # type: ignore[no-untyped-def]
@@ -850,6 +908,14 @@ def test_recover_interrupted_handles_v7_running_row_after_v8_upgrade(
     factory, repo = repository
     run_id = repo.start(ScanTarget(1, 1), 30)
     with factory() as connection:
+        connection.execute(
+            "ALTER TABLE error_contract_discovery_runs "
+            "DROP COLUMN blocked_request_method"
+        )
+        connection.execute(
+            "ALTER TABLE error_contract_discovery_runs "
+            "DROP COLUMN blocked_request_path"
+        )
         connection.execute("ALTER TABLE error_contract_discovery_runs DROP COLUMN stage")
         connection.execute("PRAGMA user_version=7")
 

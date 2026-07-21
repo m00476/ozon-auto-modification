@@ -31,7 +31,7 @@ def test_migration_is_idempotent() -> None:
     conn = sqlite3.connect(":memory:")
     migrate(conn)
     migrate(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
 
 
 def test_migrate_v1_adds_review_tables_without_data_loss() -> None:
@@ -66,7 +66,7 @@ def test_migrate_v1_adds_review_tables_without_data_loss() -> None:
         for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
     assert {"candidate_review_batches", "candidate_review_samples"} <= tables
-    assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
     assert connection.execute("SELECT account_code FROM accounts").fetchone()[0] == "account-1"
     assert connection.execute("SELECT display_name FROM shops").fetchone()[0] == "shop-10"
 
@@ -138,6 +138,8 @@ def test_error_contract_migration_has_isolated_checked_schema_and_indexes() -> N
         for fragment in forbidden_fragments
     )
     assert {
+        "blocked_request_method",
+        "blocked_request_path",
         "stage",
         "requested_samples",
         "observed_response_count",
@@ -315,7 +317,7 @@ def test_v7_migration_upgrades_v6_without_data_loss_and_is_schema_idempotent() -
         "WHERE name LIKE 'error_contract_discovery_%' ORDER BY type, name"
     ).fetchall()
 
-    assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
     account_code = connection.execute(
         "SELECT account_code FROM accounts WHERE id=7"
     ).fetchone()[0]
@@ -356,6 +358,13 @@ def test_v8_migration_upgrades_v7_progress_without_data_loss() -> None:
         "(account_id, shop_id, state, requested_samples, started_at, stage) "
         "VALUES (1, 1, 'running', 30, 'now', 'filtering')"
     )
+    connection.execute(
+        "ALTER TABLE error_contract_discovery_runs "
+        "DROP COLUMN blocked_request_method"
+    )
+    connection.execute(
+        "ALTER TABLE error_contract_discovery_runs DROP COLUMN blocked_request_path"
+    )
     connection.execute("ALTER TABLE error_contract_discovery_runs DROP COLUMN stage")
     connection.execute("PRAGMA user_version=7")
     connection.commit()
@@ -368,10 +377,47 @@ def test_v8_migration_upgrades_v7_progress_without_data_loss() -> None:
         )
     }
     assert "stage" in columns
-    assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
     assert connection.execute(
         "SELECT state, stage FROM error_contract_discovery_runs"
     ).fetchone() == ("running", "listening")
+
+
+def test_v9_migration_adds_nullable_diagnostics_without_backfill() -> None:
+    connection = sqlite3.connect(":memory:")
+    migrate(connection)
+    connection.execute(
+        "INSERT INTO accounts(id, account_code, email_hint, user_data_dir, status, created_at) "
+        "VALUES (1, 'a', 'm', 'p', 'authenticated', 'now')"
+    )
+    connection.execute(
+        "INSERT INTO shops(id, account_id, company_id, display_name) "
+        "VALUES (1, 1, 'c', 's')"
+    )
+    connection.execute(
+        "INSERT INTO error_contract_discovery_runs "
+        "(id, account_id, shop_id, state, stage, requested_samples, started_at, "
+        "completed_at, error_type, error_message) "
+        "VALUES (1, 1, 1, 'failed', 'finished', 30, 'start', 'end', "
+        "'write_request_blocked', 'seller write request was blocked')"
+    )
+    connection.execute(
+        "ALTER TABLE error_contract_discovery_runs "
+        "DROP COLUMN blocked_request_method"
+    )
+    connection.execute(
+        "ALTER TABLE error_contract_discovery_runs DROP COLUMN blocked_request_path"
+    )
+    connection.execute("PRAGMA user_version=8")
+    connection.commit()
+
+    migrate(connection)
+
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
+    assert connection.execute(
+        "SELECT blocked_request_method, blocked_request_path "
+        "FROM error_contract_discovery_runs WHERE id=1"
+    ).fetchone() == (None, None)
 
 
 def test_v8_migration_rolls_back_when_v7_state_is_corrupt() -> None:
