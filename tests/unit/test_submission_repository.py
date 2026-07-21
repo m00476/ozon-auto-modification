@@ -166,6 +166,67 @@ def test_batch_preview_rejects_drift_from_canonical_approved_snapshot(
         )
 
 
+def test_three_item_pilot_preview_selects_exactly_next_three_eligible(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=5)
+    _canonical_submission_snapshot(database)
+    with closing(database.factory()) as connection, connection:  # type: ignore[operator]
+        connection.execute(
+            "UPDATE repair_tasks SET status='submitted', attempts=1, submitted_at=? WHERE id=?",
+            ("2026-07-21T00:00:00+00:00", database.task_ids[0]),
+        )
+        connection.execute(
+            "UPDATE repair_tasks SET status='page_changed', attempts=1 WHERE id=?",
+            (database.task_ids[1],),
+        )
+
+    preview = SubmissionRepository(  # type: ignore[arg-type]
+        database.factory
+    ).preview_three_item_pilot(ScanTarget(1, 1), database.batch_id)
+
+    assert preview.limit == 3
+    assert [item.position for item in preview.items] == [1, 2, 3]
+    assert [item.task_id for item in preview.items] == list(database.task_ids[2:5])
+    assert len(preview.selection_digest) == 64
+
+
+def test_create_three_item_pilot_snapshots_only_previewed_items(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=5)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_three_item_pilot(ScanTarget(1, 1), database.batch_id)
+
+    run = repository.create_three_item_pilot(
+        ScanTarget(1, 1),
+        database.batch_id,
+        reviewer_name="马允杰",
+        expected_selection_digest=preview.selection_digest,
+    )
+    detail = repository.get(run.id)
+
+    assert detail.run.total_count == 3
+    assert detail.run.state is SubmissionState.RUNNING
+    assert detail.run.canary_task_id is None
+    assert [item.task_id for item in detail.items] == list(database.task_ids[:3])
+
+
+def test_create_three_item_pilot_rejects_stale_selection_digest(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=4)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+
+    with pytest.raises(SubmissionConflict, match="selection changed"):
+        repository.create_three_item_pilot(
+            ScanTarget(1, 1),
+            database.batch_id,
+            reviewer_name="马允杰",
+            expected_selection_digest="0" * 64,
+        )
+
+
 def test_single_diagnostic_preview_selects_first_canonical_eligible_task(
     tmp_path,
 ) -> None:  # type: ignore[no-untyped-def]

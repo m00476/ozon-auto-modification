@@ -50,6 +50,20 @@ class SubmissionRepository:
                 connection, target, review_batch_id, limit=limit
             )
 
+    def preview_three_item_pilot(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+    ) -> SubmissionBatchPreview:
+        with closing(self._connection_factory()) as connection:
+            connection.execute("BEGIN")
+            return self._preview_fixed_batch_in_transaction(
+                connection,
+                target,
+                review_batch_id,
+                exact_limit=3,
+            )
+
     def preview_single_diagnostic(
         self,
         target: ScanTarget,
@@ -105,14 +119,31 @@ class SubmissionRepository:
     ) -> SubmissionBatchPreview:
         if limit != 10:
             raise SubmissionConflict("Live batch limit must be exactly 10")
+        return self._preview_fixed_batch_in_transaction(
+            connection,
+            target,
+            review_batch_id,
+            exact_limit=10,
+        )
+
+    def _preview_fixed_batch_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        exact_limit: int,
+    ) -> SubmissionBatchPreview:
         self._validate_target(connection, target)
         batch = self._approved_batch(connection, target, review_batch_id)
         canonical = self._canonical_approved_candidates(
             connection, target, review_batch_id, batch
         )
         eligible = [candidate for candidate in canonical if candidate["eligible"]]
-        if len(eligible) < limit:
-            raise SubmissionConflict("Fewer than 10 approved ready tasks remain")
+        if len(eligible) < exact_limit:
+            raise SubmissionConflict(
+                f"Fewer than {exact_limit} approved ready tasks remain"
+            )
         items = tuple(
             SubmissionCandidate(
                 position=position,
@@ -122,13 +153,13 @@ class SubmissionRepository:
                 original_name=str(candidate["current_name"]),
                 proposed_name=str(candidate["proposed_name"]),
             )
-            for position, candidate in enumerate(eligible[:limit], start=1)
+            for position, candidate in enumerate(eligible[:exact_limit], start=1)
         )
         return SubmissionBatchPreview(
             account_id=target.account_id,
             shop_id=target.shop_id,
             review_batch_id=review_batch_id,
-            limit=limit,
+            limit=exact_limit,
             approved_digest=str(batch[4]),
             selection_digest=self._selection_digest(items),
             items=items,
@@ -291,14 +322,52 @@ class SubmissionRepository:
         reviewer_name: str,
         expected_selection_digest: str,
     ) -> SubmissionRun:
+        if limit != 10:
+            raise SubmissionConflict("Live batch limit must be exactly 10")
+        return self._create_fixed_batch(
+            target,
+            review_batch_id,
+            exact_limit=10,
+            reviewer_name=reviewer_name,
+            expected_selection_digest=expected_selection_digest,
+        )
+
+    def create_three_item_pilot(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        reviewer_name: str,
+        expected_selection_digest: str,
+    ) -> SubmissionRun:
+        return self._create_fixed_batch(
+            target,
+            review_batch_id,
+            exact_limit=3,
+            reviewer_name=reviewer_name,
+            expected_selection_digest=expected_selection_digest,
+        )
+
+    def _create_fixed_batch(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        exact_limit: int,
+        reviewer_name: str,
+        expected_selection_digest: str,
+    ) -> SubmissionRun:
         reviewer = " ".join(reviewer_name.split())
         if not reviewer or len(reviewer) > 128:
             raise SubmissionConflict("Batch confirmation reviewer is invalid")
         with closing(self._connection_factory()) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
-                preview = self._preview_batch_in_transaction(
-                    connection, target, review_batch_id, limit=limit
+                preview = self._preview_fixed_batch_in_transaction(
+                    connection,
+                    target,
+                    review_batch_id,
+                    exact_limit=exact_limit,
                 )
                 if preview.selection_digest != expected_selection_digest:
                     raise SubmissionConflict(
