@@ -3,9 +3,16 @@ from datetime import UTC, datetime
 
 import pytest
 
+from ozon_repair.browser.shop_context import CompanyMismatch
 from ozon_repair.domain.models import ScanTarget, TaskStatus
+from ozon_repair.repair.browser_requests import ResponseContractMismatch
 from ozon_repair.repair.input_evidence import InputStabilityFailed
-from ozon_repair.repair.worker import PageChanged, SubmissionResult
+from ozon_repair.repair.worker import InvalidTitle, PageChanged, SubmissionResult
+from ozon_repair.submissions.errors import (
+    FatalSubmissionError,
+    SafePreflightTemporaryError,
+    SubmissionContractChanged,
+)
 from ozon_repair.submissions.models import (
     SubmissionItem,
     SubmissionItemState,
@@ -66,9 +73,27 @@ class FakeSubmissionRepository:
         self.claim_next_calls = 0
         self.submitted: list[int] = []
         self.failures: list[tuple[int, bool, TaskStatus]] = []
+        self.failure_decisions: list[tuple[int, str, bool]] = []
         self.failure_evidence: list[dict[str, object] | None] = []
         self.events: list[tuple[str, int]] = []
         self.diagnostics: list[tuple[int, dict[str, object]]] = []
+
+    @classmethod
+    def for_bounded_batch(cls, *, total: int) -> "FakeSubmissionRepository":
+        repository = cls()
+        repository.run = replace(
+            repository.run,
+            state=SubmissionState.RUNNING,
+            total_count=total,
+            canary_task_id=None,
+            confirmed_by="马允杰",
+            canary_confirmed_at=NOW,
+        )
+        repository.items = [
+            _item(task_id, task_id) for task_id in range(1, total + 1)
+        ]
+        repository.next_items = repository.items.copy()
+        return repository
 
     def create(self, target: ScanTarget, review_batch_id: int) -> SubmissionRun:
         assert target == ScanTarget(1, 1)
@@ -105,7 +130,8 @@ class FakeSubmissionRepository:
         self.events.append(("submitted", task_id))
         state = (
             SubmissionState.AWAITING_CANARY_CONFIRMATION
-            if task_id == 1
+            if self.run.state is SubmissionState.CANARY_RUNNING
+            and self.run.canary_task_id == task_id
             else SubmissionState.RUNNING
         )
         self.run = replace(self.run, state=state)
@@ -123,6 +149,7 @@ class FakeSubmissionRepository:
         update_ack: bool | None = None,
         draft_ack: bool | None = None,
         evidence: dict[str, object] | None = None,
+        continue_run: bool = False,
     ) -> SubmissionRun:
         assert run_id == 1
         assert error_type
@@ -130,10 +157,16 @@ class FakeSubmissionRepository:
         if error_type == "IncompleteAcknowledgement":
             assert update_ack is not None
         self.failures.append((task_id, uncertain, task_status))
+        self.failure_decisions.append((task_id, error_type, continue_run))
         self.failure_evidence.append(evidence)
         self.run = replace(
             self.run,
             state=(
+                SubmissionState.COMPLETED
+                if continue_run and not self.next_items
+                else SubmissionState.RUNNING
+                if continue_run
+                else
                 SubmissionState.STOPPED_UNCERTAIN
                 if uncertain
                 else SubmissionState.STOPPED
@@ -351,3 +384,99 @@ async def test_confirmed_batch_is_sequential_and_stops_on_first_error() -> None:
     assert repository.failures == [(3, True, TaskStatus.SUBMISSION_FAILED)]
     assert repository.claim_next_calls == 2
     assert result.run.state is SubmissionState.STOPPED_UNCERTAIN
+
+
+@pytest.mark.asyncio
+async def test_batch_continues_after_business_failure() -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=3)
+    worker = FakeWorker({1: InvalidTitle("rejected")})
+
+    result = await _service(repository, worker).run_batch(1)
+
+    assert [call[0] for call in worker.calls] == [1, 2, 3]
+    assert repository.failure_decisions[0] == (1, "InvalidTitle", True)
+    assert result.run.state is SubmissionState.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_batch_stops_on_third_consecutive_system_error() -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=5)
+    worker = FakeWorker({1: TimeoutError(), 2: OSError(), 3: RuntimeError()})
+
+    result = await _service(repository, worker).run_batch(1)
+
+    assert [call[0] for call in worker.calls] == [1, 2, 3]
+    assert [row[2] for row in repository.failure_decisions] == [True, True, False]
+    assert result.run.state is SubmissionState.STOPPED_UNCERTAIN
+
+
+@pytest.mark.asyncio
+async def test_success_or_business_rejection_resets_system_counter() -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=6)
+    worker = FakeWorker(
+        {
+            1: TimeoutError(),
+            2: InvalidTitle("bad"),
+            4: TimeoutError(),
+            5: TimeoutError(),
+        }
+    )
+
+    result = await _service(repository, worker).run_batch(1)
+
+    assert [call[0] for call in worker.calls] == [1, 2, 3, 4, 5, 6]
+    assert result.run.state is SubmissionState.COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        CompanyMismatch("wrong company"),
+        SubmissionContractChanged("contract changed"),
+        ResponseContractMismatch("bad acknowledgement"),
+        FatalSubmissionError("account retired"),
+    ],
+    ids=["company", "template", "response", "account"],
+)
+async def test_batch_stops_immediately_on_fatal_error(error: Exception) -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=4)
+    worker = FakeWorker({1: error})
+
+    result = await _service(repository, worker).run_batch(1)
+
+    assert [call[0] for call in worker.calls] == [1]
+    assert repository.failure_decisions[0][2] is False
+    assert result.run.state in {
+        SubmissionState.STOPPED,
+        SubmissionState.STOPPED_UNCERTAIN,
+    }
+
+
+@pytest.mark.asyncio
+async def test_safe_preflight_retries_once_with_a_new_worker() -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=1)
+    workers = [
+        FakeWorker({1: SafePreflightTemporaryError("temporary")}),
+        FakeWorker({1: SubmissionResult.ACCEPTED}),
+    ]
+    created: list[FakeWorker] = []
+
+    def factory(target: ScanTarget, hooks: SubmissionHooks) -> FakeWorker:
+        worker = workers[len(created)]
+        worker.hooks = hooks
+        created.append(worker)
+        return worker
+
+    service = SubmissionService(
+        repository=repository,  # type: ignore[arg-type]
+        worker_factory=factory,
+        company_id_for_target=lambda target: "company-1",
+        redact=str,
+    )
+    result = await service.run_batch(1)
+
+    assert len(created) == 2
+    assert repository.submitted == [1]
+    assert repository.failures == []
+    assert result.run.state is SubmissionState.COMPLETED
