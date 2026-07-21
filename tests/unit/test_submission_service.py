@@ -8,6 +8,7 @@ from ozon_repair.domain.models import ScanTarget, TaskStatus
 from ozon_repair.repair.browser_requests import ResponseContractMismatch
 from ozon_repair.repair.input_evidence import InputStabilityFailed
 from ozon_repair.repair.worker import InvalidTitle, PageChanged, SubmissionResult
+from ozon_repair.repositories.submissions import SubmissionConflict
 from ozon_repair.submissions.errors import (
     FatalSubmissionError,
     SafePreflightTemporaryError,
@@ -77,6 +78,7 @@ class FakeSubmissionRepository:
         self.failure_evidence: list[dict[str, object] | None] = []
         self.events: list[tuple[str, int]] = []
         self.diagnostics: list[tuple[int, dict[str, object]]] = []
+        self.stop_calls: list[int] = []
 
     @classmethod
     def for_bounded_batch(cls, *, total: int) -> "FakeSubmissionRepository":
@@ -193,6 +195,7 @@ class FakeSubmissionRepository:
 
     def request_stop(self, run_id: int) -> SubmissionRun:
         assert run_id == 1
+        self.stop_calls.append(run_id)
         self.run = replace(self.run, state=SubmissionState.STOPPED)
         return self.run
 
@@ -392,6 +395,40 @@ async def test_canary_persists_contract_failure_evidence() -> None:
 
     assert result.run.state is SubmissionState.STOPPED_UNCERTAIN
     assert repository.failure_evidence == [{"contract_failure": safe_evidence}]
+
+
+@pytest.mark.asyncio
+async def test_run_single_diagnostic_executes_once_and_stops() -> None:
+    repository = FakeSubmissionRepository()
+    repository.run = replace(repository.run, total_count=1)
+    repository.items = repository.items[:1]
+    worker = FakeWorker({})
+
+    result = await _service(repository, worker).run_single_diagnostic(1)
+
+    assert worker.calls == [(1, "company-1")]
+    assert repository.events == [
+        ("claim", 1),
+        ("draft_saved", 1),
+        ("submission_started", 1),
+        ("submitted", 1),
+    ]
+    assert repository.stop_calls == [1]
+    assert repository.claim_next_calls == 0
+    assert result.run.state is SubmissionState.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_run_single_diagnostic_rejects_multi_item_canary() -> None:
+    repository = FakeSubmissionRepository()
+    worker = FakeWorker({})
+
+    with pytest.raises(SubmissionConflict, match="Single-item diagnostic"):
+        await _service(repository, worker).run_single_diagnostic(1)
+
+    assert worker.calls == []
+    assert repository.events == []
+    assert repository.stop_calls == []
 
 
 @pytest.mark.asyncio

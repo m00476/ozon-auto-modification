@@ -84,6 +84,23 @@ class SubmissionService:
         item = self._repository.claim_canary(run.id)
         return await self._submit_item(target, run.id, item)
 
+    async def run_single_diagnostic(self, run_id: int) -> SubmissionRunDetail:
+        detail = self._repository.get(run_id)
+        if (
+            detail.run.state is not SubmissionState.CANARY_RUNNING
+            or detail.run.canary_task_id is None
+            or detail.run.total_count != 1
+            or len(detail.items) != 1
+        ):
+            raise SubmissionConflict("Single-item diagnostic run is invalid")
+        target = ScanTarget(detail.run.account_id, detail.run.shop_id)
+        item = self._repository.claim_canary(run_id)
+        detail = await self._submit_item(target, run_id, item)
+        if detail.run.state is SubmissionState.AWAITING_CANARY_CONFIRMATION:
+            self._repository.request_stop(run_id)
+            detail = self._repository.get(run_id)
+        return detail
+
     async def confirm_and_continue(
         self, run_id: int, reviewer_name: str
     ) -> SubmissionRunDetail:
