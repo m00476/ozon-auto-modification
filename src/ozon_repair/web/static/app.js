@@ -16,6 +16,8 @@ const submissionItems=document.querySelector('#submission-items');
 const submissionCanary=document.querySelector('[data-submission="canary"]');
 const submissionConfirm=document.querySelector('[data-submission="confirm"]');
 const submissionStop=document.querySelector('[data-submission="stop"]');
+const submissionBatchPreviewButton=document.querySelector('[data-submission="preview-batch"]');
+const submissionBatchStartButton=document.querySelector('[data-submission="start-batch"]');
 const sellerApiShadowButton=document.querySelector('[data-seller-api-shadow="scan"]');
 const sellerApiShadowStatus=document.querySelector('#seller-api-shadow-status');
 const sellerApiShadowSummary=document.querySelector('#seller-api-shadow-summary');
@@ -31,6 +33,7 @@ let reviewGeneration=0;
 let reviewRequestsInFlight=0;
 let reviewBatch=null;
 let submissionRun=null;
+let submissionBatchPreview=null;
 let submissionPollTimer=null;
 let errorContractGeneration=0;
 let errorContractPollTimer=null;
@@ -279,6 +282,11 @@ function stopSubmissionPolling(){
 function updateSubmissionControls(){
   const state=submissionRun?.state;
   const active=['canary_running','running','stop_requested'].includes(state);
+  submissionBatchPreviewButton.disabled=!submissionEnabled
+    ||reviewBatch?.status!=='approved'||submissionRun!==null;
+  submissionBatchStartButton.disabled=!submissionEnabled
+    ||submissionBatchPreview===null||submissionRun!==null
+    ||!reviewerName.value.trim();
   submissionCanary.disabled=!submissionEnabled
     ||reviewBatch?.status!=='approved'||submissionRun!==null;
   submissionConfirm.disabled=state!=='awaiting_canary_confirmation'
@@ -286,11 +294,20 @@ function updateSubmissionControls(){
   submissionStop.disabled=!active;
 }
 
+function invalidateSubmissionBatchPreview(message){
+  submissionBatchPreview=null;
+  if(submissionRun===null&&message){
+    submissionStatus.textContent=message;
+  }
+  updateSubmissionControls();
+}
+
 function clearSubmissionState(message=submissionEnabled
   ?'请先批准候选审核批次。'
   :'提交模式未启用，当前页面不会修改 Ozon。'){
   stopSubmissionPolling();
   submissionRun=null;
+  submissionBatchPreview=null;
   submissionStatus.textContent=message;
   submissionProgress.textContent='尚未创建提交运行。';
   emptyState(submissionItems,'暂无提交明细。');
@@ -344,12 +361,13 @@ function renderSubmission(detail){
   const items=Array.isArray(detail?.items)?detail.items:[];
   submissionRun=run;
   const submitted=items.filter(item=>item.state==='submitted').length;
-  const failed=items.filter(item=>['failed','uncertain'].includes(item.state)).length;
-  const remaining=items.filter(item=>item.state==='pending').length;
+  const failed=items.filter(item=>item.state==='failed').length;
+  const uncertain=items.filter(item=>item.state==='uncertain').length;
+  const pending=items.filter(item=>item.state==='pending').length;
   submissionStatus.textContent='提交运行 '+String(run.id||'—')+'：'+String(run.state||'未知');
   submissionProgress.textContent='总数 '+String(items.length)
-    +'，已提交 '+String(submitted)+'，失败/不确定 '+String(failed)
-    +'，剩余 '+String(remaining);
+    +'，已提交 '+String(submitted)+'，失败 '+String(failed)
+    +'，不确定 '+String(uncertain)+'，待处理 '+String(pending);
   renderSubmissionItems(items);
   updateSubmissionControls();
 }
@@ -377,6 +395,7 @@ function startSubmissionPolling(runId){
 }
 
 function renderReview(prepared){
+  invalidateSubmissionBatchPreview('审核批次已变化，请重新预览 10 个真实提交商品。');
   const samples=Array.isArray(prepared.samples)?prepared.samples:[];
   reviewBatch=prepared;
   if(!samples.length){
@@ -595,6 +614,7 @@ errorContractButton.onclick=async()=>{
 try{reviewerName.value=localStorage.getItem(reviewerStorageKey)||''}catch{}
 reviewerName.addEventListener('input',()=>{
   try{localStorage.setItem(reviewerStorageKey,reviewerName.value)}catch{}
+  invalidateSubmissionBatchPreview('审核人已变化，请重新预览 10 个真实提交商品。');
   updateReviewApprovalState();
   updateSubmissionControls();
 });
@@ -662,6 +682,68 @@ reviewApprove.onclick=async()=>{
   }finally{
     reviewRequestsInFlight-=1;
     updateReviewApprovalState();
+  }
+};
+
+submissionBatchPreviewButton.onclick=async()=>{
+  const target=selectedTarget();
+  if(!target||reviewBatch?.status!=='approved')return;
+  submissionBatchPreview=null;
+  submissionBatchPreviewButton.disabled=true;
+  submissionStatus.textContent='正在生成固定 10 商品真实提交预览…';
+  updateSubmissionControls();
+  try{
+    const preview=await api('/api/submission-runs/batch-preview','POST',{
+      account_id:target.accountId,
+      shop_id:target.shopId,
+      review_batch_id:reviewBatch.batch_id,
+      limit:10,
+      confirmed:true,
+    });
+    if(
+      Number(accountSelect.value)!==Number(preview.account_id)
+      ||Number(shopSelect.value)!==Number(preview.shop_id)
+      ||Number(reviewBatch?.batch_id)!==Number(preview.review_batch_id)
+    )return;
+    submissionBatchPreview=preview;
+    const items=Array.isArray(preview.items)?preview.items:[];
+    renderSubmissionItems(items.map(item=>({...item,state:'pending'})));
+    submissionStatus.textContent='已预览 '+String(items.length)
+      +' 个真实提交商品；请核对标题并确认审核人。';
+    submissionProgress.textContent='选择摘要：'
+      +String(preview.selection_digest||'').slice(0,12)+'…';
+  }finally{
+    updateSubmissionControls();
+  }
+};
+
+submissionBatchStartButton.onclick=async()=>{
+  const target=selectedTarget();
+  const preview=submissionBatchPreview;
+  const reviewer=reviewerName.value.trim();
+  if(!target||!preview||!reviewer||submissionRun!==null)return;
+  if(!window.confirm(
+    '开始 Ozon-839 十商品真实提交：将连续真实提交这 10 个标题；单品失败会按规则继续。确认开始？'
+  ))return;
+  submissionBatchStartButton.disabled=true;
+  try{
+    const scheduled=await api('/api/submission-runs/batch','POST',{
+      account_id:target.accountId,
+      shop_id:target.shopId,
+      review_batch_id:preview.review_batch_id,
+      limit:10,
+      reviewer_name:reviewer,
+      selection_digest:preview.selection_digest,
+      confirmed:true,
+    });
+    const runId=Number(scheduled.run_id);
+    if(!Number.isInteger(runId)||runId<=0)throw new Error('invalid submission run');
+    submissionBatchPreview=null;
+    submissionRun={id:runId,state:String(scheduled.state||'scheduled')};
+    submissionStatus.textContent='10 商品真实提交已启动，正在读取进度。';
+    startSubmissionPolling(runId);
+  }finally{
+    updateSubmissionControls();
   }
 };
 

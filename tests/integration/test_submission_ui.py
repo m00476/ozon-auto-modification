@@ -16,6 +16,10 @@ def test_dashboard_exposes_explicit_controlled_submission_actions() -> None:
     assert "会真实修改 Ozon" in html
     assert "货号" in html
     assert 'data-submission="confirm" disabled' in html
+    assert 'data-submission="preview-batch"' in html
+    assert 'data-submission="start-batch"' in html
+    assert "预览 10 个真实提交商品" in html
+    assert "开始 10 个真实提交" in html
 
 
 def test_submission_script_has_pause_polling_and_xss_guards() -> None:
@@ -32,3 +36,11 @@ def test_submission_script_has_pause_polling_and_xss_guards() -> None:
     assert "会真实修改 Ozon" in script
     assert ".textContent" in script
     assert ".innerHTML" not in script
+    assert "/api/submission-runs/batch-preview" in script
+    assert "/api/submission-runs/batch" in script
+    assert "selection_digest" in script
+    assert "开始 Ozon-839 十商品真实提交" in script
+    assert "item.state==='submitted'" in script
+    assert "item.state==='failed'" in script
+    assert "item.state==='uncertain'" in script
+    assert "item.state==='pending'" in script
