@@ -1076,6 +1076,7 @@ class SubmissionRepository:
         update_ack: bool | None = None,
         draft_ack: bool | None = None,
         evidence: dict[str, object] | None = None,
+        continue_run: bool = False,
     ) -> SubmissionRun:
         if task_status not in {TaskStatus.PAGE_CHANGED, TaskStatus.SUBMISSION_FAILED}:
             raise ValueError("unsupported submission failure task status")
@@ -1145,17 +1146,54 @@ class SubmissionRepository:
                 )
                 if cursor.rowcount != 1:
                     raise SubmissionConflict("Submission item changed before failure")
-                state = (
-                    SubmissionState.STOPPED_UNCERTAIN
-                    if manual_review
-                    else SubmissionState.STOPPED
+                pending = connection.execute(
+                    """SELECT count(*) FROM submission_run_items
+                       WHERE run_id=? AND state=?""",
+                    (run_id, SubmissionItemState.PENDING),
+                ).fetchone()[0]
+                run_row = connection.execute(
+                    """SELECT state, stop_requested, canary_task_id
+                       FROM submission_runs WHERE id=?""",
+                    (run_id,),
+                ).fetchone()
+                if run_row is None:
+                    raise SubmissionConflict("Submission run changed before failure")
+                may_continue = (
+                    continue_run
+                    and run_row[0] == SubmissionState.RUNNING
+                    and not run_row[1]
+                    and run_row[2] is None
                 )
+                if may_continue and pending:
+                    state = SubmissionState.RUNNING
+                    stop_requested = 0
+                    completed_at = None
+                elif may_continue:
+                    state = SubmissionState.COMPLETED
+                    stop_requested = 0
+                    completed_at = now
+                else:
+                    state = (
+                        SubmissionState.STOPPED_UNCERTAIN
+                        if manual_review
+                        else SubmissionState.STOPPED
+                    )
+                    stop_requested = 1
+                    completed_at = now
                 connection.execute(
                     """UPDATE submission_runs
-                       SET state=?, stop_requested=1, updated_at=?, completed_at=?,
+                       SET state=?, stop_requested=?, updated_at=?, completed_at=?,
                            last_error_type=?, last_error_message=?
                        WHERE id=?""",
-                    (state, now, now, error_type, error_message, run_id),
+                    (
+                        state,
+                        stop_requested,
+                        now,
+                        completed_at,
+                        error_type,
+                        error_message,
+                        run_id,
+                    ),
                 )
                 connection.commit()
                 return self._load_run(connection, run_id)

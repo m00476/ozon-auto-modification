@@ -257,6 +257,73 @@ def test_create_batch_rejects_task_drift_after_preview(
         )
 
 
+def test_continuable_item_failure_keeps_bounded_run_claimable(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=12)
+    _canonical_submission_snapshot(database)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_batch(ScanTarget(1, 1), database.batch_id, limit=10)
+    run = repository.create_batch(
+        ScanTarget(1, 1),
+        database.batch_id,
+        limit=10,
+        reviewer_name="马允杰",
+        expected_selection_digest=preview.selection_digest,
+    )
+    first = repository.claim_next(run.id)
+    assert first is not None
+
+    continued = repository.record_failure(
+        run.id,
+        first.task_id,
+        uncertain=False,
+        error_type="InvalidTitle",
+        error_message="rejected",
+        task_status=TaskStatus.PAGE_CHANGED,
+        continue_run=True,
+    )
+    second = repository.claim_next(run.id)
+
+    assert continued.state is SubmissionState.RUNNING
+    assert second is not None and second.position == 2
+
+
+def test_continuable_last_failure_completes_run(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=10)
+    _canonical_submission_snapshot(database)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_batch(ScanTarget(1, 1), database.batch_id, limit=10)
+    run = repository.create_batch(
+        ScanTarget(1, 1),
+        database.batch_id,
+        limit=10,
+        reviewer_name="马允杰",
+        expected_selection_digest=preview.selection_digest,
+    )
+    for expected_position in range(1, 10):
+        item = repository.claim_next(run.id)
+        assert item is not None and item.position == expected_position
+        repository.record_submitted(run.id, item.task_id)
+    last = repository.claim_next(run.id)
+    assert last is not None and last.position == 10
+
+    completed = repository.record_failure(
+        run.id,
+        last.task_id,
+        uncertain=False,
+        error_type="InvalidTitle",
+        error_message="rejected",
+        task_status=TaskStatus.PAGE_CHANGED,
+        continue_run=True,
+    )
+
+    assert completed.state is SubmissionState.COMPLETED
+    assert repository.get(run.id).items[-1].state is SubmissionItemState.FAILED
+
+
 def test_claim_canary_is_atomic_and_increments_attempts(tmp_path) -> None:  # type: ignore[no-untyped-def]
     database = _approved_review_database(tmp_path)
     repository = SubmissionRepository(database.factory)
@@ -827,6 +894,11 @@ def test_failure_stops_run_and_prevents_new_claim(tmp_path) -> None:  # type: ig
         repository.claim_next(run.id)
     detail = repository.get(run.id)
     assert detail.items[0].state is SubmissionItemState.UNCERTAIN
+    with closing(database.factory()) as connection:  # type: ignore[operator]
+        stop_requested = connection.execute(
+            "SELECT stop_requested FROM submission_runs WHERE id=?", (run.id,)
+        ).fetchone()[0]
+    assert stop_requested == 1
 
 
 def test_terminal_uncertain_run_can_be_retried_without_losing_history(tmp_path) -> None:  # type: ignore[no-untyped-def]
