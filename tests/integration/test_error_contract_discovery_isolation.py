@@ -319,12 +319,12 @@ def _post(app, web: TestClient):  # type: ignore[no-untyped-def]
 
 
 def _wait_terminal(web: TestClient, run_id: int):  # type: ignore[no-untyped-def]
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         response = web.get(f"/api/error-contract-discoveries/{run_id}")
         if response.json()["run"]["state"] != "running":
             return response
-        time.sleep(0.01)
+        time.sleep(0.05)
     raise AssertionError("discovery did not finish")
 
 

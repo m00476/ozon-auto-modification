@@ -7,7 +7,11 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-_BANNED_KEY_PARTS = ("cookie", "authorization", "token", "csrf", "password")
+from ozon_repair.repair.contract_evidence import (
+    is_sensitive_key,
+    summarize_payload_structure,
+)
+
 _ITEM_KEYS = {"itemid", "itemids"}
 
 
@@ -203,10 +207,7 @@ class RealContractObserver:
 
     @classmethod
     def _summarize(cls, payload: object) -> _PayloadSummary:
-        if not isinstance(payload, (dict, list)):
-            return _PayloadSummary("unparsed", (), (), ())
-        keys: set[str] = set()
-        title_paths: set[str] = set()
+        structure = summarize_payload_structure(payload)
         item_ids: set[str] = set()
 
         def visit(value: object, path: str) -> None:
@@ -214,9 +215,8 @@ class RealContractObserver:
                 for raw_key, item in value.items():
                     key = str(raw_key)
                     normalized = key.casefold()
-                    if any(part in normalized for part in _BANNED_KEY_PARTS):
+                    if is_sensitive_key(key):
                         continue
-                    keys.add(key)
                     child = f"{path}.{key}" if path else key
                     if child == "data.values" and isinstance(item, str):
                         try:
@@ -224,8 +224,6 @@ class RealContractObserver:
                         except json.JSONDecodeError:
                             continue
                         visit(decoded, "data.values.$json")
-                    elif normalized in {"name", "title"} and isinstance(item, str):
-                        title_paths.add(child)
                     else:
                         compact_key = "".join(
                             character for character in normalized if character.isalnum()
@@ -238,11 +236,10 @@ class RealContractObserver:
                     visit(item, f"{path}[{index}]")
 
         visit(payload, "")
-        kind = "object" if isinstance(payload, dict) else "list"
         return _PayloadSummary(
-            kind,
-            tuple(sorted(keys)),
-            tuple(sorted(title_paths)),
+            structure.kind,
+            structure.keys,
+            structure.title_paths,
             tuple(sorted(item_ids)),
         )
 

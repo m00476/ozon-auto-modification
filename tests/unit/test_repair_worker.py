@@ -205,9 +205,13 @@ async def test_worker_rejects_template_with_wrong_original_before_replay(worker_
 
     with pytest.raises(
         SubmissionContractChanged, match="captured submission template is invalid"
-    ):
+    ) as caught:
         await RepairWorker(**worker_deps).submit_validated_fixture()
 
+    assert caught.value.evidence["reason_code"] == "title_structure_mismatch"
+    assert caught.value.evidence["expected_count"] == 1
+    assert caught.value.evidence["observed_count"] == 0
+    assert "Different original" not in str(caught.value.evidence)
     assert worker_deps.page.replayed_paths == []
     assert worker_deps.page.current_name == "Original"
 
@@ -240,17 +244,26 @@ async def test_worker_classifies_missing_capture_response_as_retry_safe(worker_d
 @pytest.mark.asyncio
 async def test_worker_never_replays_or_checkpoints_after_tail_write(worker_deps) -> None:  # type: ignore[no-untyped-def]
     worker_deps.page.capture_exit_error = UnexpectedWriteRequest(
-        "unapproved seller write request: POST https://seller.test/api/unknown/tail"
+        "unapproved seller write request: POST https://seller.test/api/unknown/tail",
+        reason_code="unexpected_write",
+        evidence={"method": "POST", "path": "/api/unknown/tail"},
     )
     checkpoints: list[str] = []
 
-    with pytest.raises(SubmissionContractChanged, match="template is invalid"):
+    with pytest.raises(
+        SubmissionContractChanged, match="template is invalid"
+    ) as caught:
         await RepairWorker(
             **worker_deps,
             on_draft_saved=lambda evidence: checkpoints.append("draft"),
             on_submission_started=lambda evidence: checkpoints.append("submission"),
         ).submit_validated_fixture()
 
+    assert caught.value.evidence == {
+        "reason_code": "unexpected_write",
+        "method": "POST",
+        "path": "/api/unknown/tail",
+    }
     assert checkpoints == []
     assert worker_deps.page.replayed_paths == []
     assert worker_deps.page.replayed_payloads == []
@@ -261,9 +274,12 @@ async def test_worker_never_replays_or_checkpoints_after_tail_write(worker_deps)
 async def test_template_contract_mismatch_raises_fatal_error(worker_deps) -> None:  # type: ignore[no-untyped-def]
     worker_deps.page.update_request_payload["duplicate"] = {"name": "Original"}
 
-    with pytest.raises(SubmissionContractChanged):
+    with pytest.raises(SubmissionContractChanged) as caught:
         await RepairWorker(**worker_deps).submit_validated_fixture()
 
+    assert caught.value.evidence["reason_code"] == "title_structure_mismatch"
+    assert caught.value.evidence["expected_count"] == 1
+    assert caught.value.evidence["observed_count"] == 2
     assert worker_deps.page.replayed_paths == []
 
 

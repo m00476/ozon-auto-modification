@@ -215,10 +215,17 @@ def test_captured_templates_optional_accepts_zero_or_one_and_rejects_duplicates(
     draft = request(BrowserRequestTransport.DRAFT_PATH, {"name": "Original"})
     one = CapturedTemplates([draft])
     assert one.optional(BrowserRequestTransport.DRAFT_PATH) is draft
-    with pytest.raises(UnexpectedWriteRequest, match="at most one"):
+    with pytest.raises(UnexpectedWriteRequest, match="at most one") as caught:
         CapturedTemplates([draft, draft]).optional(
             BrowserRequestTransport.DRAFT_PATH
         )
+    assert caught.value.reason_code == "capture_count_mismatch"
+    assert caught.value.evidence == {
+        "reason_code": "capture_count_mismatch",
+        "path": BrowserRequestTransport.DRAFT_PATH,
+        "expected_count": 1,
+        "observed_count": 2,
+    }
 
 
 @pytest.mark.asyncio
@@ -249,13 +256,47 @@ async def test_capture_rejects_unknown_seller_write() -> None:
     page = FakePage()
     transport = BrowserRequestTransport(page)
 
-    with pytest.raises(UnexpectedWriteRequest, match="unknown/write"):
+    with pytest.raises(UnexpectedWriteRequest, match="unknown/write") as caught:
         async with transport.capture_templates(item_id="5481494754"):
-            await page.emit_post("/api/unknown/write", {"x": 1})
+            await page.emit_post(
+                "/api/unknown/write?secret=query-value",
+                {"name": "Secret title"},
+            )
 
     assert page.remote_write_calls == []
     assert len(page.routes) == 1
     assert page.unroute_calls == 0
+    assert caught.value.reason_code == "unexpected_write"
+    assert caught.value.evidence == {
+        "reason_code": "unexpected_write",
+        "method": "POST",
+        "path": "/api/unknown/write",
+    }
+    rendered = json.dumps(caught.value.evidence)
+    assert "query-value" not in rendered
+    assert "Secret title" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_capture_rejects_non_object_payload_with_kind_only() -> None:
+    page = FakePage()
+    transport = BrowserRequestTransport(page)
+
+    with pytest.raises(UnexpectedWriteRequest) as caught:
+        async with transport.capture_templates(item_id="5481494754"):
+            await page.emit_post(
+                BrowserRequestTransport.UPDATE_PATH,
+                "Secret request body",
+            )
+
+    assert caught.value.reason_code == "payload_not_object"
+    assert caught.value.evidence == {
+        "reason_code": "payload_not_object",
+        "method": "POST",
+        "path": BrowserRequestTransport.UPDATE_PATH,
+        "payload_kind": "unparsed",
+    }
+    assert "Secret request body" not in json.dumps(caught.value.evidence)
 
 
 @pytest.mark.asyncio
@@ -491,6 +532,12 @@ async def test_capture_drain_timeout_returns_to_deny_only() -> None:
             await page.fulfill_started.wait()
 
     assert isinstance(caught.value, CaptureDrainTimeout)
+    assert caught.value.reason_code == "capture_drain_timeout"
+    assert caught.value.evidence == {
+        "reason_code": "capture_drain_timeout",
+        "in_flight": 1,
+        "observed_count": 1,
+    }
     assert len(page.routes) == 1
     assert page.unroute_calls == 0
     assert page.remote_write_calls == []
@@ -844,13 +891,20 @@ async def test_replay_rejects_wrong_company_before_fetch() -> None:
         payload={"name": "Пеналы"},
     )
 
-    with pytest.raises(UnexpectedWriteRequest, match="company"):
+    with pytest.raises(UnexpectedWriteRequest, match="company") as caught:
         await BrowserRequestTransport(page).replay_draft(
             bad,
             company_id="3510821",
         )
 
     assert page.request.fetch_calls == []
+    assert caught.value.reason_code == "replay_validation_mismatch"
+    assert caught.value.evidence == {
+        "reason_code": "replay_validation_mismatch",
+        "check": "company_id",
+        "method": "POST",
+        "path": BrowserRequestTransport.DRAFT_PATH,
+    }
 
 
 def test_validate_for_replay_checks_every_request_before_fetch() -> None:

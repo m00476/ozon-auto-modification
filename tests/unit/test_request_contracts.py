@@ -100,8 +100,31 @@ def test_validates_unique_candidate_inside_serialized_values() -> None:
 
 
 def test_validation_rejects_duplicate_candidate_names() -> None:
-    with pytest.raises(ContractMismatch, match="found 2"):
+    with pytest.raises(ContractMismatch, match="found 2") as caught:
         validate_title_request(
             {"name": "Пеналы", "nested": {"name": "Пеналы"}},
             expected="Пеналы",
         )
+
+    assert caught.value.reason_code == "title_structure_mismatch"
+    assert caught.value.evidence["expected_count"] == 1
+    assert caught.value.evidence["observed_count"] == 2
+    assert caught.value.evidence["title_paths"] == ["name", "nested.name"]
+    assert "Пеналы" not in json.dumps(caught.value.evidence, ensure_ascii=False)
+
+
+def test_wrong_original_records_structure_without_title_values() -> None:
+    payload = {"name": "Different original", "price": "100"}
+
+    with pytest.raises(ContractMismatch) as caught:
+        patch_title_request(payload, expected="Old", proposed="Пеналы")
+
+    assert caught.value.reason_code == "title_structure_mismatch"
+    assert caught.value.evidence["expected_count"] == 1
+    assert caught.value.evidence["observed_count"] == 0
+    assert caught.value.evidence["title_paths"] == ["name"]
+    assert len(caught.value.evidence["structure_sha256"]) == 64
+    rendered = json.dumps(caught.value.evidence, ensure_ascii=False)
+    assert "Different original" not in rendered
+    assert "Old" not in rendered
+    assert "Пеналы" not in rendered

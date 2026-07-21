@@ -370,6 +370,31 @@ async def test_input_stability_failure_persists_redacted_preclick_evidence() -> 
 
 
 @pytest.mark.asyncio
+async def test_canary_persists_contract_failure_evidence() -> None:
+    repository = FakeSubmissionRepository()
+    safe_evidence = {
+        "reason_code": "unexpected_write",
+        "method": "POST",
+        "path": "/api/unknown/tail-write",
+    }
+    worker = FakeWorker(
+        {
+            1: SubmissionContractChanged(
+                "contract changed",
+                evidence=safe_evidence,
+            )
+        }
+    )
+
+    result = await _service(repository, worker).submit_canary(
+        ScanTarget(1, 1), review_batch_id=1
+    )
+
+    assert result.run.state is SubmissionState.STOPPED_UNCERTAIN
+    assert repository.failure_evidence == [{"contract_failure": safe_evidence}]
+
+
+@pytest.mark.asyncio
 async def test_confirmed_batch_is_sequential_and_stops_on_first_error() -> None:
     repository = FakeSubmissionRepository()
     repository.run = replace(
@@ -451,6 +476,31 @@ async def test_batch_stops_immediately_on_fatal_error(error: Exception) -> None:
         SubmissionState.STOPPED,
         SubmissionState.STOPPED_UNCERTAIN,
     }
+
+
+@pytest.mark.asyncio
+async def test_batch_persists_contract_failure_evidence_and_stops() -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=4)
+    safe_evidence = {
+        "reason_code": "capture_count_mismatch",
+        "path": "/api/v1/item/update",
+        "expected_count": 1,
+        "observed_count": 0,
+    }
+    worker = FakeWorker(
+        {
+            1: SubmissionContractChanged(
+                "contract changed",
+                evidence=safe_evidence,
+            )
+        }
+    )
+
+    result = await _service(repository, worker).run_batch(1)
+
+    assert [call[0] for call in worker.calls] == [1]
+    assert repository.failure_evidence == [{"contract_failure": safe_evidence}]
+    assert result.run.state is SubmissionState.STOPPED
 
 
 @pytest.mark.asyncio

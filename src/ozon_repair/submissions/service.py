@@ -168,6 +168,15 @@ class SubmissionService:
                 task_status=TaskStatus.PAGE_CHANGED,
                 evidence={"preclick_input": error.evidence},
             )
+        except SubmissionContractChanged as error:
+            self._repository.record_failure(
+                run_id,
+                item.task_id,
+                uncertain=True,
+                error_type=type(error).__name__,
+                error_message=self._redact(str(error)),
+                evidence={"contract_failure": error.evidence},
+            )
         except (ConcurrentEdit, InvalidTitle, PageChanged) as error:
             self._repository.record_failure(
                 run_id,
@@ -281,7 +290,7 @@ class SubmissionService:
                     continue_run=True,
                 )
                 return self._repository.get(run_id), AttemptKind.BUSINESS_FAILURE
-            except (CompanyMismatch, SubmissionContractChanged) as error:
+            except CompanyMismatch as error:
                 self._repository.record_failure(
                     run_id,
                     item.task_id,
@@ -289,6 +298,18 @@ class SubmissionService:
                     error_type=type(error).__name__,
                     error_message=self._bounded_error_message(error),
                     task_status=TaskStatus.PAGE_CHANGED,
+                    continue_run=False,
+                )
+                return self._repository.get(run_id), AttemptKind.FATAL_FAILURE
+            except SubmissionContractChanged as error:
+                self._repository.record_failure(
+                    run_id,
+                    item.task_id,
+                    uncertain=False,
+                    error_type=type(error).__name__,
+                    error_message=self._bounded_error_message(error),
+                    task_status=TaskStatus.PAGE_CHANGED,
+                    evidence={"contract_failure": error.evidence},
                     continue_run=False,
                 )
                 return self._repository.get(run_id), AttemptKind.FATAL_FAILURE

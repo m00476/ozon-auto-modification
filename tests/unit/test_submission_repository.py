@@ -547,6 +547,37 @@ def test_sensitive_safe_failure_evidence_rolls_back_every_change(tmp_path) -> No
     assert tuple(task) == (TaskStatus.PROCESSING, 1)
 
 
+def test_contract_failure_evidence_round_trips_without_payload_values(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(database.factory)
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    item = repository.claim_canary(run.id)
+    evidence = {
+        "contract_failure": {
+            "reason_code": "title_structure_mismatch",
+            "path": "/api/v1/item/update",
+            "expected_count": 1,
+            "observed_count": 2,
+            "payload_keys": ["data", "name", "values"],
+            "title_paths": ["data.values.$json.name"],
+            "structure_sha256": "a" * 64,
+        }
+    }
+
+    repository.record_failure(
+        run.id,
+        item.task_id,
+        uncertain=False,
+        error_type="SubmissionContractChanged",
+        error_message="captured submission template is invalid",
+        task_status=TaskStatus.PAGE_CHANGED,
+        evidence=evidence,
+    )
+
+    failed = repository.get(run.id).items[0]
+    assert failed.evidence == evidence
+
+
 def test_rearm_verified_safe_canary_restores_only_failed_first_task(tmp_path) -> None:  # type: ignore[no-untyped-def]
     database = _approved_review_database(tmp_path)
     repository = SubmissionRepository(database.factory)

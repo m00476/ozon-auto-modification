@@ -175,7 +175,8 @@ class RepairWorker:
             raise
         except (ContractMismatch, UnexpectedWriteRequest) as error:
             raise SubmissionContractChanged(
-                "captured submission template is invalid"
+                "captured submission template is invalid",
+                evidence=error.evidence,
             ) from error
         except TimeoutError as error:
             raise SafePreflightTemporaryError(

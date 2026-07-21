@@ -8,10 +8,14 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
+from ozon_repair.repair.contract_evidence import (
+    ContractEvidenceError,
+    summarize_payload_structure,
+)
 from ozon_repair.submissions.errors import SubmissionRejected
 
 
-class UnexpectedWriteRequest(RuntimeError):
+class UnexpectedWriteRequest(ContractEvidenceError):
     """A browser request falls outside the verified seller write boundary."""
 
 
@@ -74,7 +78,13 @@ class CapturedTemplates:
         matches = [request for request in self.requests if request.path == path]
         if len(matches) != 1:
             raise UnexpectedWriteRequest(
-                f"expected one captured {path} request, found {len(matches)}"
+                f"expected one captured {path} request, found {len(matches)}",
+                reason_code="capture_count_mismatch",
+                evidence={
+                    "path": path,
+                    "expected_count": 1,
+                    "observed_count": len(matches),
+                },
             )
         return matches[0]
 
@@ -82,7 +92,13 @@ class CapturedTemplates:
         matches = [request for request in self.requests if request.path == path]
         if len(matches) > 1:
             raise UnexpectedWriteRequest(
-                f"expected at most one captured {path} request, found {len(matches)}"
+                f"expected at most one captured {path} request, found {len(matches)}",
+                reason_code="capture_count_mismatch",
+                evidence={
+                    "path": path,
+                    "expected_count": 1,
+                    "observed_count": len(matches),
+                },
             )
         return matches[0] if matches else None
 
@@ -182,7 +198,7 @@ class BrowserRequestTransport:
 
             activity.body_exited(loop.time())
             try:
-                await self._drain_capture(activity)
+                await self._drain_capture(activity, captured)
             except asyncio.CancelledError:
                 raise
             except CaptureDrainTimeout as error:
@@ -229,7 +245,9 @@ class BrowserRequestTransport:
                 or path not in self.ALLOWED_PATHS
             ):
                 active.templates.error = UnexpectedWriteRequest(
-                    f"unapproved seller write request: {method} {origin}{path}"
+                    f"unapproved seller write request: {method} {origin}{path}",
+                    reason_code="unexpected_write",
+                    evidence={"method": method, "path": path},
                 )
                 await route.fulfill(status=409, json={"error": "blocked"})
                 return
@@ -239,7 +257,13 @@ class BrowserRequestTransport:
                 payload = None
             if not isinstance(payload, dict):
                 active.templates.error = UnexpectedWriteRequest(
-                    f"captured {path} payload is not a JSON object"
+                    f"captured {path} payload is not a JSON object",
+                    reason_code="payload_not_object",
+                    evidence={
+                        "method": method,
+                        "path": path,
+                        "payload_kind": summarize_payload_structure(payload).kind,
+                    },
                 )
                 await route.fulfill(status=409, json={"error": "blocked"})
                 return
@@ -258,7 +282,11 @@ class BrowserRequestTransport:
         finally:
             active.activity.request_finished(loop.time())
 
-    async def _drain_capture(self, activity: _CaptureActivity) -> None:
+    async def _drain_capture(
+        self,
+        activity: _CaptureActivity,
+        captured: CapturedTemplates,
+    ) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._capture_drain_timeout
         while True:
@@ -272,7 +300,12 @@ class BrowserRequestTransport:
             remaining = deadline - now
             if remaining <= 0:
                 raise CaptureDrainTimeout(
-                    "mutating browser requests did not drain before timeout"
+                    "mutating browser requests did not drain before timeout",
+                    reason_code="capture_drain_timeout",
+                    evidence={
+                        "in_flight": activity.in_flight,
+                        "observed_count": len(captured.requests),
+                    },
                 )
             wait_timeout = remaining
             if activity.in_flight == 0:
@@ -291,7 +324,12 @@ class BrowserRequestTransport:
                     return
                 if now >= deadline:
                     raise CaptureDrainTimeout(
-                        "mutating browser requests did not drain before timeout"
+                        "mutating browser requests did not drain before timeout",
+                        reason_code="capture_drain_timeout",
+                        evidence={
+                            "in_flight": activity.in_flight,
+                            "observed_count": len(captured.requests),
+                        },
                     ) from None
 
     def validate_for_replay(
@@ -302,7 +340,13 @@ class BrowserRequestTransport:
         for request in requests:
             if request.path not in self.ALLOWED_PATHS:
                 raise UnexpectedWriteRequest(
-                    f"captured path is not approved: {request.path}"
+                    f"captured path is not approved: {request.path}",
+                    reason_code="replay_validation_mismatch",
+                    evidence={
+                        "check": "path_allowlist",
+                        "method": request.method,
+                        "path": urlsplit(request.path).path,
+                    },
                 )
             self._validate_request(request, request.path, company_id)
 
@@ -365,13 +409,45 @@ class BrowserRequestTransport:
         page_url = urlsplit(str(self._page.url))
         origin = self._origin(page_url)
         if origin != self._expected_origin:
-            raise UnexpectedWriteRequest(f"unexpected browser origin: {origin}")
+            raise UnexpectedWriteRequest(
+                f"unexpected browser origin: {origin}",
+                reason_code="replay_validation_mismatch",
+                evidence={
+                    "check": "browser_origin",
+                    "method": request.method,
+                    "path": urlsplit(request.path).path,
+                },
+            )
         if request.method != "POST" or request.path != expected_path:
-            raise UnexpectedWriteRequest("captured method or path is not approved")
+            raise UnexpectedWriteRequest(
+                "captured method or path is not approved",
+                reason_code="replay_validation_mismatch",
+                evidence={
+                    "check": "method_path",
+                    "method": request.method,
+                    "path": urlsplit(request.path).path,
+                },
+            )
         if request.headers.get("x-o3-company-id") != company_id:
-            raise UnexpectedWriteRequest("captured company id does not match target")
+            raise UnexpectedWriteRequest(
+                "captured company id does not match target",
+                reason_code="replay_validation_mismatch",
+                evidence={
+                    "check": "company_id",
+                    "method": request.method,
+                    "path": urlsplit(request.path).path,
+                },
+            )
         if request.headers != self._safe_headers(request.headers):
-            raise UnexpectedWriteRequest("captured request contains forbidden headers")
+            raise UnexpectedWriteRequest(
+                "captured request contains forbidden headers",
+                reason_code="replay_validation_mismatch",
+                evidence={
+                    "check": "headers",
+                    "method": request.method,
+                    "path": urlsplit(request.path).path,
+                },
+            )
 
     async def _fetch(self, request: CapturedBrowserRequest) -> BrowserResponse:
         response = await self._api_request.fetch(
