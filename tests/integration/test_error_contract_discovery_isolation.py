@@ -220,7 +220,7 @@ class _Page:
         route = _Route(self.sent)
         request = SimpleNamespace(
             method="POST",
-            url="https://seller.ozon.ru/api/v1/item/update?secret=never-persist",
+            url="https://seller.ozon.ru/api/example?token=secret#fragment",
         )
         await self._handler(route, request)
         assert route.aborted is True
@@ -366,12 +366,18 @@ def test_real_guard_blocks_write_before_send_and_safely_fails_run(tmp_path) -> N
 
     assert response.status_code == 200
     assert response.json()["run"]["state"] == "failed"
+    assert response.json()["run"]["blocked_request_method"] == "POST"
+    assert response.json()["run"]["blocked_request_path"] == "/api/example"
+    assert "token" not in response.text
+    assert "secret" not in response.text
+    assert "https://seller.ozon.ru" not in response.text
     assert page.sent == []
     _assert_business_unchanged(before, _snapshot_business(factory))
     with closing(factory()) as connection:
         assert tuple(
             connection.execute(
-                "SELECT state, stage, error_type, error_message "
+                "SELECT state, stage, error_type, error_message, "
+                "blocked_request_method, blocked_request_path "
                 "FROM error_contract_discovery_runs"
             ).fetchone()
         ) == (
@@ -379,6 +385,8 @@ def test_real_guard_blocks_write_before_send_and_safely_fails_run(tmp_path) -> N
             "finished",
             "write_request_blocked",
             "seller write request was blocked",
+            "POST",
+            "/api/example",
         )
         assert connection.execute(
             "SELECT COUNT(*) FROM error_contract_discovery_samples"

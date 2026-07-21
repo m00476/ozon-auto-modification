@@ -61,7 +61,15 @@ class ErrorContractRepositoryLike(Protocol):
         candidate_count: int,
     ) -> None: ...
 
-    def fail(self, run_id: int, error_type: str, error_message: str) -> None: ...
+    def fail(
+        self,
+        run_id: int,
+        error_type: str,
+        error_message: str,
+        *,
+        blocked_request_method: object = None,
+        blocked_request_path: object = None,
+    ) -> None: ...
 
     def update_progress(
         self, run_id: int, stage: str, *counts: int
@@ -406,10 +414,19 @@ class ErrorContractDiscoveryService:
                 if not started.done():
                     started.set_exception(rejection)
                 return
+            diagnostic = (
+                error.diagnostic if isinstance(error, WriteRequestBlocked) else None
+            )
             self._record_failure(
                 run_id,
                 self._safe_error_type(error),
                 self._safe_message(error),
+                blocked_request_method=(
+                    diagnostic.method if diagnostic is not None else None
+                ),
+                blocked_request_path=(
+                    diagnostic.path if diagnostic is not None else None
+                ),
             )
             raise ErrorContractDiscoveryFailed("error contract discovery failed") from error
         assert run_id is not None
@@ -658,9 +675,23 @@ class ErrorContractDiscoveryService:
         if language != "zh-Hans":
             raise _DiscoveryInvariantError("seller page language is not zh-Hans")
 
-    def _record_failure(self, run_id: int, error_type: str, message: str) -> None:
+    def _record_failure(
+        self,
+        run_id: int,
+        error_type: str,
+        message: str,
+        *,
+        blocked_request_method: object = None,
+        blocked_request_path: object = None,
+    ) -> None:
         try:
-            self.repository.fail(run_id, error_type[:128], str(self.redact(message)))
+            self.repository.fail(
+                run_id,
+                error_type[:128],
+                str(self.redact(message)),
+                blocked_request_method=blocked_request_method,
+                blocked_request_path=blocked_request_path,
+            )
         except BaseException as error:
             raise ErrorContractDiscoveryFailed(
                 "error contract discovery could not record failure"

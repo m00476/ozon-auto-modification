@@ -151,8 +151,25 @@ class FakeRepository:
     def complete(self, run_id: int, samples, evaluation, **counts):  # type: ignore[no-untyped-def]
         self.calls.append(("complete", run_id, tuple(samples), evaluation, counts))
 
-    def fail(self, run_id: int, error_type: str, error_message: str) -> None:
-        self.calls.append(("fail", run_id, error_type, error_message))
+    def fail(
+        self,
+        run_id: int,
+        error_type: str,
+        error_message: str,
+        *,
+        blocked_request_method: object = None,
+        blocked_request_path: object = None,
+    ) -> None:
+        self.calls.append(
+            (
+                "fail",
+                run_id,
+                error_type,
+                error_message,
+                blocked_request_method,
+                blocked_request_path,
+            )
+        )
         if self.fail_error:
             raise self.fail_error
 
@@ -825,6 +842,7 @@ async def test_navigator_exception_records_failed() -> None:
 
     failure = next(call for call in rig.repository.calls if call[0] == "fail")
     assert failure[3] == "error contract discovery dependency failed"
+    assert failure[4:] == (None, None)
 
 
 @pytest.mark.asyncio
@@ -833,7 +851,7 @@ async def test_write_violation_after_start_records_failed_without_complete() -> 
 
     class BlockedCompany:
         async def observe(self, page) -> str:  # type: ignore[no-untyped-def]
-            raise WriteRequestBlocked("write_request_blocked: /api/v1/item/update")
+            raise WriteRequestBlocked(method="POST", path="/api/example")
 
     service = rig.service([candidate(1)])
     service.company_observer = BlockedCompany()
@@ -842,9 +860,38 @@ async def test_write_violation_after_start_records_failed_without_complete() -> 
         await service.discover(ScanTarget(1, 1))
 
     assert [call[0] for call in rig.repository.calls] == ["start", "fail"]
-    failure = rig.repository.calls[-1]
-    assert failure[2] == "write_request_blocked"
-    assert failure[3] == "seller write request was blocked"
+    assert rig.repository.calls[-1] == (
+        "fail",
+        41,
+        "write_request_blocked",
+        "seller write request was blocked",
+        "POST",
+        "/api/example",
+    )
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_write_violation_records_no_diagnostic() -> None:
+    rig = Rig()
+
+    class BlockedCompany:
+        async def observe(self, page) -> str:  # type: ignore[no-untyped-def]
+            raise WriteRequestBlocked()
+
+    service = rig.service([candidate(1)])
+    service.company_observer = BlockedCompany()
+
+    with pytest.raises(ErrorContractDiscoveryFailed):
+        await service.discover(ScanTarget(1, 1))
+
+    assert rig.repository.calls[-1] == (
+        "fail",
+        41,
+        "write_request_blocked",
+        "seller write request was blocked",
+        None,
+        None,
+    )
 
 
 @pytest.mark.asyncio
