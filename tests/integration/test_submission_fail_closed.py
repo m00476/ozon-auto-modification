@@ -191,3 +191,37 @@ async def test_canary_hard_stops_after_first_of_sixty_four_tasks(tmp_path) -> No
     assert statuses == {"ready": 63, "submitted": 1}
     assert attempts[0] == (1, 1)
     assert attempts[1:] == [(position, 0) for position in range(2, 65)]
+
+
+@pytest.mark.asyncio
+async def test_three_item_pilot_never_claims_a_fourth_ready_task(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    factory, batch_id = _approved_database(tmp_path, task_count=4)
+    repository = SubmissionRepository(factory)
+    preview = repository.preview_three_item_pilot(ScanTarget(1, 1), batch_id)
+    run = repository.create_three_item_pilot(
+        ScanTarget(1, 1),
+        batch_id,
+        reviewer_name="马允杰",
+        expected_selection_digest=preview.selection_digest,
+    )
+    worker = RecordingWorker()
+    service = SubmissionService(
+        repository=repository,
+        worker_factory=_worker_factory(worker),
+        company_id_for_target=lambda target: "company-1",
+        redact=str,
+    )
+
+    completed = await service.run_three_item_pilot(run.id)
+
+    assert completed.run.state is SubmissionState.COMPLETED
+    assert worker.item_ids == ["item-1", "item-2", "item-3"]
+    assert [item.item_id for item in completed.items] == [
+        "item-1",
+        "item-2",
+        "item-3",
+    ]
+    assert _counts(factory) == (
+        {"ready": 1, "submitted": 3},
+        [(1, 1), (2, 1), (3, 1), (4, 0)],
+    )

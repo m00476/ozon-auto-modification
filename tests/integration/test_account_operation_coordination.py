@@ -152,6 +152,14 @@ async def test_discovery_blocks_other_browser_operations_before_side_effects() -
         await scan.scan(ScanTarget(1, 1))
     with pytest.raises(AccountOperationConflict):
         await submission.submit_canary(ScanTarget(1, 1), 1)
+    submission.real_contract_diagnostic = True
+    with pytest.raises(AccountOperationConflict):
+        submission.reserve_three_item_pilot(
+            ScanTarget(1, 1),
+            1,
+            reviewer_name="Reviewer",
+            expected_selection_digest="0" * 64,
+        )
     with pytest.raises(AccountOperationConflict):
         await confirmation.confirm_and_continue(7, "Reviewer")
 
