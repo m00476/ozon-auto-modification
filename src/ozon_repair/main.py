@@ -84,6 +84,7 @@ from ozon_repair.web.services import (
     ReviewService,
     ScanControlService,
     ScanTargetRejected,
+    SubmissionBatchReservation,
     SubmissionConfirmationReservation,
     SubmissionControlService,
 )
@@ -93,7 +94,7 @@ def _finalize_submission_task(
     tasks: dict[int, asyncio.Task[SubmissionRunDetail]],
     run_id: int,
     done: asyncio.Task[SubmissionRunDetail],
-    reservation: SubmissionConfirmationReservation,
+    reservation: SubmissionConfirmationReservation | SubmissionBatchReservation,
 ) -> Exception | None:
     if tasks.get(run_id) is done:
         tasks.pop(run_id, None)
@@ -151,6 +152,21 @@ class SubmissionCanaryRequest(BaseModel):
 class SubmissionConfirmationRequest(BaseModel):
     reviewer_name: str = Field(min_length=1, max_length=128)
     confirmed: Literal[True]
+
+
+class SubmissionBatchPreviewRequest(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    account_id: Literal[1]
+    shop_id: Literal[1]
+    review_batch_id: Literal[1]
+    limit: Literal[10]
+    confirmed: Literal[True]
+
+
+class SubmissionBatchStartRequest(SubmissionBatchPreviewRequest):
+    reviewer_name: str = Field(min_length=1, max_length=128)
+    selection_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class SellerApiShadowRequest(BaseModel):
@@ -608,6 +624,55 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             ScanTarget(payload.account_id, payload.shop_id), payload.review_batch_id
         )
         return asdict(result)
+
+    @app.post("/api/submission-runs/batch-preview")
+    async def preview_submission_batch(
+        payload: SubmissionBatchPreviewRequest,
+        x_csrf_token: str = Header(default=""),
+    ):
+        service = require_submission()
+        return asdict(
+            service.preview_batch(
+                ScanTarget(payload.account_id, payload.shop_id),
+                payload.review_batch_id,
+                limit=payload.limit,
+            )
+        )
+
+    @app.post("/api/submission-runs/batch", status_code=202)
+    async def start_submission_batch(
+        payload: SubmissionBatchStartRequest,
+        x_csrf_token: str = Header(default=""),
+    ):
+        service = require_submission()
+        if settings.real_contract_diagnostic:
+            raise HTTPException(
+                409,
+                "real contract diagnostic mode never starts a bounded batch",
+            )
+        reservation = service.reserve_batch(
+            ScanTarget(payload.account_id, payload.shop_id),
+            payload.review_batch_id,
+            limit=payload.limit,
+            reviewer_name=payload.reviewer_name,
+            expected_selection_digest=payload.selection_digest,
+        )
+        run_id = reservation.run_id
+        try:
+            task = asyncio.create_task(reservation.execute())
+        except BaseException:
+            reservation.release()
+            raise
+        tasks: dict[int, asyncio.Task[SubmissionRunDetail]] = app.state.submission_tasks
+        tasks[run_id] = task
+
+        def finalize(done: asyncio.Task[SubmissionRunDetail]) -> None:
+            exc = _finalize_submission_task(tasks, run_id, done, reservation)
+            if exc is not None:
+                logger.error("submission run failed: %s", redactor.redact(str(exc)))
+
+        task.add_done_callback(finalize)
+        return {"run_id": run_id, "state": "scheduled"}
 
     @app.get("/api/submission-runs/{run_id}")
     async def submission_status(run_id: int = ApiPath(ge=1)):

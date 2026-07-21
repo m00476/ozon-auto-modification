@@ -19,6 +19,8 @@ from ozon_repair.orchestration.account_operations import (
     AccountOperationCoordinator,
 )
 from ozon_repair.submissions.models import (
+    SubmissionBatchPreview,
+    SubmissionCandidate,
     SubmissionItem,
     SubmissionItemState,
     SubmissionRun,
@@ -76,6 +78,7 @@ class SubmissionSpy:
         self.stops: list[int] = []
         self.gets: list[int] = []
         self.reservations: list[int] = []
+        self.batch_previews: list[tuple[ScanTarget, int, int]] = []
 
     async def submit_canary(
         self, target: ScanTarget, review_batch_id: int
@@ -109,6 +112,30 @@ class SubmissionSpy:
                 return None
 
         return Reservation()
+
+    def preview_batch(
+        self, target: ScanTarget, review_batch_id: int, *, limit: int
+    ) -> SubmissionBatchPreview:
+        self.batch_previews.append((target, review_batch_id, limit))
+        return SubmissionBatchPreview(
+            account_id=target.account_id,
+            shop_id=target.shop_id,
+            review_batch_id=review_batch_id,
+            limit=limit,
+            approved_digest="b" * 64,
+            selection_digest="a" * 64,
+            items=tuple(
+                SubmissionCandidate(
+                    position=position,
+                    task_id=position,
+                    item_id=f"item-{position}",
+                    offer_id=f"offer-{position}",
+                    original_name=f"Old {position}",
+                    proposed_name=f"New {position}",
+                )
+                for position in range(1, 11)
+            ),
+        )
 
 
 class CompletedTask:
@@ -189,6 +216,143 @@ def _local_confirmation_app(tmp_path):  # type: ignore[no-untyped-def]
 
 def _confirmation_payload() -> dict[str, object]:
     return {"reviewer_name": "Reviewer", "confirmed": True}
+
+
+def _batch_payload() -> dict[str, object]:
+    return {
+        "account_id": 1,
+        "shop_id": 1,
+        "review_batch_id": 1,
+        "limit": 10,
+        "reviewer_name": "马允杰",
+        "selection_digest": "a" * 64,
+        "confirmed": True,
+    }
+
+
+class GatedBatchReservation:
+    run_id = 7
+
+    def __init__(self, coordinator: AccountOperationCoordinator) -> None:
+        self.lease = coordinator.acquire(1)
+        self.entered = asyncio.Event()
+        self.release_event = asyncio.Event()
+
+    async def execute(self) -> SubmissionRunDetail:
+        self.entered.set()
+        try:
+            await self.release_event.wait()
+            return _detail(SubmissionState.COMPLETED)
+        finally:
+            self.lease.release()
+
+    def release(self) -> None:
+        self.lease.release()
+
+
+class BatchSubmissionSpy(SubmissionSpy):
+    def __init__(self, coordinator: AccountOperationCoordinator) -> None:
+        super().__init__()
+        self.coordinator = coordinator
+        self.reservation: GatedBatchReservation | None = None
+
+    def reserve_batch(self, *args: object, **kwargs: object) -> GatedBatchReservation:
+        self.reservation = GatedBatchReservation(self.coordinator)
+        return self.reservation
+
+
+def _local_batch_app(tmp_path):  # type: ignore[no-untyped-def]
+    coordinator = AccountOperationCoordinator()
+    service = BatchSubmissionSpy(coordinator)
+    app = create_app(
+        AppSettings(data_dir=tmp_path, submission_enabled=True),
+        AppDependencies(submissions=service),
+    )
+    return app, coordinator, service
+
+
+def test_batch_preview_is_fixed_to_839_and_ten_items(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    spy = SubmissionSpy()
+    app = create_app(
+        AppSettings(data_dir=tmp_path, submission_enabled=True),
+        AppDependencies(submissions=spy),
+    )
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/api/submission-runs/batch-preview",
+            headers={"X-CSRF-Token": app.state.csrf_token},
+            json={
+                "account_id": 1,
+                "shop_id": 1,
+                "review_batch_id": 1,
+                "limit": 10,
+                "confirmed": True,
+            },
+        )
+
+    assert response.status_code == 200
+    assert len(response.json()["items"]) == 10
+    assert spy.batch_previews == [(ScanTarget(1, 1), 1, 10)]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("account_id", 2), ("shop_id", 2), ("review_batch_id", 2), ("limit", 100)],
+)
+def test_batch_routes_reject_scope_expansion(
+    tmp_path, field: str, value: int
+) -> None:  # type: ignore[no-untyped-def]
+    spy = SubmissionSpy()
+    app = create_app(
+        AppSettings(data_dir=tmp_path, submission_enabled=True),
+        AppDependencies(submissions=spy),
+    )
+    payload = {
+        "account_id": 1,
+        "shop_id": 1,
+        "review_batch_id": 1,
+        "limit": 10,
+        "confirmed": True,
+    }
+    payload[field] = value
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/api/submission-runs/batch-preview",
+            headers={"X-CSRF-Token": app.state.csrf_token},
+            json=payload,
+        )
+
+    assert response.status_code == 422
+    assert spy.batch_previews == []
+
+
+@pytest.mark.asyncio
+async def test_batch_start_holds_account_reservation_until_task_finishes(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    app, coordinator, service = _local_batch_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as web:
+            first = await web.post(
+                "/api/submission-runs/batch",
+                headers={"X-CSRF-Token": app.state.csrf_token},
+                json=_batch_payload(),
+            )
+            assert first.status_code == 202
+            assert first.json() == {"run_id": 7, "state": "scheduled"}
+            assert service.reservation is not None
+            await asyncio.wait_for(service.reservation.entered.wait(), timeout=0.5)
+            second = await web.post(
+                "/api/submission-runs/batch",
+                headers={"X-CSRF-Token": app.state.csrf_token},
+                json=_batch_payload(),
+            )
+            assert second.status_code == 409
+            with pytest.raises(AccountOperationConflict):
+                coordinator.acquire(1)
+            service.reservation.release_event.set()
+            await app.state.submission_tasks[7]
 
 
 @pytest.mark.asyncio
@@ -464,3 +628,27 @@ def test_diagnostic_mode_route_refuses_batch_confirmation(tmp_path) -> None:  # 
     assert response.status_code == 409
     assert "never continues" in response.json()["error"]
     assert spy.confirmations == []
+
+
+def test_diagnostic_mode_route_refuses_bounded_batch(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    coordinator = AccountOperationCoordinator()
+    spy = BatchSubmissionSpy(coordinator)
+    app = create_app(
+        AppSettings(
+            data_dir=tmp_path,
+            submission_enabled=True,
+            real_contract_diagnostic=True,
+        ),
+        AppDependencies(submissions=spy),
+    )
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/api/submission-runs/batch",
+            headers={"X-CSRF-Token": app.state.csrf_token},
+            json=_batch_payload(),
+        )
+
+    assert response.status_code == 409
+    assert "never starts" in response.json()["error"]
+    assert spy.reservation is None

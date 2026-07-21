@@ -12,7 +12,10 @@ from ozon_repair.domain.models import (
     Shop,
     TaskStatus,
 )
-from ozon_repair.orchestration.account_operations import AccountOperationConflict
+from ozon_repair.orchestration.account_operations import (
+    AccountOperationConflict,
+    AccountOperationCoordinator,
+)
 from ozon_repair.repair.worker import SubmissionResult
 from ozon_repair.repositories.submissions import SubmissionConflict
 from ozon_repair.submissions.models import (
@@ -511,6 +514,123 @@ class MutableRepository:
         self.get_calls += 1
         self.first_read.set()
         return self.detail
+
+
+class BoundedReservationRepository:
+    def __init__(self, *, create_error: Exception | None = None) -> None:
+        self.create_error = create_error
+        self.create_calls: list[tuple[ScanTarget, int, int, str, str]] = []
+        self.stop_calls = 0
+        detail = _detail(SubmissionState.RUNNING, account_id=1, shop_id=1)
+        self.detail = SubmissionRunDetail(
+            replace(
+                detail.run,
+                canary_task_id=None,
+                confirmed_by="马允杰",
+                candidate_digest="a" * 64,
+            ),
+            detail.items,
+        )
+
+    def create_batch(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        limit: int,
+        reviewer_name: str,
+        expected_selection_digest: str,
+    ) -> SubmissionRun:
+        self.create_calls.append(
+            (
+                target,
+                review_batch_id,
+                limit,
+                reviewer_name,
+                expected_selection_digest,
+            )
+        )
+        if self.create_error is not None:
+            raise self.create_error
+        return self.detail.run
+
+    def get(self, run_id: int) -> SubmissionRunDetail:
+        assert run_id == 7
+        return self.detail
+
+    def request_stop(self, run_id: int) -> None:
+        assert run_id == 7
+        self.stop_calls += 1
+
+
+class CompletedBoundedCore:
+    def __init__(self) -> None:
+        self.run_ids: list[int] = []
+
+    async def run_batch(self, run_id: int) -> SubmissionRunDetail:
+        self.run_ids.append(run_id)
+        return _detail(SubmissionState.COMPLETED, account_id=1, shop_id=1)
+
+
+@pytest.mark.asyncio
+async def test_batch_reservation_holds_then_releases_account_without_stopping_success() -> None:
+    repository = BoundedReservationRepository()
+    coordinator = AccountOperationCoordinator()
+    service = LocalSubmissionService(
+        repository=repository,  # type: ignore[arg-type]
+        accounts=object(),  # type: ignore[arg-type]
+        coordinator=coordinator,
+    )
+    core = CompletedBoundedCore()
+
+    async def service_for(target: ScanTarget) -> CompletedBoundedCore:
+        assert target == ScanTarget(1, 1)
+        return core
+
+    service._service_for = service_for  # type: ignore[method-assign]
+
+    reservation = service.reserve_batch(
+        ScanTarget(1, 1),
+        1,
+        limit=10,
+        reviewer_name="马允杰",
+        expected_selection_digest="a" * 64,
+    )
+    with pytest.raises(AccountOperationConflict):
+        coordinator.acquire(1)
+
+    result = await reservation.execute()
+    reservation.release()
+
+    assert result.run.state is SubmissionState.COMPLETED
+    assert core.run_ids == [7]
+    assert repository.stop_calls == 0
+    replacement = coordinator.acquire(1)
+    replacement.release()
+
+
+def test_batch_reservation_releases_account_when_run_creation_fails() -> None:
+    repository = BoundedReservationRepository(
+        create_error=SubmissionConflict("selection changed")
+    )
+    coordinator = AccountOperationCoordinator()
+    service = LocalSubmissionService(
+        repository=repository,  # type: ignore[arg-type]
+        accounts=object(),  # type: ignore[arg-type]
+        coordinator=coordinator,
+    )
+
+    with pytest.raises(SubmissionConflict, match="selection changed"):
+        service.reserve_batch(
+            ScanTarget(1, 1),
+            1,
+            limit=10,
+            reviewer_name="马允杰",
+            expected_selection_digest="a" * 64,
+        )
+
+    replacement = coordinator.acquire(1)
+    replacement.release()
 
 
 def _local_service(

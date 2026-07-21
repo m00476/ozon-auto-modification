@@ -39,7 +39,11 @@ from ozon_repair.repositories.submissions import SubmissionConflict, SubmissionR
 from ozon_repair.repositories.tasks import TaskRepository
 from ozon_repair.reviews.service import ApprovedReview, PreparedReview
 from ozon_repair.submissions.errors import SubmissionPageCleanupError
-from ozon_repair.submissions.models import SubmissionRunDetail, SubmissionState
+from ozon_repair.submissions.models import (
+    SubmissionBatchPreview,
+    SubmissionRunDetail,
+    SubmissionState,
+)
 from ozon_repair.submissions.service import (
     SubmissionHooks,
     SubmissionService,
@@ -253,12 +257,34 @@ class SubmissionControlService(Protocol):
         self, run_id: int
     ) -> "SubmissionConfirmationReservation": ...
 
+    def preview_batch(
+        self, target: ScanTarget, review_batch_id: int, *, limit: int
+    ) -> SubmissionBatchPreview: ...
+
+    def reserve_batch(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        limit: int,
+        reviewer_name: str,
+        expected_selection_digest: str,
+    ) -> "SubmissionBatchReservation": ...
+
     def request_stop(self, run_id: int) -> SubmissionRunDetail: ...
     def get(self, run_id: int) -> SubmissionRunDetail: ...
 
 
 class SubmissionConfirmationReservation(Protocol):
     async def execute(self, reviewer_name: str) -> SubmissionRunDetail: ...
+
+    def release(self) -> None: ...
+
+
+class SubmissionBatchReservation(Protocol):
+    run_id: int
+
+    async def execute(self) -> SubmissionRunDetail: ...
 
     def release(self) -> None: ...
 
@@ -392,6 +418,38 @@ class LocalSubmissionService:
             self, run_id, detail.run.account_id, lease
         )
 
+    def preview_batch(
+        self, target: ScanTarget, review_batch_id: int, *, limit: int
+    ) -> SubmissionBatchPreview:
+        return self.repository.preview_batch(target, review_batch_id, limit=limit)
+
+    def reserve_batch(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        limit: int,
+        reviewer_name: str,
+        expected_selection_digest: str,
+    ) -> "_LocalBatchReservation":
+        if self.real_contract_diagnostic:
+            raise FormalModeDisabled(
+                "real contract diagnostic mode never starts a bounded batch"
+            )
+        lease = self.coordinator.acquire(target.account_id)
+        try:
+            run = self.repository.create_batch(
+                target,
+                review_batch_id,
+                limit=limit,
+                reviewer_name=reviewer_name,
+                expected_selection_digest=expected_selection_digest,
+            )
+        except BaseException:
+            lease.release()
+            raise
+        return _LocalBatchReservation(self, run.id, target.account_id, lease)
+
     async def _confirm_and_continue_reserved(
         self, run_id: int, account_id: int, reviewer_name: str
     ) -> SubmissionRunDetail:
@@ -490,6 +548,43 @@ class _LocalConfirmationReservation:
 
     def release(self) -> None:
         self.lease.release()
+
+
+@dataclass
+class _LocalBatchReservation:
+    service: LocalSubmissionService
+    run_id: int
+    account_id: int
+    lease: AccountOperationLease
+    _started: bool = field(default=False, init=False, repr=False)
+
+    async def execute(self) -> SubmissionRunDetail:
+        if self._started:
+            raise SubmissionConflict("batch reservation is already used")
+        self._started = True
+        try:
+            async with self.service._account_lock(self.account_id):
+                detail = self.service.repository.get(self.run_id)
+                if detail.run.account_id != self.account_id:
+                    raise SubmissionConflict("bounded submission account changed")
+                target = ScanTarget(detail.run.account_id, detail.run.shop_id)
+                core = await self.service._service_for(target)
+                return await core.run_batch(self.run_id)
+        except BaseException as error:
+            try:
+                self.service.repository.request_stop(self.run_id)
+            except BaseException as stop_error:
+                _add_secondary_error(error, stop_error)
+            raise
+        finally:
+            self.lease.release()
+
+    def release(self) -> None:
+        try:
+            if not self._started:
+                self.service.repository.request_stop(self.run_id)
+        finally:
+            self.lease.release()
 
 
 @dataclass
