@@ -166,6 +166,97 @@ def test_batch_preview_rejects_drift_from_canonical_approved_snapshot(
         )
 
 
+def test_create_batch_snapshots_exactly_ten_items_in_running_state(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=12)
+    _canonical_submission_snapshot(database)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_batch(ScanTarget(1, 1), database.batch_id, limit=10)
+
+    run = repository.create_batch(
+        ScanTarget(1, 1),
+        database.batch_id,
+        limit=10,
+        reviewer_name="马允杰",
+        expected_selection_digest=preview.selection_digest,
+    )
+    detail = repository.get(run.id)
+
+    assert run.state is SubmissionState.RUNNING
+    assert run.canary_task_id is None
+    assert run.confirmed_by == "马允杰"
+    assert run.total_count == 10
+    assert [item.task_id for item in detail.items] == [
+        item.task_id for item in preview.items
+    ]
+
+
+def test_create_batch_rejects_stale_selection_digest(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=12)
+    _canonical_submission_snapshot(database)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+
+    with pytest.raises(SubmissionConflict, match="selection changed"):
+        repository.create_batch(
+            ScanTarget(1, 1),
+            database.batch_id,
+            limit=10,
+            reviewer_name="马允杰",
+            expected_selection_digest="0" * 64,
+        )
+
+
+def test_create_batch_rejects_second_active_run(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=12)
+    _canonical_submission_snapshot(database)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_batch(ScanTarget(1, 1), database.batch_id, limit=10)
+    repository.create_batch(
+        ScanTarget(1, 1),
+        database.batch_id,
+        limit=10,
+        reviewer_name="马允杰",
+        expected_selection_digest=preview.selection_digest,
+    )
+
+    with pytest.raises(SubmissionConflict, match="already exists"):
+        repository.create_batch(
+            ScanTarget(1, 1),
+            database.batch_id,
+            limit=10,
+            reviewer_name="马允杰",
+            expected_selection_digest=preview.selection_digest,
+        )
+
+
+def test_create_batch_rejects_task_drift_after_preview(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=12)
+    _canonical_submission_snapshot(database)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_batch(ScanTarget(1, 1), database.batch_id, limit=10)
+    with closing(database.factory()) as connection, connection:  # type: ignore[operator]
+        connection.execute(
+            "UPDATE repair_tasks SET proposed_name='Changed' WHERE id=?",
+            (preview.items[0].task_id,),
+        )
+
+    with pytest.raises(SubmissionConflict, match="approved snapshot"):
+        repository.create_batch(
+            ScanTarget(1, 1),
+            database.batch_id,
+            limit=10,
+            reviewer_name="马允杰",
+            expected_selection_digest=preview.selection_digest,
+        )
+
+
 def test_claim_canary_is_atomic_and_increments_attempts(tmp_path) -> None:  # type: ignore[no-untyped-def]
     database = _approved_review_database(tmp_path)
     repository = SubmissionRepository(database.factory)

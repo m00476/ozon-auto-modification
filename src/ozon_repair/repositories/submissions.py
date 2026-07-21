@@ -236,6 +236,76 @@ class SubmissionRepository:
         ).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
 
+    def create_batch(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        limit: int,
+        reviewer_name: str,
+        expected_selection_digest: str,
+    ) -> SubmissionRun:
+        reviewer = " ".join(reviewer_name.split())
+        if not reviewer or len(reviewer) > 128:
+            raise SubmissionConflict("Batch confirmation reviewer is invalid")
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                preview = self._preview_batch_in_transaction(
+                    connection, target, review_batch_id, limit=limit
+                )
+                if preview.selection_digest != expected_selection_digest:
+                    raise SubmissionConflict(
+                        "Approved batch selection changed before start"
+                    )
+                now = self._clock().isoformat()
+                cursor = connection.execute(
+                    """INSERT INTO submission_runs
+                       (review_batch_id, account_id, shop_id, candidate_digest,
+                        state, canary_task_id, stop_requested, confirmed_by,
+                        created_at, updated_at, canary_confirmed_at)
+                       VALUES (?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?)""",
+                    (
+                        review_batch_id,
+                        target.account_id,
+                        target.shop_id,
+                        preview.selection_digest,
+                        SubmissionState.RUNNING,
+                        reviewer,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+                run_id = int(cursor.lastrowid)
+                for item in preview.items:
+                    connection.execute(
+                        """INSERT INTO submission_run_items
+                           (run_id, task_id, position, item_id, offer_id,
+                            original_name, proposed_name, state)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            run_id,
+                            item.task_id,
+                            item.position,
+                            item.item_id,
+                            item.offer_id,
+                            item.original_name,
+                            item.proposed_name,
+                            SubmissionItemState.PENDING,
+                        ),
+                    )
+                connection.commit()
+                return self._load_run(connection, run_id)
+            except sqlite3.IntegrityError as error:
+                connection.rollback()
+                raise SubmissionConflict(
+                    "A submission run already exists for this shop"
+                ) from error
+            except Exception:
+                connection.rollback()
+                raise
+
     def create(self, target: ScanTarget, review_batch_id: int) -> SubmissionRun:
         with closing(self._connection_factory()) as connection:
             try:
