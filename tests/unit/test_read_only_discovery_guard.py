@@ -127,11 +127,17 @@ class FakePage:
 async def test_guard_aborts_known_seller_write_paths(path: str) -> None:
     page = FakePage()
 
-    with pytest.raises(WriteRequestBlocked, match=f"write_request_blocked: {path}"):
+    with pytest.raises(WriteRequestBlocked) as caught:
         async with ReadOnlyDiscoveryGuard().protect(page):
             route = await page.emit("POST", f"https://seller.ozon.ru{path}")
             assert route.aborted_with == "blockedbyclient"
             assert route.continued is False
+
+    assert caught.value.diagnostic is not None
+    assert (caught.value.diagnostic.method, caught.value.diagnostic.path) == (
+        "POST",
+        path,
+    )
 
 
 @pytest.mark.asyncio
@@ -146,11 +152,14 @@ async def test_guard_aborts_known_seller_write_paths(path: str) -> None:
 async def test_guard_aborts_descendants_of_exact_write_paths(path: str) -> None:
     page = FakePage()
 
-    with pytest.raises(WriteRequestBlocked, match=f"write_request_blocked: {path}"):
+    with pytest.raises(WriteRequestBlocked) as caught:
         async with ReadOnlyDiscoveryGuard().protect(page):
             route = await page.emit("POST", f"https://seller.ozon.ru{path}")
             assert route.aborted_with == "blockedbyclient"
             assert route.continued is False
+
+    assert caught.value.diagnostic is not None
+    assert caught.value.diagnostic.path == path
 
 
 @pytest.mark.asyncio
@@ -165,11 +174,14 @@ async def test_guard_aborts_descendants_of_exact_write_paths(path: str) -> None:
 async def test_guard_blocks_lookalikes_of_known_write_paths(path: str) -> None:
     page = FakePage()
 
-    with pytest.raises(WriteRequestBlocked, match=f"write_request_blocked: {path}"):
+    with pytest.raises(WriteRequestBlocked) as caught:
         async with ReadOnlyDiscoveryGuard().protect(page):
             route = await page.emit("POST", f"https://seller.ozon.ru{path}")
             assert route.aborted_with == "blockedbyclient"
             assert route.continued is False
+
+    assert caught.value.diagnostic is not None
+    assert caught.value.diagnostic.path == path
 
 
 @pytest.mark.asyncio
@@ -214,7 +226,8 @@ async def test_guard_fails_closed_for_ambiguous_mutating_paths(path: str) -> Non
             route = await page.emit("POST", f"https://seller.ozon.ru{path}")
             assert route.aborted_with == "blockedbyclient"
 
-    assert str(caught.value) == "write_request_blocked: ambiguous_path"
+    assert str(caught.value) == "seller request was blocked"
+    assert caught.value.diagnostic is None
     assert path not in str(caught.value)
 
 
@@ -230,11 +243,14 @@ async def test_guard_fails_closed_for_ambiguous_mutating_paths(path: str) -> Non
 async def test_guard_blocks_normalized_write_path_lookalikes(path: str) -> None:
     page = FakePage()
 
-    with pytest.raises(WriteRequestBlocked, match=f"write_request_blocked: {path}"):
+    with pytest.raises(WriteRequestBlocked) as caught:
         async with ReadOnlyDiscoveryGuard().protect(page):
             route = await page.emit("POST", f"https://seller.ozon.ru{path}")
             assert route.aborted_with == "blockedbyclient"
             assert route.continued is False
+
+    assert caught.value.diagnostic is not None
+    assert caught.value.diagnostic.path == path
 
 
 @pytest.mark.asyncio
@@ -288,12 +304,13 @@ async def test_guard_fails_before_body_when_cdp_bypass_is_unavailable(
         page.context.session.send_error = RuntimeError("cdp command failed")
     body_entered = False
 
-    with pytest.raises(WriteRequestBlocked, match="write_request_guard_failed"):
+    with pytest.raises(WriteRequestBlocked) as caught:
         async with ReadOnlyDiscoveryGuard().protect(page):
             body_entered = True
 
     assert body_entered is False
     assert page.route_calls == []
+    assert caught.value.diagnostic is None
 
 
 @pytest.mark.asyncio
@@ -333,10 +350,7 @@ async def test_guard_blocks_redirect_from_allowlisted_post(status: int) -> None:
     route = FakeRoute(request)
     route.response.status = status
 
-    with pytest.raises(
-        WriteRequestBlocked,
-        match="write_request_blocked: redirect_response",
-    ):
+    with pytest.raises(WriteRequestBlocked) as caught:
         async with ReadOnlyDiscoveryGuard().protect(page):
             await page.routes[-1][1](route, request)
 
@@ -344,6 +358,7 @@ async def test_guard_blocks_redirect_from_allowlisted_post(status: int) -> None:
     assert route.aborted_with == "blockedbyclient"
     assert route.fulfilled_response is None
     assert route.continued is False
+    assert caught.value.diagnostic is None
 
 
 @pytest.mark.asyncio
@@ -356,13 +371,14 @@ async def test_guard_fails_closed_when_allowlisted_post_fetch_fails() -> None:
     route = FakeRoute(request)
     route.fetch_error = RuntimeError("fetch failed")
 
-    with pytest.raises(WriteRequestBlocked, match="write_request_guard_failed"):
+    with pytest.raises(WriteRequestBlocked) as caught:
         async with ReadOnlyDiscoveryGuard().protect(page):
             await page.routes[-1][1](route, request)
 
     assert route.aborted_with == "blockedbyclient"
     assert route.continued is False
     assert route.fulfilled_response is None
+    assert caught.value.diagnostic is None
 
 
 @pytest.mark.asyncio
@@ -380,11 +396,17 @@ async def test_guard_blocks_every_non_allowlisted_seller_mutation(
 ) -> None:
     page = FakePage()
 
-    with pytest.raises(WriteRequestBlocked, match=f"write_request_blocked: {path}"):
+    with pytest.raises(WriteRequestBlocked) as caught:
         async with ReadOnlyDiscoveryGuard().protect(page):
             route = await page.emit(method, f"https://seller.ozon.ru{path}")
             assert route.aborted_with == "blockedbyclient"
             assert route.continued is False
+
+    assert caught.value.diagnostic is not None
+    assert (caught.value.diagnostic.method, caught.value.diagnostic.path) == (
+        method,
+        path,
+    )
 
 
 @pytest.mark.asyncio
@@ -431,7 +453,12 @@ async def test_guard_redacts_query_and_preserves_first_violation() -> None:
 
     assert first.aborted_with == "blockedbyclient"
     assert second.aborted_with == "blockedbyclient"
-    assert str(caught.value) == f"write_request_blocked: {first_path}"
+    assert str(caught.value) == "seller request was blocked"
+    assert caught.value.diagnostic is not None
+    assert (caught.value.diagnostic.method, caught.value.diagnostic.path) == (
+        "POST",
+        first_path,
+    )
     assert "query-secret" not in str(caught.value)
     assert "payload-secret" not in str(caught.value)
 
@@ -474,6 +501,8 @@ async def test_guard_violation_takes_precedence_over_page_action_error() -> None
             raise action_error
 
     assert caught.value.__cause__ is action_error
+    assert caught.value.diagnostic is not None
+    assert caught.value.diagnostic.method == "PATCH"
 
 
 @pytest.mark.asyncio
@@ -513,3 +542,5 @@ async def test_guard_violation_remains_primary_when_unroute_fails() -> None:
             )
 
     assert caught.value.__cause__ is cleanup_error
+    assert caught.value.diagnostic is not None
+    assert caught.value.diagnostic.path == "/api/draft_storage/complete"

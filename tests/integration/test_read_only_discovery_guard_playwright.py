@@ -152,10 +152,7 @@ async def test_real_chromium_does_not_follow_allowlisted_post_redirect(
         browser = await playwright.chromium.launch(headless=True)
         page = await browser.new_page()
         await page.goto(base_url)
-        with pytest.raises(
-            WriteRequestBlocked,
-            match="write_request_blocked: redirect_response",
-        ):
+        with pytest.raises(WriteRequestBlocked) as caught:
             async with ReadOnlyDiscoveryGuard().protect(page):
                 with pytest.raises(PlaywrightError):
                     await page.evaluate(
@@ -165,6 +162,7 @@ async def test_real_chromium_does_not_follow_allowlisted_post_redirect(
                           body: '{}'
                         })"""
                     )
+        assert caught.value.diagnostic is None
         await browser.close()
 
     assert server.counters["allowlisted"] == 1
@@ -215,10 +213,7 @@ async def test_real_chromium_blocks_exposed_ambiguous_post_path(
         browser = await playwright.chromium.launch(headless=True)
         page = await browser.new_page()
         await page.goto(base_url)
-        with pytest.raises(
-            WriteRequestBlocked,
-            match="write_request_blocked: ambiguous_path",
-        ):
+        with pytest.raises(WriteRequestBlocked) as caught:
             async with ReadOnlyDiscoveryGuard().protect(page):
                 with pytest.raises(PlaywrightError):
                     await page.evaluate(
@@ -227,6 +222,7 @@ async def test_real_chromium_blocks_exposed_ambiguous_post_path(
                         })""",
                         path,
                     )
+        assert caught.value.diagnostic is None
         await browser.close()
 
     assert server.counters["allowlisted"] == 0

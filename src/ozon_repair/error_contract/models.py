@@ -4,6 +4,37 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
+_BLOCKED_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_MAX_BLOCKED_PATH_LENGTH = 512
+
+
+@dataclass(frozen=True)
+class BlockedRequestDiagnostic:
+    method: str
+    path: str
+
+
+def blocked_request_diagnostic(
+    method: object, path: object
+) -> BlockedRequestDiagnostic | None:
+    if not isinstance(method, str) or not isinstance(path, str):
+        return None
+    safe_method = method.upper()
+    if safe_method not in _BLOCKED_METHODS:
+        return None
+    if not path.startswith("/") or path.startswith("//"):
+        return None
+    if len(path) > _MAX_BLOCKED_PATH_LENGTH:
+        return None
+    if any(
+        character.isspace() or ord(character) < 32 or ord(character) == 127
+        for character in path
+    ):
+        return None
+    if any(marker in path for marker in ("?", "#", "\\", "//", "%", ":", "@")):
+        return None
+    return BlockedRequestDiagnostic(method=safe_method, path=path)
+
 
 class ComparisonResult(StrEnum):
     MATCHED = "matched"

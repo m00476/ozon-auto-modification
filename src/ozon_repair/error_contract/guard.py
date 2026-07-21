@@ -5,6 +5,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
+from ozon_repair.error_contract.models import blocked_request_diagnostic
+
 _ROUTE_PATTERN = "**/*"
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _READ_ONLY_POST_PATHS = frozenset(
@@ -16,7 +18,11 @@ _READ_ONLY_POST_PATHS = frozenset(
 
 
 class WriteRequestBlocked(RuntimeError):
-    """A known Seller write was blocked before it reached the network."""
+    """An unapproved Seller request was blocked before network send."""
+
+    def __init__(self, *, method: object = None, path: object = None) -> None:
+        self.diagnostic = blocked_request_diagnostic(method, path)
+        super().__init__("seller request was blocked")
 
 
 class ReadOnlyDiscoveryGuard:
@@ -38,15 +44,14 @@ class ReadOnlyDiscoveryGuard:
                 if method in _MUTATING_METHODS and self._is_seller_origin(parsed):
                     normalized_path = self._normalize_path(path)
                     if normalized_path is None:
-                        violation = WriteRequestBlocked(
-                            "write_request_blocked: ambiguous_path"
-                        )
+                        violation = WriteRequestBlocked()
                     elif not self._is_allowed_mutation(
                         method=method,
                         normalized_path=normalized_path,
                     ):
                         violation = WriteRequestBlocked(
-                            f"write_request_blocked: {normalized_path}"
+                            method=method,
+                            path=normalized_path,
                         )
                     if violation is not None:
                         await route.abort(  # type: ignore[attr-defined]
@@ -59,9 +64,7 @@ class ReadOnlyDiscoveryGuard:
                         )
                         status = int(response.status)  # type: ignore[attr-defined]
                         if 300 <= status < 400:
-                            violation = WriteRequestBlocked(
-                                "write_request_blocked: redirect_response"
-                            )
+                            violation = WriteRequestBlocked()
                             await route.abort(  # type: ignore[attr-defined]
                                 "blockedbyclient"
                             )
@@ -73,7 +76,7 @@ class ReadOnlyDiscoveryGuard:
                 await route.continue_()  # type: ignore[attr-defined]
             except Exception:
                 if violation is None:
-                    violation = WriteRequestBlocked("write_request_guard_failed")
+                    violation = WriteRequestBlocked()
                 try:
                     await route.abort("blockedbyclient")  # type: ignore[attr-defined]
                 except Exception:
@@ -103,7 +106,7 @@ class ReadOnlyDiscoveryGuard:
                 error.add_note(f"guard setup cleanup failed: {cleanup_error!r}")
             if isinstance(error, asyncio.CancelledError):
                 raise
-            raise WriteRequestBlocked("write_request_guard_failed") from error
+            raise WriteRequestBlocked() from error
         try:
             try:
                 yield
