@@ -19,7 +19,11 @@ from ozon_repair.repair.browser_requests import (
     CapturedTemplates,
     ResponseContractMismatch,
 )
-from ozon_repair.repair.worker import PageChanged, RepairWorker, SubmissionResult
+from ozon_repair.repair.worker import RepairWorker, SubmissionResult
+from ozon_repair.submissions.errors import (
+    SubmissionContractChanged,
+    SubmissionRejected,
+)
 
 
 class DelayedCaptureTransport(BrowserRequestTransport):
@@ -399,7 +403,9 @@ async def test_local_edit_page_blocks_unknown_write_before_replay() -> None:
                 seller_base_url=base_url,
             )
 
-            with pytest.raises(PageChanged, match="template is invalid"):
+            with pytest.raises(
+                SubmissionContractChanged, match="template is invalid"
+            ):
                 await worker.submit(
                     item_id="item-1",
                     expected_old_name="Original",
@@ -455,7 +461,9 @@ async def test_local_edit_page_blocks_controlled_tail_write_before_replay() -> N
             )
             tail_release.set()
 
-            with pytest.raises(PageChanged, match="template is invalid"):
+            with pytest.raises(
+                SubmissionContractChanged, match="template is invalid"
+            ):
                 await submit_task
 
             assert checkpoints == []
@@ -584,7 +592,10 @@ async def test_context_replay_never_follows_approved_endpoint_redirect(
                 "x-o3-company-id": "company-1",
             }
 
-            with pytest.raises(ResponseContractMismatch):
+            with pytest.raises(
+                SubmissionRejected,
+                match=f"item update was rejected with status {redirect_status}",
+            ):
                 await transport.replay_final(
                     CapturedBrowserRequest(
                         path=BrowserRequestTransport.UPDATE_PATH,
