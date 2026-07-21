@@ -57,6 +57,30 @@ def _successful_status(event: EventValue) -> bool:
     return isinstance(status, int) and 200 <= status < 300
 
 
+def _redirected_update_ack(
+    requests: list[EventValue],
+    responses: list[EventValue],
+    *,
+    item_id: str,
+) -> bool:
+    if len(requests) != 2 or len(responses) != 2:
+        return False
+    first, second = sorted(requests, key=_sequence)
+    redirect, success = sorted(responses, key=_sequence)
+    if _value(redirect, "status") not in {307, 308}:
+        return False
+    return (
+        _successful_status(success)
+        and _sequence(first)
+        < _sequence(second)
+        < _sequence(redirect)
+        < _sequence(success)
+        and all(item_id in _strings(value, "item_ids") for value in requests)
+        and all("name" in _strings(value, "title_paths") for value in requests)
+        and item_id in _strings(success, "item_ids")
+    )
+
+
 def contract_acknowledgements(
     events: Iterable[EventValue], *, item_id: str
 ) -> ContractAcknowledgements:
@@ -77,6 +101,12 @@ def contract_acknowledgements(
             and "name" in _strings(request, "title_paths")
             and _successful_status(response)
             and item_id in _strings(response, "item_ids")
+        )
+    elif not update_failed:
+        update_ack = _redirected_update_ack(
+            update_requests,
+            update_responses,
+            item_id=item_id,
         )
 
     complete_ack = False

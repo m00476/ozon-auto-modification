@@ -47,8 +47,40 @@ def accepted_events() -> list[dict[str, object]]:
     ]
 
 
+def redirected_update_events() -> list[dict[str, object]]:
+    return [
+        event(
+            1,
+            "request",
+            "/api/v1/item/update",
+            item_ids=[ITEM_ID],
+            title_paths=["name"],
+        ),
+        event(
+            2,
+            "request",
+            "/api/v1/item/update",
+            item_ids=[ITEM_ID],
+            title_paths=["name"],
+        ),
+        event(3, "response", "/api/v1/item/update", status=307),
+        event(4, "request", "/api/draft_storage/complete"),
+        event(5, "response", "/api/v1/item/update", status=200, item_ids=[ITEM_ID]),
+        event(6, "response", "/api/draft_storage/complete", status=200),
+    ]
+
+
 def test_run16_contract_has_both_acknowledgements() -> None:
     result = contract_acknowledgements(accepted_events(), item_id=ITEM_ID)
+    assert result.update_ack is True
+    assert result.complete_ack is True
+    assert result.accepted is True
+
+
+def test_redirected_update_contract_has_both_acknowledgements() -> None:
+    result = contract_acknowledgements(
+        redirected_update_events(), item_id=ITEM_ID
+    )
     assert result.update_ack is True
     assert result.complete_ack is True
     assert result.accepted is True
@@ -82,6 +114,30 @@ def test_duplicate_or_failed_request_is_not_an_acknowledgement() -> None:
     failed = accepted_events()
     failed.append(event(5, "request_failed", "/api/draft_storage/complete"))
     assert contract_acknowledgements(failed, item_id=ITEM_ID).complete_ack is False
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda values: values[2].update(status=200),
+        lambda values: values[4].update(status=307),
+        lambda values: values[1].update(item_ids=["other"]),
+        lambda values: values[1].update(title_paths=[]),
+        lambda values: values.append(
+            event(
+                7,
+                "response",
+                "/api/v1/item/update",
+                status=200,
+                item_ids=[ITEM_ID],
+            )
+        ),
+    ],
+)
+def test_malformed_redirect_chain_fails_closed(mutation) -> None:  # type: ignore[no-untyped-def]
+    values = redirected_update_events()
+    mutation(values)
+    assert contract_acknowledgements(values, item_id=ITEM_ID).update_ack is False
 
 
 def test_response_before_request_is_not_an_acknowledgement() -> None:
