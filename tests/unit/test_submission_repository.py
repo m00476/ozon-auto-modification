@@ -26,7 +26,9 @@ class ApprovedReviewDatabase:
     task_ids: tuple[int, ...]
 
 
-def _approved_review_database(tmp_path) -> ApprovedReviewDatabase:  # type: ignore[no-untyped-def]
+def _approved_review_database(
+    tmp_path, task_count: int = 3
+) -> ApprovedReviewDatabase:  # type: ignore[no-untyped-def]
     factory = create_connection_factory(tmp_path / "repair.sqlite3")
     with closing(factory()) as connection, connection:
         migrate(connection)
@@ -49,7 +51,7 @@ def _approved_review_database(tmp_path) -> ApprovedReviewDatabase:  # type: igno
                        '2026-07-15T00:00:00+00:00')"""
         ).lastrowid
         task_ids: list[int] = []
-        for position in range(1, 4):
+        for position in range(1, task_count + 1):
             item_id = f"item-{position}"
             original_name = f"Original {position}"
             connection.execute(
@@ -87,6 +89,13 @@ def _approved_review_database(tmp_path) -> ApprovedReviewDatabase:  # type: igno
     return ApprovedReviewDatabase(factory, prepared.batch_id, tuple(task_ids))
 
 
+def _canonical_submission_snapshot(database: ApprovedReviewDatabase) -> int:
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    run = repository.create(ScanTarget(1, 1), database.batch_id)
+    repository.request_stop(run.id)
+    return run.id
+
+
 def test_create_run_snapshots_only_approved_digest(tmp_path) -> None:  # type: ignore[no-untyped-def]
     database = _approved_review_database(tmp_path)
     repository = SubmissionRepository(database.factory)
@@ -112,6 +121,48 @@ def test_create_refuses_candidate_digest_drift(tmp_path) -> None:  # type: ignor
     with pytest.raises(SubmissionConflict, match="changed"):
         SubmissionRepository(database.factory).create(  # type: ignore[arg-type]
             ScanTarget(1, 1), database.batch_id
+        )
+
+
+def test_batch_preview_uses_approved_order_and_skips_ineligible_tasks(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=12)
+    _canonical_submission_snapshot(database)
+    with closing(database.factory()) as connection, connection:  # type: ignore[operator]
+        connection.execute(
+            "UPDATE repair_tasks SET status='submitted', attempts=1, submitted_at=? WHERE id=?",
+            ("2026-07-21T00:00:00+00:00", database.task_ids[0]),
+        )
+        connection.execute(
+            "UPDATE repair_tasks SET status='page_changed', attempts=1 WHERE id=?",
+            (database.task_ids[1],),
+        )
+
+    preview = SubmissionRepository(database.factory).preview_batch(  # type: ignore[arg-type]
+        ScanTarget(1, 1), database.batch_id, limit=10
+    )
+
+    assert preview.limit == 10
+    assert [item.task_id for item in preview.items] == list(database.task_ids[2:12])
+    assert len(preview.selection_digest) == 64
+    assert preview.account_id == 1 and preview.shop_id == 1
+
+
+def test_batch_preview_rejects_drift_from_canonical_approved_snapshot(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=12)
+    _canonical_submission_snapshot(database)
+    with closing(database.factory()) as connection, connection:  # type: ignore[operator]
+        connection.execute(
+            "UPDATE repair_tasks SET proposed_name='Drifted' WHERE id=?",
+            (database.task_ids[4],),
+        )
+
+    with pytest.raises(SubmissionConflict, match="approved snapshot"):
+        SubmissionRepository(database.factory).preview_batch(  # type: ignore[arg-type]
+            ScanTarget(1, 1), database.batch_id, limit=10
         )
 
 

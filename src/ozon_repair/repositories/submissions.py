@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from ozon_repair.domain.models import ScanTarget, TaskStatus
 from ozon_repair.repair.diagnostic_acceptance import contract_acknowledgements
 from ozon_repair.submissions.models import (
+    SubmissionBatchPreview,
+    SubmissionCandidate,
     SubmissionItem,
     SubmissionItemState,
     SubmissionPhase,
@@ -33,6 +35,206 @@ class SubmissionRepository:
     ) -> None:
         self._connection_factory = connection_factory
         self._clock = clock or (lambda: datetime.now(UTC))
+
+    def preview_batch(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        limit: int,
+    ) -> SubmissionBatchPreview:
+        with closing(self._connection_factory()) as connection:
+            connection.execute("BEGIN")
+            return self._preview_batch_in_transaction(
+                connection, target, review_batch_id, limit=limit
+            )
+
+    def _preview_batch_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        limit: int,
+    ) -> SubmissionBatchPreview:
+        if limit != 10:
+            raise SubmissionConflict("Live batch limit must be exactly 10")
+        self._validate_target(connection, target)
+        batch = self._approved_batch(connection, target, review_batch_id)
+        canonical = self._canonical_approved_candidates(
+            connection, target, review_batch_id, batch
+        )
+        eligible = [candidate for candidate in canonical if candidate["eligible"]]
+        if len(eligible) < limit:
+            raise SubmissionConflict("Fewer than 10 approved ready tasks remain")
+        items = tuple(
+            SubmissionCandidate(
+                position=position,
+                task_id=int(candidate["task_id"]),
+                item_id=str(candidate["item_id"]),
+                offer_id=str(candidate["offer_id"]),
+                original_name=str(candidate["current_name"]),
+                proposed_name=str(candidate["proposed_name"]),
+            )
+            for position, candidate in enumerate(eligible[:limit], start=1)
+        )
+        return SubmissionBatchPreview(
+            account_id=target.account_id,
+            shop_id=target.shop_id,
+            review_batch_id=review_batch_id,
+            limit=limit,
+            approved_digest=str(batch[4]),
+            selection_digest=self._selection_digest(items),
+            items=items,
+        )
+
+    @staticmethod
+    def _approved_batch(
+        connection: sqlite3.Connection,
+        target: ScanTarget,
+        review_batch_id: int,
+    ) -> sqlite3.Row:
+        batch = connection.execute(
+            """SELECT account_id, shop_id, vocabulary_version, task_count,
+                      candidate_digest, status, reviewer_name, approved_at
+               FROM candidate_review_batches WHERE id=?""",
+            (review_batch_id,),
+        ).fetchone()
+        if (
+            batch is None
+            or batch[0] != target.account_id
+            or batch[1] != target.shop_id
+            or batch[5] != "approved"
+            or not batch[6]
+            or not batch[7]
+        ):
+            raise SubmissionConflict("Review batch is not approved for this target")
+        return batch
+
+    def _canonical_approved_candidates(
+        self,
+        connection: sqlite3.Connection,
+        target: ScanTarget,
+        review_batch_id: int,
+        batch: sqlite3.Row,
+    ) -> list[dict[str, object]]:
+        run = connection.execute(
+            """SELECT id, candidate_digest,
+                      (SELECT count(*) FROM submission_run_items WHERE run_id=sr.id)
+               FROM submission_runs AS sr
+               WHERE review_batch_id=? ORDER BY id LIMIT 1""",
+            (review_batch_id,),
+        ).fetchone()
+        if run is None:
+            candidates = self._audit_ready_candidates(
+                connection, target, vocabulary_version=str(batch[2])
+            )
+            if len(candidates) != batch[3] or self._digest(candidates) != batch[4]:
+                raise SubmissionConflict("Approved candidate batch changed before submission")
+            return [{**candidate, "eligible": True} for candidate in candidates]
+        if run[1] != batch[4] or run[2] != batch[3]:
+            raise SubmissionConflict("Canonical approved snapshot is invalid")
+
+        rows = connection.execute(
+            """SELECT sri.task_id, sri.item_id, sri.offer_id, sri.original_name,
+                      sri.proposed_name, rt.status, rt.attempts, rt.submitted_at,
+                      rt.shop_id, rt.item_id, rt.original_name, rt.proposed_name,
+                      rt.translation_id
+               FROM submission_run_items AS sri
+               JOIN repair_tasks AS rt ON rt.id=sri.task_id
+               WHERE sri.run_id=? ORDER BY sri.position""",
+            (run[0],),
+        ).fetchall()
+        candidates: list[dict[str, object]] = []
+        for row in rows:
+            (
+                task_id,
+                item_id,
+                offer_id,
+                original_name,
+                proposed_name,
+                status,
+                attempts,
+                submitted_at,
+                shop_id,
+                task_item_id,
+                task_original_name,
+                task_proposed_name,
+                translation_id,
+            ) = row
+            if (
+                shop_id != target.shop_id
+                or task_item_id != item_id
+                or task_original_name != original_name
+                or task_proposed_name != proposed_name
+                or translation_id is None
+            ):
+                raise SubmissionConflict("Canonical approved snapshot changed")
+            translation = connection.execute(
+                """SELECT normalized_chinese, russian_text, source, approval_state,
+                          vocabulary_version FROM translations WHERE id=?""",
+                (translation_id,),
+            ).fetchone()
+            if (
+                translation is None
+                or translation[1] != proposed_name
+                or translation[2] != "vocabulary"
+                or translation[3] != "approved"
+                or translation[4] != batch[2]
+            ):
+                raise SubmissionConflict("Canonical approved snapshot changed")
+            snapshots = {
+                (snapshot[0], normalize_chinese(snapshot[1]), snapshot[2])
+                for snapshot in connection.execute(
+                    """SELECT current_name, chinese_category, offer_id
+                       FROM product_errors WHERE shop_id=? AND item_id=? ORDER BY id""",
+                    (target.shop_id, item_id),
+                ).fetchall()
+            }
+            if len(snapshots) != 1:
+                raise SubmissionConflict("Canonical approved snapshot changed")
+            current_name, chinese_category, current_offer_id = snapshots.pop()
+            if (
+                current_name != original_name
+                or current_offer_id != offer_id
+                or normalize_chinese(translation[0]) != chinese_category
+            ):
+                raise SubmissionConflict("Canonical approved snapshot changed")
+            candidates.append(
+                {
+                    "task_id": int(task_id),
+                    "item_id": str(item_id),
+                    "offer_id": str(offer_id),
+                    "current_name": str(original_name),
+                    "proposed_name": str(proposed_name),
+                    "eligible": (
+                        status == TaskStatus.READY
+                        and attempts == 0
+                        and submitted_at is None
+                    ),
+                }
+            )
+        return candidates
+
+    @staticmethod
+    def _selection_digest(items: tuple[SubmissionCandidate, ...]) -> str:
+        payload = json.dumps(
+            [
+                {
+                    "position": item.position,
+                    "task_id": item.task_id,
+                    "item_id": item.item_id,
+                    "offer_id": item.offer_id,
+                    "original_name": item.original_name,
+                    "proposed_name": item.proposed_name,
+                }
+                for item in items
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
 
     def create(self, target: ScanTarget, review_batch_id: int) -> SubmissionRun:
         with closing(self._connection_factory()) as connection:

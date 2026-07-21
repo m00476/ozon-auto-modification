@@ -1,6 +1,6 @@
 """Immutable records for controlled Ozon submission runs."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -75,6 +75,27 @@ class SubmissionItem:
     draft_saved_at: datetime | None = None
     submission_started_at: datetime | None = None
     evidence: Mapping[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SubmissionCandidate:
+    position: int
+    task_id: int
+    item_id: str
+    offer_id: str
+    original_name: str
+    proposed_name: str
+
+
+@dataclass(frozen=True)
+class SubmissionBatchPreview:
+    account_id: int
+    shop_id: int
+    review_batch_id: int
+    limit: int
+    approved_digest: str
+    selection_digest: str
+    items: Sequence[SubmissionCandidate]
 
 
 @dataclass(frozen=True)
