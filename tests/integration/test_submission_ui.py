@@ -44,3 +44,27 @@ def test_submission_script_has_pause_polling_and_xss_guards() -> None:
     assert "item.state==='failed'" in script
     assert "item.state==='uncertain'" in script
     assert "item.state==='pending'" in script
+
+
+def test_dashboard_exposes_dedicated_three_item_pilot_actions() -> None:
+    html = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
+
+    assert 'meta name="real-contract-diagnostic"' in html
+    assert 'data-submission="preview-three-item-pilot" disabled' in html
+    assert 'data-submission="start-three-item-pilot" disabled' in html
+    assert "预览固定 3 个诊断提交商品" in html
+    assert "开始固定 3 个诊断提交" in html
+
+
+def test_submission_script_fail_closes_three_item_pilot_controls() -> None:
+    script = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+
+    assert "realContractDiagnostic" in script
+    assert "/api/submission-runs/three-item-pilot-preview" in script
+    assert "/api/submission-runs/three-item-pilot" in script
+    assert "limit:3" in script
+    assert "threeItemPilotPreview" in script
+    assert "invalidateThreeItemPilotPreview" in script
+    assert "固定 3 个标题" in script
+    assert "submissionBatchPreviewButton.disabled=!submissionEnabled" in script
+    assert "||realContractDiagnostic" in script

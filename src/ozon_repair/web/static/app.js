@@ -1,5 +1,7 @@
 const csrf=document.querySelector('meta[name="csrf-token"]').content;
 const submissionEnabled=document.querySelector('meta[name="submission-enabled"]').content==='true';
+const realContractDiagnostic=document.querySelector('meta[name="real-contract-diagnostic"]')
+  .content==='true';
 const out=document.querySelector('#output');
 const accountSelect=document.querySelector('#scan-account');
 const shopSelect=document.querySelector('#scan-shop');
@@ -18,6 +20,12 @@ const submissionConfirm=document.querySelector('[data-submission="confirm"]');
 const submissionStop=document.querySelector('[data-submission="stop"]');
 const submissionBatchPreviewButton=document.querySelector('[data-submission="preview-batch"]');
 const submissionBatchStartButton=document.querySelector('[data-submission="start-batch"]');
+const threeItemPilotPreviewButton=document.querySelector(
+  '[data-submission="preview-three-item-pilot"]'
+);
+const threeItemPilotStartButton=document.querySelector(
+  '[data-submission="start-three-item-pilot"]'
+);
 const sellerApiShadowButton=document.querySelector('[data-seller-api-shadow="scan"]');
 const sellerApiShadowStatus=document.querySelector('#seller-api-shadow-status');
 const sellerApiShadowSummary=document.querySelector('#seller-api-shadow-summary');
@@ -34,6 +42,7 @@ let reviewRequestsInFlight=0;
 let reviewBatch=null;
 let submissionRun=null;
 let submissionBatchPreview=null;
+let threeItemPilotPreview=null;
 let submissionPollTimer=null;
 let errorContractGeneration=0;
 let errorContractPollTimer=null;
@@ -283,12 +292,17 @@ function updateSubmissionControls(){
   const state=submissionRun?.state;
   const active=['canary_running','running','stop_requested'].includes(state);
   submissionBatchPreviewButton.disabled=!submissionEnabled
-    ||reviewBatch?.status!=='approved'||submissionRun!==null;
+    ||realContractDiagnostic||reviewBatch?.status!=='approved'||submissionRun!==null;
   submissionBatchStartButton.disabled=!submissionEnabled
-    ||submissionBatchPreview===null||submissionRun!==null
+    ||realContractDiagnostic||submissionBatchPreview===null||submissionRun!==null
+    ||!reviewerName.value.trim();
+  threeItemPilotPreviewButton.disabled=!submissionEnabled
+    ||!realContractDiagnostic||reviewBatch?.status!=='approved'||submissionRun!==null;
+  threeItemPilotStartButton.disabled=!submissionEnabled
+    ||!realContractDiagnostic||threeItemPilotPreview===null||submissionRun!==null
     ||!reviewerName.value.trim();
   submissionCanary.disabled=!submissionEnabled
-    ||reviewBatch?.status!=='approved'||submissionRun!==null;
+    ||realContractDiagnostic||reviewBatch?.status!=='approved'||submissionRun!==null;
   submissionConfirm.disabled=state!=='awaiting_canary_confirmation'
     ||!reviewerName.value.trim();
   submissionStop.disabled=!active;
@@ -302,12 +316,21 @@ function invalidateSubmissionBatchPreview(message){
   updateSubmissionControls();
 }
 
+function invalidateThreeItemPilotPreview(message){
+  threeItemPilotPreview=null;
+  if(submissionRun===null&&message){
+    submissionStatus.textContent=message;
+  }
+  updateSubmissionControls();
+}
+
 function clearSubmissionState(message=submissionEnabled
   ?'请先批准候选审核批次。'
   :'提交模式未启用，当前页面不会修改 Ozon。'){
   stopSubmissionPolling();
   submissionRun=null;
   submissionBatchPreview=null;
+  threeItemPilotPreview=null;
   submissionStatus.textContent=message;
   submissionProgress.textContent='尚未创建提交运行。';
   emptyState(submissionItems,'暂无提交明细。');
@@ -396,6 +419,7 @@ function startSubmissionPolling(runId){
 
 function renderReview(prepared){
   invalidateSubmissionBatchPreview('审核批次已变化，请重新预览 10 个真实提交商品。');
+  invalidateThreeItemPilotPreview('审核批次已变化，请重新预览固定 3 个诊断提交商品。');
   const samples=Array.isArray(prepared.samples)?prepared.samples:[];
   reviewBatch=prepared;
   if(!samples.length){
@@ -615,6 +639,7 @@ try{reviewerName.value=localStorage.getItem(reviewerStorageKey)||''}catch{}
 reviewerName.addEventListener('input',()=>{
   try{localStorage.setItem(reviewerStorageKey,reviewerName.value)}catch{}
   invalidateSubmissionBatchPreview('审核人已变化，请重新预览 10 个真实提交商品。');
+  invalidateThreeItemPilotPreview('审核人已变化，请重新预览固定 3 个诊断提交商品。');
   updateReviewApprovalState();
   updateSubmissionControls();
 });
@@ -682,6 +707,68 @@ reviewApprove.onclick=async()=>{
   }finally{
     reviewRequestsInFlight-=1;
     updateReviewApprovalState();
+  }
+};
+
+threeItemPilotPreviewButton.onclick=async()=>{
+  const target=selectedTarget();
+  if(!target||reviewBatch?.status!=='approved'||!realContractDiagnostic)return;
+  threeItemPilotPreview=null;
+  threeItemPilotPreviewButton.disabled=true;
+  submissionStatus.textContent='正在生成固定 3 商品诊断提交预览…';
+  updateSubmissionControls();
+  try{
+    const preview=await api('/api/submission-runs/three-item-pilot-preview','POST',{
+      account_id:target.accountId,
+      shop_id:target.shopId,
+      review_batch_id:reviewBatch.batch_id,
+      limit:3,
+      confirmed:true,
+    });
+    if(
+      Number(accountSelect.value)!==Number(preview.account_id)
+      ||Number(shopSelect.value)!==Number(preview.shop_id)
+      ||Number(reviewBatch?.batch_id)!==Number(preview.review_batch_id)
+    )return;
+    threeItemPilotPreview=preview;
+    const items=Array.isArray(preview.items)?preview.items:[];
+    renderSubmissionItems(items.map(item=>({...item,state:'pending'})));
+    submissionStatus.textContent='已预览 '+String(items.length)
+      +' 个诊断提交商品；请逐项核对固定 3 个标题并确认审核人。';
+    submissionProgress.textContent='选择摘要：'
+      +String(preview.selection_digest||'').slice(0,12)+'…';
+  }finally{
+    updateSubmissionControls();
+  }
+};
+
+threeItemPilotStartButton.onclick=async()=>{
+  const target=selectedTarget();
+  const preview=threeItemPilotPreview;
+  const reviewer=reviewerName.value.trim();
+  if(!target||!preview||!reviewer||submissionRun!==null||!realContractDiagnostic)return;
+  if(!window.confirm(
+    '开始 Ozon-839 固定三商品诊断提交：将顺序真实提交固定 3 个标题，且不会补充第四个商品。确认开始？'
+  ))return;
+  threeItemPilotStartButton.disabled=true;
+  try{
+    const scheduled=await api('/api/submission-runs/three-item-pilot','POST',{
+      account_id:target.accountId,
+      shop_id:target.shopId,
+      review_batch_id:preview.review_batch_id,
+      limit:3,
+      reviewer_name:reviewer,
+      selection_digest:preview.selection_digest,
+      confirmed:true,
+    });
+    const runId=Number(scheduled.run_id);
+    if(!Number.isInteger(runId)||runId<=0)throw new Error('invalid submission run');
+    threeItemPilotPreview=null;
+    submissionRun={id:runId,state:String(scheduled.state||'scheduled')};
+    submissionStatus.textContent='固定 3 商品诊断提交已启动，正在读取进度。';
+    startSubmissionPolling(runId);
+  }finally{
+    updateSubmissionControls();
   }
 };
 
