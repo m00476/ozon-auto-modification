@@ -81,6 +81,7 @@ class SubmissionSpy:
         self.reservations: list[int] = []
         self.batch_previews: list[tuple[ScanTarget, int, int]] = []
         self.diagnostic_previews: list[tuple[ScanTarget, int]] = []
+        self.pilot_previews: list[tuple[ScanTarget, int]] = []
 
     async def submit_canary(
         self, target: ScanTarget, review_batch_id: int
@@ -156,6 +157,30 @@ class SubmissionSpy:
                 offer_id="offer-4",
                 original_name="Old",
                 proposed_name="New",
+            ),
+        )
+
+    def preview_three_item_pilot(
+        self, target: ScanTarget, review_batch_id: int
+    ) -> SubmissionBatchPreview:
+        self.pilot_previews.append((target, review_batch_id))
+        return SubmissionBatchPreview(
+            account_id=target.account_id,
+            shop_id=target.shop_id,
+            review_batch_id=review_batch_id,
+            limit=3,
+            approved_digest="b" * 64,
+            selection_digest="a" * 64,
+            items=tuple(
+                SubmissionCandidate(
+                    position=position,
+                    task_id=position,
+                    item_id=f"item-{position}",
+                    offer_id=f"offer-{position}",
+                    original_name=f"Old {position}",
+                    proposed_name=f"New {position}",
+                )
+                for position in range(1, 4)
             ),
         )
 
@@ -283,6 +308,19 @@ class BatchSubmissionSpy(SubmissionSpy):
         return self.reservation
 
 
+class ThreeItemPilotSubmissionSpy(SubmissionSpy):
+    def __init__(self, coordinator: AccountOperationCoordinator) -> None:
+        super().__init__()
+        self.coordinator = coordinator
+        self.reservation: GatedBatchReservation | None = None
+
+    def reserve_three_item_pilot(
+        self, *args: object, **kwargs: object
+    ) -> GatedBatchReservation:
+        self.reservation = GatedBatchReservation(self.coordinator)
+        return self.reservation
+
+
 class GatedDiagnosticReservation:
     run_id = 7
 
@@ -354,6 +392,38 @@ def _local_diagnostic_app(tmp_path):  # type: ignore[no-untyped-def]
         AppDependencies(submissions=service),
     )
     return app, coordinator, service
+
+
+def _local_three_item_pilot_app(tmp_path):  # type: ignore[no-untyped-def]
+    coordinator = AccountOperationCoordinator()
+    service = ThreeItemPilotSubmissionSpy(coordinator)
+    app = create_app(
+        AppSettings(
+            data_dir=tmp_path,
+            submission_enabled=True,
+            real_contract_diagnostic=True,
+        ),
+        AppDependencies(submissions=service),
+    )
+    return app, coordinator, service
+
+
+def _three_item_pilot_preview_payload() -> dict[str, object]:
+    return {
+        "account_id": 1,
+        "shop_id": 1,
+        "review_batch_id": 1,
+        "limit": 3,
+        "confirmed": True,
+    }
+
+
+def _three_item_pilot_start_payload() -> dict[str, object]:
+    return {
+        **_three_item_pilot_preview_payload(),
+        "reviewer_name": "马允杰",
+        "selection_digest": "a" * 64,
+    }
 
 
 def _diagnostic_preview_payload() -> dict[str, object]:
@@ -497,6 +567,82 @@ def test_single_diagnostic_routes_are_disabled_by_default(tmp_path) -> None:  # 
     assert preview.json() == start.json() == {
         "error": "formal repair and submission are disabled"
     }
+
+
+def test_three_item_pilot_preview_is_fixed_to_839_and_three(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    app, _, spy = _local_three_item_pilot_app(tmp_path)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/api/submission-runs/three-item-pilot-preview",
+            headers={"X-CSRF-Token": app.state.csrf_token},
+            json=_three_item_pilot_preview_payload(),
+        )
+
+    assert response.status_code == 200
+    assert response.json()["limit"] == 3
+    assert len(response.json()["items"]) == 3
+    assert spy.pilot_previews == [(ScanTarget(1, 1), 1)]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("account_id", 2), ("shop_id", 2), ("review_batch_id", 2), ("limit", 4)],
+)
+def test_three_item_pilot_rejects_scope_expansion(
+    tmp_path, field: str, value: int
+) -> None:  # type: ignore[no-untyped-def]
+    app, _, spy = _local_three_item_pilot_app(tmp_path)
+    payload = _three_item_pilot_preview_payload()
+    payload[field] = value
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/api/submission-runs/three-item-pilot-preview",
+            headers={"X-CSRF-Token": app.state.csrf_token},
+            json=payload,
+        )
+
+    assert response.status_code == 422
+    assert spy.pilot_previews == []
+
+
+def test_three_item_pilot_routes_require_diagnostic_mode(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    spy = SubmissionSpy()
+    app = create_app(
+        AppSettings(data_dir=tmp_path, submission_enabled=True),
+        AppDependencies(submissions=spy),
+    )
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/api/submission-runs/three-item-pilot-preview",
+            headers={"X-CSRF-Token": app.state.csrf_token},
+            json=_three_item_pilot_preview_payload(),
+        )
+
+    assert response.status_code == 409
+    assert spy.pilot_previews == []
+
+
+@pytest.mark.asyncio
+async def test_three_item_pilot_start_holds_reservation_until_finished(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    app, coordinator, service = _local_three_item_pilot_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as web:
+            response = await web.post(
+                "/api/submission-runs/three-item-pilot",
+                headers={"X-CSRF-Token": app.state.csrf_token},
+                json=_three_item_pilot_start_payload(),
+            )
+            assert response.status_code == 202
+            assert response.json() == {"run_id": 7, "state": "scheduled"}
+            assert service.reservation is not None
+            await asyncio.wait_for(service.reservation.entered.wait(), timeout=0.5)
+            with pytest.raises(AccountOperationConflict):
+                coordinator.acquire(1)
+            service.reservation.release_event.set()
+            await app.state.submission_tasks[7]
 
 
 def test_batch_preview_is_fixed_to_839_and_ten_items(tmp_path) -> None:  # type: ignore[no-untyped-def]

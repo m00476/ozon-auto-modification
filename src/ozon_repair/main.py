@@ -87,6 +87,8 @@ from ozon_repair.web.services import (
     SubmissionBatchReservation,
     SubmissionConfirmationReservation,
     SubmissionControlService,
+    SubmissionDiagnosticReservation,
+    SubmissionThreeItemPilotReservation,
 )
 
 
@@ -94,7 +96,12 @@ def _finalize_submission_task(
     tasks: dict[int, asyncio.Task[SubmissionRunDetail]],
     run_id: int,
     done: asyncio.Task[SubmissionRunDetail],
-    reservation: SubmissionConfirmationReservation | SubmissionBatchReservation,
+    reservation: (
+        SubmissionConfirmationReservation
+        | SubmissionBatchReservation
+        | SubmissionDiagnosticReservation
+        | SubmissionThreeItemPilotReservation
+    ),
 ) -> Exception | None:
     if tasks.get(run_id) is done:
         tasks.pop(run_id, None)
@@ -165,6 +172,23 @@ class SubmissionBatchPreviewRequest(BaseModel):
 
 
 class SubmissionBatchStartRequest(SubmissionBatchPreviewRequest):
+    reviewer_name: str = Field(min_length=1, max_length=128)
+    selection_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class SubmissionThreeItemPilotPreviewRequest(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    account_id: Literal[1]
+    shop_id: Literal[1]
+    review_batch_id: Literal[1]
+    limit: Literal[3]
+    confirmed: Literal[True]
+
+
+class SubmissionThreeItemPilotStartRequest(
+    SubmissionThreeItemPilotPreviewRequest
+):
     reviewer_name: str = Field(min_length=1, max_length=128)
     selection_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
 
@@ -492,6 +516,7 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             {
                 "csrf_token": app.state.csrf_token,
                 "submission_enabled": settings.submission_enabled,
+                "real_contract_diagnostic": settings.real_contract_diagnostic,
             },
         )
 
@@ -649,6 +674,30 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             )
         return service
 
+    def schedule_submission_reservation(
+        reservation: (
+            SubmissionBatchReservation
+            | SubmissionDiagnosticReservation
+            | SubmissionThreeItemPilotReservation
+        ),
+    ) -> dict[str, int | str]:
+        run_id = reservation.run_id
+        try:
+            task = asyncio.create_task(reservation.execute())
+        except BaseException:
+            reservation.release()
+            raise
+        tasks: dict[int, asyncio.Task[SubmissionRunDetail]] = app.state.submission_tasks
+        tasks[run_id] = task
+
+        def finalize(done: asyncio.Task[SubmissionRunDetail]) -> None:
+            exc = _finalize_submission_task(tasks, run_id, done, reservation)
+            if exc is not None:
+                logger.error("submission run failed: %s", redactor.redact(str(exc)))
+
+        task.add_done_callback(finalize)
+        return {"run_id": run_id, "state": "scheduled"}
+
     @app.post("/api/submission-runs/single-diagnostic-preview")
     async def preview_single_diagnostic(
         payload: SubmissionDiagnosticPreviewRequest,
@@ -675,22 +724,34 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             expected_item_id=payload.item_id,
             expected_selection_digest=payload.selection_digest,
         )
-        run_id = reservation.run_id
-        try:
-            task = asyncio.create_task(reservation.execute())
-        except BaseException:
-            reservation.release()
-            raise
-        tasks: dict[int, asyncio.Task[SubmissionRunDetail]] = app.state.submission_tasks
-        tasks[run_id] = task
+        return schedule_submission_reservation(reservation)
 
-        def finalize(done: asyncio.Task[SubmissionRunDetail]) -> None:
-            exc = _finalize_submission_task(tasks, run_id, done, reservation)
-            if exc is not None:
-                logger.error("submission run failed: %s", redactor.redact(str(exc)))
+    @app.post("/api/submission-runs/three-item-pilot-preview")
+    async def preview_three_item_pilot(
+        payload: SubmissionThreeItemPilotPreviewRequest,
+        x_csrf_token: str = Header(default=""),
+    ):
+        service = require_real_contract_diagnostic()
+        return asdict(
+            service.preview_three_item_pilot(
+                ScanTarget(payload.account_id, payload.shop_id),
+                payload.review_batch_id,
+            )
+        )
 
-        task.add_done_callback(finalize)
-        return {"run_id": run_id, "state": "scheduled"}
+    @app.post("/api/submission-runs/three-item-pilot", status_code=202)
+    async def start_three_item_pilot(
+        payload: SubmissionThreeItemPilotStartRequest,
+        x_csrf_token: str = Header(default=""),
+    ):
+        service = require_real_contract_diagnostic()
+        reservation = service.reserve_three_item_pilot(
+            ScanTarget(payload.account_id, payload.shop_id),
+            payload.review_batch_id,
+            reviewer_name=payload.reviewer_name,
+            expected_selection_digest=payload.selection_digest,
+        )
+        return schedule_submission_reservation(reservation)
 
     @app.post("/api/submission-runs/batch-preview")
     async def preview_submission_batch(
@@ -724,22 +785,7 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             reviewer_name=payload.reviewer_name,
             expected_selection_digest=payload.selection_digest,
         )
-        run_id = reservation.run_id
-        try:
-            task = asyncio.create_task(reservation.execute())
-        except BaseException:
-            reservation.release()
-            raise
-        tasks: dict[int, asyncio.Task[SubmissionRunDetail]] = app.state.submission_tasks
-        tasks[run_id] = task
-
-        def finalize(done: asyncio.Task[SubmissionRunDetail]) -> None:
-            exc = _finalize_submission_task(tasks, run_id, done, reservation)
-            if exc is not None:
-                logger.error("submission run failed: %s", redactor.redact(str(exc)))
-
-        task.add_done_callback(finalize)
-        return {"run_id": run_id, "state": "scheduled"}
+        return schedule_submission_reservation(reservation)
 
     @app.get("/api/submission-runs/{run_id}")
     async def submission_status(run_id: int = ApiPath(ge=1)):

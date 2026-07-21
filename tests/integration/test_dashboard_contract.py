@@ -43,6 +43,22 @@ def test_dashboard_requires_explicit_account_and_shop_for_scan(tmp_path) -> None
     assert "送审" not in response.text
 
 
+def test_dashboard_exposes_real_contract_diagnostic_runtime_flag(tmp_path) -> None:
+    normal = TestClient(create_app(AppSettings(data_dir=tmp_path / "normal"))).get("/")
+    diagnostic = TestClient(
+        create_app(
+            AppSettings(
+                data_dir=tmp_path / "diagnostic",
+                submission_enabled=True,
+                real_contract_diagnostic=True,
+            )
+        )
+    ).get("/")
+
+    assert 'name="real-contract-diagnostic" content="false"' in normal.text
+    assert 'name="real-contract-diagnostic" content="true"' in diagnostic.text
+
+
 def test_dashboard_exposes_candidate_generation_and_read_only_preview(tmp_path) -> None:
     response = TestClient(create_app(AppSettings(data_dir=tmp_path))).get("/")
 
