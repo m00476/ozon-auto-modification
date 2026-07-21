@@ -1185,6 +1185,258 @@ class SubmissionRepository:
                 connection.rollback()
                 raise
 
+    def reconcile_verified_pilot_success(
+        self,
+        *,
+        run_id: int,
+        expected_task_ids: tuple[int, ...],
+        confirmed_by: str,
+        remote_status_note: str,
+    ) -> SubmissionRun:
+        reviewer = " ".join(confirmed_by.split())
+        status_note = " ".join(remote_status_note.split())
+        if not reviewer or len(reviewer) > 128:
+            raise SubmissionConflict("Pilot reconciliation reviewer is invalid")
+        if not status_note or len(status_note) > 256:
+            raise SubmissionConflict("Pilot reconciliation status note is invalid")
+        if len(expected_task_ids) != 3 or len(set(expected_task_ids)) != 3:
+            raise SubmissionConflict("Pilot reconciliation requires exactly three tasks")
+
+        with closing(self._connection_factory()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                run = connection.execute(
+                    """SELECT state, shop_id, canary_task_id, stop_requested,
+                              confirmed_by, canary_confirmed_at
+                       FROM submission_runs WHERE id=?""",
+                    (run_id,),
+                ).fetchone()
+                if run is None:
+                    raise SubmissionConflict("Pilot reconciliation run is missing")
+                if not (
+                    run[0] == SubmissionState.STOPPED_UNCERTAIN
+                    and run[2] is None
+                    and run[3] == 1
+                    and run[4]
+                    and run[5] is not None
+                ):
+                    raise SubmissionConflict(
+                        "Submission run is not a reconcilable uncertain pilot"
+                    )
+                active = connection.execute(
+                    """SELECT 1 FROM submission_runs
+                       WHERE shop_id=? AND id<>? AND state IN (?, ?, ?, ?)""",
+                    (
+                        run[1],
+                        run_id,
+                        SubmissionState.CANARY_RUNNING,
+                        SubmissionState.AWAITING_CANARY_CONFIRMATION,
+                        SubmissionState.RUNNING,
+                        SubmissionState.STOP_REQUESTED,
+                    ),
+                ).fetchone()
+                if active is not None:
+                    raise SubmissionConflict(
+                        "Another submission run is active for this shop"
+                    )
+
+                rows = connection.execute(
+                    """SELECT sri.task_id, sri.item_id, sri.offer_id,
+                              sri.proposed_name, sri.state, sri.phase,
+                              sri.submission_started_at, sri.update_ack,
+                              sri.draft_ack, sri.evidence_json,
+                              rt.status, rt.attempts, rt.submitted_at
+                       FROM submission_run_items AS sri
+                       JOIN repair_tasks AS rt ON rt.id=sri.task_id
+                       WHERE sri.run_id=? ORDER BY sri.position""",
+                    (run_id,),
+                ).fetchall()
+                if (
+                    len(rows) != 3
+                    or tuple(row[0] for row in rows) != expected_task_ids
+                ):
+                    raise SubmissionConflict("Pilot reconciliation tasks changed")
+
+                now = self._clock().isoformat()
+                encoded_evidence: dict[int, str] = {}
+                protected_fields = (
+                    "offer_id",
+                    "category",
+                    "price",
+                    "original_price",
+                    "length",
+                    "width",
+                    "height",
+                    "weight",
+                )
+                for row in rows:
+                    (
+                        task_id,
+                        item_id,
+                        offer_id,
+                        proposed_name,
+                        item_state,
+                        phase,
+                        submission_started_at,
+                        update_ack,
+                        draft_ack,
+                        evidence_json,
+                        task_status,
+                        attempts,
+                        submitted_at,
+                    ) = row
+                    if not (
+                        item_state == SubmissionItemState.UNCERTAIN
+                        and phase == SubmissionPhase.MANUAL_REVIEW_REQUIRED
+                        and submission_started_at is not None
+                        and update_ack is None
+                        and draft_ack is None
+                        and task_status == TaskStatus.SUBMISSION_FAILED
+                        and attempts == 1
+                        and submitted_at is None
+                    ):
+                        raise SubmissionConflict(
+                            "Pilot reconciliation item is not safely recoverable"
+                        )
+                    evidence = json.loads(evidence_json)
+                    if not isinstance(evidence, dict):
+                        raise SubmissionConflict("Submission evidence is invalid")
+                    diagnostic = evidence.get("diagnostic")
+                    if not isinstance(diagnostic, dict):
+                        raise SubmissionConflict("Diagnostic evidence is missing")
+                    target = diagnostic.get("target")
+                    if not isinstance(target, dict) or (
+                        target.get("item_id") != item_id
+                        or target.get("offer_id") != offer_id
+                    ):
+                        raise SubmissionConflict("Diagnostic target proof is invalid")
+                    if diagnostic.get("click_count") != 1:
+                        raise SubmissionConflict("Diagnostic click proof is invalid")
+                    input_evidence = diagnostic.get("preclick_input")
+                    if not isinstance(input_evidence, dict):
+                        raise SubmissionConflict("Input stability evidence is missing")
+                    samples = input_evidence.get("samples")
+                    required = input_evidence.get("required_consecutive_matches")
+                    if (
+                        input_evidence.get("submit_clicked") is not True
+                        or not isinstance(required, int)
+                        or required < 1
+                        or not isinstance(samples, list)
+                        or not samples
+                        or not isinstance(samples[-1], dict)
+                        or samples[-1].get("equals_candidate") is not True
+                        or samples[-1].get("consecutive_matches") != required
+                    ):
+                        raise SubmissionConflict("Input stability proof is invalid")
+                    verification = diagnostic.get("verification")
+                    if not isinstance(verification, dict):
+                        raise SubmissionConflict("Remote verification evidence is missing")
+                    before = verification.get("before")
+                    after = verification.get("after")
+                    if not isinstance(before, dict) or not isinstance(after, dict):
+                        raise SubmissionConflict("Remote snapshots are invalid")
+                    if (
+                        before.get("item_id") != item_id
+                        or after.get("item_id") != item_id
+                        or before.get("offer_id") != offer_id
+                        or after.get("offer_id") != offer_id
+                        or after.get("title") != proposed_name
+                        or verification.get("changed_fields") != ["title"]
+                    ):
+                        raise SubmissionConflict("Remote title proof is invalid")
+                    if any(
+                        before.get(name) != after.get(name)
+                        for name in protected_fields
+                    ):
+                        raise SubmissionConflict("Protected product fields changed")
+                    contract = diagnostic.get("contract")
+                    events = contract.get("events") if isinstance(contract, dict) else None
+                    if not isinstance(events, list):
+                        raise SubmissionConflict(
+                            "Submission contract evidence is missing"
+                        )
+                    if not contract_acknowledgements(
+                        events, item_id=item_id
+                    ).accepted:
+                        raise SubmissionConflict(
+                            "Required submission acknowledgements are incomplete"
+                        )
+                    evidence["manual_success_reconciliation"] = {
+                        "confirmed_by": reviewer,
+                        "confirmed_at": now,
+                        "remote_status_note": status_note,
+                        "outcome": "verified_success",
+                    }
+                    self._validate_evidence(evidence)
+                    encoded_evidence[task_id] = json.dumps(
+                        evidence,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    )
+
+                for row in rows:
+                    task_id, item_id = row[0], row[1]
+                    item_cursor = connection.execute(
+                        """UPDATE submission_run_items
+                           SET state=?, phase=?, update_ack=1, draft_ack=1,
+                               finished_at=?, error_type=NULL, error_message=NULL,
+                               evidence_json=?
+                           WHERE run_id=? AND task_id=? AND state=? AND phase=?
+                             AND update_ack IS NULL AND draft_ack IS NULL""",
+                        (
+                            SubmissionItemState.SUBMITTED,
+                            SubmissionPhase.SUBMITTED,
+                            now,
+                            encoded_evidence[task_id],
+                            run_id,
+                            task_id,
+                            SubmissionItemState.UNCERTAIN,
+                            SubmissionPhase.MANUAL_REVIEW_REQUIRED,
+                        ),
+                    )
+                    task_cursor = connection.execute(
+                        """UPDATE repair_tasks
+                           SET status=?, submitted_at=?, last_error_type=NULL,
+                               last_error_message=NULL, updated_at=?
+                           WHERE id=? AND item_id=? AND status=? AND attempts=1
+                             AND submitted_at IS NULL""",
+                        (
+                            TaskStatus.SUBMITTED,
+                            now,
+                            now,
+                            task_id,
+                            item_id,
+                            TaskStatus.SUBMISSION_FAILED,
+                        ),
+                    )
+                    if item_cursor.rowcount != 1 or task_cursor.rowcount != 1:
+                        raise SubmissionConflict(
+                            "Pilot reconciliation target changed"
+                        )
+
+                run_cursor = connection.execute(
+                    """UPDATE submission_runs
+                       SET state=?, stop_requested=0, updated_at=?, completed_at=?,
+                           last_error_type=NULL, last_error_message=NULL
+                       WHERE id=? AND state=? AND canary_task_id IS NULL
+                         AND stop_requested=1""",
+                    (
+                        SubmissionState.COMPLETED,
+                        now,
+                        now,
+                        run_id,
+                        SubmissionState.STOPPED_UNCERTAIN,
+                    ),
+                )
+                if run_cursor.rowcount != 1:
+                    raise SubmissionConflict("Pilot reconciliation run changed")
+                connection.commit()
+                return self._load_run(connection, run_id)
+            except Exception:
+                connection.rollback()
+                raise
+
     def record_submitted(self, run_id: int, task_id: int) -> SubmissionRun:
         with closing(self._connection_factory()) as connection:
             try:

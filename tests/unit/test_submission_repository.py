@@ -949,6 +949,202 @@ def _uncertain_verified_canary(tmp_path):  # type: ignore[no-untyped-def]
     return database, repository, run, item
 
 
+def _redirected_contract_events(item_id: str) -> list[dict[str, object]]:
+    def redirect_event(
+        sequence: int,
+        kind: str,
+        path: str,
+        *,
+        status: int | None = None,
+        item_ids: list[str] | None = None,
+        title_paths: list[str] | None = None,
+    ) -> dict[str, object]:
+        return {
+            "sequence": sequence,
+            "kind": kind,
+            "method": "POST",
+            "path": path,
+            "status": status,
+            "safe_headers": {},
+            "payload_kind": "object",
+            "payload_keys": [],
+            "title_paths": title_paths or [],
+            "item_ids": item_ids or [],
+        }
+
+    return [
+        redirect_event(
+            1,
+            "request",
+            "/api/v1/item/update",
+            item_ids=[item_id],
+            title_paths=["name"],
+        ),
+        redirect_event(
+            2,
+            "request",
+            "/api/v1/item/update",
+            item_ids=[item_id],
+            title_paths=["name"],
+        ),
+        redirect_event(3, "response", "/api/v1/item/update", status=307),
+        redirect_event(4, "request", "/api/draft_storage/complete"),
+        redirect_event(
+            5,
+            "response",
+            "/api/v1/item/update",
+            status=200,
+            item_ids=[item_id],
+        ),
+        redirect_event(6, "response", "/api/draft_storage/complete", status=200),
+    ]
+
+
+def _uncertain_verified_pilot(tmp_path):  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path)
+    repository = SubmissionRepository(
+        database.factory,
+        clock=lambda: datetime(2026, 7, 21, 10, 0, tzinfo=UTC),
+    )
+    preview = repository.preview_three_item_pilot(
+        ScanTarget(1, 1), database.batch_id
+    )
+    run = repository.create_three_item_pilot(
+        ScanTarget(1, 1),
+        database.batch_id,
+        reviewer_name="马允杰",
+        expected_selection_digest=preview.selection_digest,
+    )
+    items = []
+    for index in range(3):
+        item = repository.claim_next(run.id)
+        assert item is not None
+        items.append(item)
+        repository.record_submission_started(
+            run.id,
+            item.task_id,
+            {"item_id": item.item_id, "changed_paths": ["title"]},
+        )
+        before = {
+            "item_id": item.item_id,
+            "offer_id": item.offer_id,
+            "title": item.original_name,
+            "category": "文具 > 笔盒 > 铅笔盒",
+            "price": "19,86",
+            "original_price": "39,72",
+            "length": "260",
+            "width": "100",
+            "height": "30",
+            "weight": "165",
+            "moderation": "before_submission",
+        }
+        samples = [
+            {
+                "stage": "stability_check",
+                "equals_candidate": True,
+                "consecutive_matches": count,
+            }
+            for count in range(1, 6)
+        ]
+        repository.record_diagnostic_evidence(
+            run.id,
+            item.task_id,
+            {
+                "target": {
+                    "company_id": "company-1",
+                    "item_id": item.item_id,
+                    "offer_id": item.offer_id,
+                },
+                "click_count": 1,
+                "outcome": "uncertain",
+                "preclick_input": {
+                    "submit_clicked": True,
+                    "required_consecutive_matches": 5,
+                    "samples": samples,
+                },
+                "contract": {"events": _redirected_contract_events(item.item_id)},
+                "verification": {
+                    "before": before,
+                    "after": {**before, "title": item.proposed_name},
+                    "changed_fields": ["title"],
+                },
+            },
+        )
+        repository.record_failure(
+            run.id,
+            item.task_id,
+            uncertain=True,
+            error_type="RealSubmissionOutcomeUnknown",
+            error_message="required submission acknowledgements were not observed",
+            continue_run=index < 2,
+        )
+    return database, repository, run, tuple(items)
+
+
+def test_reconcile_verified_pilot_success_is_atomic(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database, repository, run, items = _uncertain_verified_pilot(tmp_path)
+
+    reconciled = repository.reconcile_verified_pilot_success(
+        run_id=run.id,
+        expected_task_ids=tuple(item.task_id for item in items),
+        confirmed_by="马允杰",
+        remote_status_note="redirect update and complete acknowledgements verified",
+    )
+
+    assert reconciled.state is SubmissionState.COMPLETED
+    assert reconciled.stop_requested is False
+    assert reconciled.last_error_type is None
+    detail = repository.get(run.id)
+    assert all(item.state is SubmissionItemState.SUBMITTED for item in detail.items)
+    assert all(item.phase is SubmissionPhase.SUBMITTED for item in detail.items)
+    assert all(
+        item.update_ack is True and item.draft_ack is True for item in detail.items
+    )
+    with closing(database.factory()) as connection:  # type: ignore[operator]
+        tasks = connection.execute(
+            "SELECT status,attempts,submitted_at FROM repair_tasks ORDER BY id"
+        ).fetchall()
+    assert all(row[0] == TaskStatus.SUBMITTED for row in tasks)
+    assert all(row[1] == 1 for row in tasks)
+    assert all(row[2] is not None for row in tasks)
+
+
+def test_reconcile_verified_pilot_rolls_back_if_one_item_is_invalid(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database, repository, run, items = _uncertain_verified_pilot(tmp_path)
+    with closing(database.factory()) as connection, connection:  # type: ignore[operator]
+        raw = connection.execute(
+            "SELECT evidence_json FROM submission_run_items WHERE run_id=? AND task_id=?",
+            (run.id, items[1].task_id),
+        ).fetchone()[0]
+        evidence = json.loads(raw)
+        evidence["diagnostic"]["verification"]["after"]["category"] = "different"
+        connection.execute(
+            "UPDATE submission_run_items SET evidence_json=? WHERE run_id=? AND task_id=?",
+            (json.dumps(evidence, ensure_ascii=False), run.id, items[1].task_id),
+        )
+
+    with pytest.raises(SubmissionConflict, match="Protected product fields changed"):
+        repository.reconcile_verified_pilot_success(
+            run_id=run.id,
+            expected_task_ids=tuple(item.task_id for item in items),
+            confirmed_by="马允杰",
+            remote_status_note="redirect update and complete acknowledgements verified",
+        )
+
+    detail = repository.get(run.id)
+    assert detail.run.state is SubmissionState.STOPPED_UNCERTAIN
+    assert all(item.state is SubmissionItemState.UNCERTAIN for item in detail.items)
+    with closing(database.factory()) as connection:  # type: ignore[operator]
+        tasks = connection.execute(
+            "SELECT status,attempts,submitted_at FROM repair_tasks ORDER BY id"
+        ).fetchall()
+    assert all(row[0] == TaskStatus.SUBMISSION_FAILED for row in tasks)
+    assert all(row[1] == 1 for row in tasks)
+    assert all(row[2] is None for row in tasks)
+
+
 def _mutate_reconciliation_case(database, run_id: int, task_id: int, case: str) -> None:  # type: ignore[no-untyped-def]
     with closing(database.factory()) as connection, connection:  # type: ignore[operator]
         if case == "second_item_started":
