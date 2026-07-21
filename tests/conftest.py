@@ -473,6 +473,7 @@ class FakeEditPage:
         self.maxlength: str | None = "120"
         self.missing_name = False
         self.missing_submit = False
+        self.goto_error: Exception | None = None
         self.update_response: object = [{"item_id": "item-1"}]
         self.complete_response: object = {}
         self.expectations: list[FakeResponseExpectation] = []
@@ -508,6 +509,8 @@ class FakeEditPage:
 
     async def goto(self, path: str, *, wait_until: str) -> None:
         assert wait_until == "domcontentloaded"
+        if self.goto_error is not None:
+            raise self.goto_error
         self.visited_paths.append(path)
 
     def get_by_label(self, label: str, *, exact: bool = False) -> FakeNameInput:

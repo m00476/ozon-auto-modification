@@ -13,6 +13,7 @@ from ozon_repair.repair.browser_requests import (
     ResponseContractMismatch,
     UnexpectedWriteRequest,
 )
+from ozon_repair.submissions.errors import SubmissionRejected
 
 
 @dataclass
@@ -772,6 +773,27 @@ async def test_replay_final_stops_before_complete_when_item_ack_is_wrong() -> No
         "https://seller.ozon.ru/api/v1/item/update"
     ]
     assert page.request.responses[0].dispose_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_explicit_update_rejection_is_not_contract_drift() -> None:
+    page = FakePage()
+    page.request.fetch_responses["/api/v1/item/update"] = (False, 422, "{}")
+
+    with pytest.raises(SubmissionRejected, match="status 422"):
+        await BrowserRequestTransport(page).replay_final(
+            request(
+                "/api/v1/item/update",
+                {"item_id": "5481494754", "name": "Пеналы"},
+            ),
+            request("/api/draft_storage/complete", {"guid": "draft-1"}),
+            item_id="5481494754",
+            company_id="3510821",
+        )
+
+    assert [call["url"] for call in page.request.fetch_calls] == [
+        "https://seller.ozon.ru/api/v1/item/update"
+    ]
 
 
 @pytest.mark.asyncio

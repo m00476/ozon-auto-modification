@@ -13,6 +13,10 @@ from ozon_repair.repair.worker import (
     RepairWorker,
     SubmissionResult,
 )
+from ozon_repair.submissions.errors import (
+    SafePreflightTemporaryError,
+    SubmissionContractChanged,
+)
 
 CANDIDATE = "Новый заголовок"
 
@@ -199,7 +203,9 @@ async def test_worker_submits_without_fabricating_draft_checkpoint(worker_deps) 
 async def test_worker_rejects_template_with_wrong_original_before_replay(worker_deps) -> None:  # type: ignore[no-untyped-def]
     worker_deps.page.update_request_payload["name"] = "Different original"
 
-    with pytest.raises(PageChanged, match="captured submission template is invalid"):
+    with pytest.raises(
+        SubmissionContractChanged, match="captured submission template is invalid"
+    ):
         await RepairWorker(**worker_deps).submit_validated_fixture()
 
     assert worker_deps.page.replayed_paths == []
@@ -219,10 +225,10 @@ async def test_worker_rejects_invalid_local_update_ack_before_replay(worker_deps
 
 
 @pytest.mark.asyncio
-async def test_worker_classifies_missing_capture_response_as_safe_page_change(worker_deps) -> None:  # type: ignore[no-untyped-def]
+async def test_worker_classifies_missing_capture_response_as_retry_safe(worker_deps) -> None:  # type: ignore[no-untyped-def]
     worker_deps.page.emit_update_on_submit = False
 
-    with pytest.raises(PageChanged, match="submission template capture failed"):
+    with pytest.raises(SafePreflightTemporaryError, match="preflight"):
         await RepairWorker(**worker_deps).submit_validated_fixture()
 
     assert worker_deps.page.submit_clicks == 1
@@ -238,7 +244,7 @@ async def test_worker_never_replays_or_checkpoints_after_tail_write(worker_deps)
     )
     checkpoints: list[str] = []
 
-    with pytest.raises(PageChanged, match="template is invalid"):
+    with pytest.raises(SubmissionContractChanged, match="template is invalid"):
         await RepairWorker(
             **worker_deps,
             on_draft_saved=lambda evidence: checkpoints.append("draft"),
@@ -249,3 +255,24 @@ async def test_worker_never_replays_or_checkpoints_after_tail_write(worker_deps)
     assert worker_deps.page.replayed_paths == []
     assert worker_deps.page.replayed_payloads == []
     assert worker_deps.page.current_name == "Original"
+
+
+@pytest.mark.asyncio
+async def test_template_contract_mismatch_raises_fatal_error(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.update_request_payload["duplicate"] = {"name": "Original"}
+
+    with pytest.raises(SubmissionContractChanged):
+        await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert worker_deps.page.replayed_paths == []
+
+
+@pytest.mark.asyncio
+async def test_navigation_timeout_before_replay_is_retry_safe(worker_deps) -> None:  # type: ignore[no-untyped-def]
+    worker_deps.page.goto_error = TimeoutError("temporary navigation failure")
+
+    with pytest.raises(SafePreflightTemporaryError, match="preflight"):
+        await RepairWorker(**worker_deps).submit_validated_fixture()
+
+    assert worker_deps.page.submit_clicks == 0
+    assert worker_deps.page.replayed_paths == []

@@ -38,6 +38,7 @@ from ozon_repair.repositories.errors import ProductErrorRepository
 from ozon_repair.repositories.submissions import SubmissionConflict, SubmissionRepository
 from ozon_repair.repositories.tasks import TaskRepository
 from ozon_repair.reviews.service import ApprovedReview, PreparedReview
+from ozon_repair.submissions.errors import SubmissionPageCleanupError
 from ozon_repair.submissions.models import SubmissionRunDetail, SubmissionState
 from ozon_repair.submissions.service import (
     SubmissionHooks,
@@ -62,10 +63,6 @@ class ScanTargetRejected(RuntimeError):
 
 class LoginRequiredForScan(RuntimeError):
     """The employee must complete login in the managed Chrome window."""
-
-
-class SubmissionPageCleanupError(RuntimeError):
-    """A dedicated submission page could not be retired safely."""
 
 
 def _add_secondary_error(primary: BaseException, secondary: BaseException) -> None:

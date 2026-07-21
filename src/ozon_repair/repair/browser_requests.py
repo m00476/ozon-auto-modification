@@ -8,6 +8,8 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
+from ozon_repair.submissions.errors import SubmissionRejected
+
 
 class UnexpectedWriteRequest(RuntimeError):
     """A browser request falls outside the verified seller write boundary."""
@@ -313,7 +315,7 @@ class BrowserRequestTransport:
         self._validate_request(request, self.DRAFT_PATH, company_id)
         response = await self._fetch(request)
         if not response.ok:
-            raise ResponseContractMismatch(
+            raise SubmissionRejected(
                 f"draft update was rejected with status {response.status}"
             )
         return response
@@ -334,9 +336,11 @@ class BrowserRequestTransport:
             raise SubmissionOutcomeUnknown(
                 "item update response was not observed"
             ) from error
-        if not update_response.ok or not self._contains_item_id(
-            update_response.body, item_id
-        ):
+        if not update_response.ok:
+            raise SubmissionRejected(
+                f"item update was rejected with status {update_response.status}"
+            )
+        if not self._contains_item_id(update_response.body, item_id):
             raise ResponseContractMismatch("item id acknowledgement is invalid")
         try:
             complete_response = await self._fetch(complete_request)
@@ -344,7 +348,11 @@ class BrowserRequestTransport:
             raise SubmissionOutcomeUnknown(
                 "draft completion response was not observed"
             ) from error
-        if not complete_response.ok or complete_response.body != {}:
+        if not complete_response.ok:
+            raise SubmissionRejected(
+                f"draft completion was rejected with status {complete_response.status}"
+            )
+        if complete_response.body != {}:
             raise ResponseContractMismatch("complete acknowledgement is invalid")
         return ReplayResult(update_ack=True, complete_ack=True)
 

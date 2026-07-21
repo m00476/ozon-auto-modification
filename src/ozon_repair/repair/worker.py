@@ -14,6 +14,10 @@ from ozon_repair.repair.request_contracts import (
     ContractMismatch,
     patch_title_request,
 )
+from ozon_repair.submissions.errors import (
+    SafePreflightTemporaryError,
+    SubmissionContractChanged,
+)
 
 
 class ConcurrentEdit(RuntimeError):
@@ -95,7 +99,12 @@ class RepairWorker:
         edit_url = (
             f"{self._seller_base_url}/app/products/{item_id}/edit/general-info"
         )
-        await self._page.goto(edit_url, wait_until="domcontentloaded")
+        try:
+            await self._page.goto(edit_url, wait_until="domcontentloaded")
+        except TimeoutError as error:
+            raise SafePreflightTemporaryError(
+                "submission preflight temporarily failed"
+            ) from error
         name_input = await self._name_input()
         await self._wait_for_expected_name(name_input, expected_old_name)
         await self._validate_static_candidate(name_input, new_name)
@@ -165,8 +174,12 @@ class RepairWorker:
         except PageChanged:
             raise
         except (ContractMismatch, UnexpectedWriteRequest) as error:
-            raise PageChanged(
+            raise SubmissionContractChanged(
                 "captured submission template is invalid"
+            ) from error
+        except TimeoutError as error:
+            raise SafePreflightTemporaryError(
+                "submission preflight temporarily failed"
             ) from error
         except Exception as error:
             raise PageChanged(
