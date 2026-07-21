@@ -145,17 +145,27 @@ function renderErrorContractDiscovery(detail){
     +'（'+String(run.state??'未知')+'）';
   const metrics=document.createElement('dl');
   metrics.className='contract-metrics';
-  [
+  const blockedRequest=(typeof run.blocked_request_method==='string'
+    &&typeof run.blocked_request_path==='string')
+    ?run.blocked_request_method+' '+run.blocked_request_path
+    :null;
+  const metricRows=[
     ['请求方法',run.contract_method],
     ['请求路径',run.contract_path],
     ['错误字段路径',run.response_field_path],
+  ];
+  if(blockedRequest!==null){
+    metricRows.push(['被阻断请求',blockedRequest]);
+  }
+  metricRows.push(
     ['观察响应',run.observed_response_count],
     ['候选证据',run.candidate_count],
     ['有效样本',String(run.valid_sample_count??0)+'/30'],
     ['完全匹配',run.matched_count],
     ['不匹配',run.mismatch_count],
     ['页面缺失',run.missing_count],
-  ].forEach(([label,value])=>{
+  );
+  metricRows.forEach(([label,value])=>{
     const item=document.createElement('div');
     const term=document.createElement('dt');
     const description=document.createElement('dd');

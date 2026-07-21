@@ -29,6 +29,8 @@ def _detail() -> dict[str, object]:
             "contract_method": "POST",
             "contract_path": "/api/products/list",
             "response_field_path": "$.errors[0].message",
+            "blocked_request_method": "POST",
+            "blocked_request_path": "/api/example",
             "error_message": MALICIOUS,
         },
         "samples": [
@@ -207,6 +209,13 @@ def test_discovery_posts_fixed_target_and_renders_only_safe_text_fields() -> Non
             "$.errors[0].message"
         )
         expect(page.locator("#error-contract-summary")).to_contain_text("29")
+        expect(page.locator("#error-contract-summary")).to_contain_text(
+            "被阻断请求"
+        )
+        expect(page.locator("#error-contract-summary")).to_contain_text(
+            "POST /api/example"
+        )
+        assert page.locator("#error-contract-summary a").count() == 0
         expect(page.locator("#error-contract-samples")).to_contain_text(MALICIOUS)
         expect(page.locator("#error-contract-samples")).to_contain_text(LONG_TEXT)
         expect(page.locator("#error-contract-samples")).to_contain_text(
@@ -220,6 +229,20 @@ def test_discovery_posts_fixed_target_and_renders_only_safe_text_fields() -> Non
         visible = page.locator('[data-error-contract-discovery="region"]').inner_text()
         assert "not-presented" not in visible
         assert "error_message" not in visible
+
+        malicious_detail = _detail()
+        malicious_detail["run"]["blocked_request_path"] = MALICIOUS  # type: ignore[index]
+        page.evaluate("detail => renderErrorContractDiscovery(detail)", malicious_detail)
+        expect(page.locator("#error-contract-summary")).to_contain_text(MALICIOUS)
+        assert page.evaluate("Boolean(window.contractInjected)") is False
+
+        no_diagnostic = _detail()
+        no_diagnostic["run"]["blocked_request_method"] = None  # type: ignore[index]
+        no_diagnostic["run"]["blocked_request_path"] = None  # type: ignore[index]
+        page.evaluate("detail => renderErrorContractDiscovery(detail)", no_diagnostic)
+        expect(page.locator("#error-contract-summary")).not_to_contain_text(
+            "被阻断请求"
+        )
         browser.close()
 
     assert len(confirmations) == 1
