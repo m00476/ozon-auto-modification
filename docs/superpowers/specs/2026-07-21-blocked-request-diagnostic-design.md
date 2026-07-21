@@ -1,7 +1,7 @@
 # Blocked Seller Request Diagnostic Design
 
 **Date:** 2026-07-21
-**Status:** Proposed
+**Status:** Approved
 **Scope:** Offline diagnostic metadata for read-only error-contract discovery
 
 ## Context
