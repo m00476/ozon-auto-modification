@@ -19,6 +19,8 @@ from ozon_repair.orchestration.account_operations import (
 from ozon_repair.repair.worker import SubmissionResult
 from ozon_repair.repositories.submissions import SubmissionConflict
 from ozon_repair.submissions.models import (
+    SubmissionCandidate,
+    SubmissionDiagnosticPreview,
     SubmissionItem,
     SubmissionItemState,
     SubmissionRun,
@@ -570,6 +572,205 @@ class CompletedBoundedCore:
     async def run_batch(self, run_id: int) -> SubmissionRunDetail:
         self.run_ids.append(run_id)
         return _detail(SubmissionState.COMPLETED, account_id=1, shop_id=1)
+
+
+class DiagnosticReservationRepository:
+    def __init__(self, *, create_error: Exception | None = None) -> None:
+        self.create_error = create_error
+        self.preview_calls: list[tuple[ScanTarget, int]] = []
+        self.create_calls: list[tuple[ScanTarget, int, int, str, str]] = []
+        self.stop_calls: list[int] = []
+        self.detail = _detail(
+            SubmissionState.CANARY_RUNNING,
+            account_id=1,
+            shop_id=1,
+        )
+
+    def preview_single_diagnostic(
+        self, target: ScanTarget, review_batch_id: int
+    ) -> SubmissionDiagnosticPreview:
+        self.preview_calls.append((target, review_batch_id))
+        return SubmissionDiagnosticPreview(
+            account_id=1,
+            shop_id=1,
+            review_batch_id=1,
+            approved_digest="b" * 64,
+            selection_digest="a" * 64,
+            candidate=SubmissionCandidate(1, 4, "5481489522", "offer-4", "Old", "New"),
+        )
+
+    def create_single_diagnostic(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        expected_task_id: int,
+        expected_item_id: str,
+        expected_selection_digest: str,
+    ) -> SubmissionRun:
+        self.create_calls.append(
+            (
+                target,
+                review_batch_id,
+                expected_task_id,
+                expected_item_id,
+                expected_selection_digest,
+            )
+        )
+        if self.create_error is not None:
+            raise self.create_error
+        return self.detail.run
+
+    def get(self, run_id: int) -> SubmissionRunDetail:
+        assert run_id == 7
+        return self.detail
+
+    def request_stop(self, run_id: int) -> None:
+        assert run_id == 7
+        self.stop_calls.append(run_id)
+
+
+class CompletedDiagnosticCore:
+    def __init__(self, *, error: Exception | None = None) -> None:
+        self.error = error
+        self.run_ids: list[int] = []
+
+    async def run_single_diagnostic(self, run_id: int) -> SubmissionRunDetail:
+        self.run_ids.append(run_id)
+        if self.error is not None:
+            raise self.error
+        return _detail(SubmissionState.STOPPED, account_id=1, shop_id=1)
+
+
+def test_single_diagnostic_preview_requires_diagnostic_mode() -> None:
+    repository = DiagnosticReservationRepository()
+    service = LocalSubmissionService(
+        repository=repository,  # type: ignore[arg-type]
+        accounts=object(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(FormalModeDisabled, match="diagnostic mode"):
+        service.preview_single_diagnostic(ScanTarget(1, 1), 1)
+
+    assert repository.preview_calls == []
+
+
+@pytest.mark.asyncio
+async def test_single_diagnostic_reservation_runs_once_and_releases_account() -> None:
+    repository = DiagnosticReservationRepository()
+    coordinator = AccountOperationCoordinator()
+    service = LocalSubmissionService(
+        repository=repository,  # type: ignore[arg-type]
+        accounts=object(),  # type: ignore[arg-type]
+        coordinator=coordinator,
+        real_contract_diagnostic=True,
+    )
+    core = CompletedDiagnosticCore()
+
+    async def service_for(target: ScanTarget) -> CompletedDiagnosticCore:
+        assert target == ScanTarget(1, 1)
+        return core
+
+    service._service_for = service_for  # type: ignore[method-assign]
+    preview = service.preview_single_diagnostic(ScanTarget(1, 1), 1)
+    reservation = service.reserve_single_diagnostic(
+        ScanTarget(1, 1),
+        1,
+        expected_task_id=preview.candidate.task_id,
+        expected_item_id=preview.candidate.item_id,
+        expected_selection_digest=preview.selection_digest,
+    )
+    with pytest.raises(AccountOperationConflict):
+        coordinator.acquire(1)
+
+    result = await reservation.execute()
+
+    assert result.run.state is SubmissionState.STOPPED
+    assert core.run_ids == [7]
+    assert repository.stop_calls == []
+    replacement = coordinator.acquire(1)
+    replacement.release()
+
+
+@pytest.mark.asyncio
+async def test_single_diagnostic_reservation_failure_stops_and_releases() -> None:
+    repository = DiagnosticReservationRepository()
+    coordinator = AccountOperationCoordinator()
+    service = LocalSubmissionService(
+        repository=repository,  # type: ignore[arg-type]
+        accounts=object(),  # type: ignore[arg-type]
+        coordinator=coordinator,
+        real_contract_diagnostic=True,
+    )
+    core = CompletedDiagnosticCore(error=RuntimeError("boom"))
+
+    async def service_for(target: ScanTarget) -> CompletedDiagnosticCore:
+        return core
+
+    service._service_for = service_for  # type: ignore[method-assign]
+    reservation = service.reserve_single_diagnostic(
+        ScanTarget(1, 1),
+        1,
+        expected_task_id=4,
+        expected_item_id="5481489522",
+        expected_selection_digest="a" * 64,
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await reservation.execute()
+
+    assert repository.stop_calls == [7]
+    replacement = coordinator.acquire(1)
+    replacement.release()
+
+
+def test_single_diagnostic_creation_failure_releases_account() -> None:
+    repository = DiagnosticReservationRepository(
+        create_error=SubmissionConflict("selection changed")
+    )
+    coordinator = AccountOperationCoordinator()
+    service = LocalSubmissionService(
+        repository=repository,  # type: ignore[arg-type]
+        accounts=object(),  # type: ignore[arg-type]
+        coordinator=coordinator,
+        real_contract_diagnostic=True,
+    )
+
+    with pytest.raises(SubmissionConflict, match="selection changed"):
+        service.reserve_single_diagnostic(
+            ScanTarget(1, 1),
+            1,
+            expected_task_id=4,
+            expected_item_id="5481489522",
+            expected_selection_digest="a" * 64,
+        )
+
+    replacement = coordinator.acquire(1)
+    replacement.release()
+
+
+def test_unused_single_diagnostic_reservation_stops_run() -> None:
+    repository = DiagnosticReservationRepository()
+    coordinator = AccountOperationCoordinator()
+    service = LocalSubmissionService(
+        repository=repository,  # type: ignore[arg-type]
+        accounts=object(),  # type: ignore[arg-type]
+        coordinator=coordinator,
+        real_contract_diagnostic=True,
+    )
+    reservation = service.reserve_single_diagnostic(
+        ScanTarget(1, 1),
+        1,
+        expected_task_id=4,
+        expected_item_id="5481489522",
+        expected_selection_digest="a" * 64,
+    )
+
+    reservation.release()
+
+    assert repository.stop_calls == [7]
+    replacement = coordinator.acquire(1)
+    replacement.release()
 
 
 @pytest.mark.asyncio

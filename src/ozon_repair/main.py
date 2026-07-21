@@ -169,6 +169,21 @@ class SubmissionBatchStartRequest(SubmissionBatchPreviewRequest):
     selection_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class SubmissionDiagnosticPreviewRequest(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    account_id: Literal[1]
+    shop_id: Literal[1]
+    review_batch_id: Literal[1]
+    confirmed: Literal[True]
+
+
+class SubmissionDiagnosticStartRequest(SubmissionDiagnosticPreviewRequest):
+    task_id: PositiveInt
+    item_id: str = Field(pattern=r"^[0-9]+$")
+    selection_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class SellerApiShadowRequest(BaseModel):
     account_id: int = Field(ge=1)
     shop_id: int = Field(ge=1)
@@ -624,6 +639,58 @@ def create_app(settings: AppSettings, dependencies: AppDependencies | None = Non
             ScanTarget(payload.account_id, payload.shop_id), payload.review_batch_id
         )
         return asdict(result)
+
+    def require_real_contract_diagnostic() -> SubmissionControlService:
+        service = require_submission()
+        if not settings.real_contract_diagnostic:
+            raise HTTPException(
+                409,
+                "single-item submission requires real contract diagnostic mode",
+            )
+        return service
+
+    @app.post("/api/submission-runs/single-diagnostic-preview")
+    async def preview_single_diagnostic(
+        payload: SubmissionDiagnosticPreviewRequest,
+        x_csrf_token: str = Header(default=""),
+    ):
+        service = require_real_contract_diagnostic()
+        return asdict(
+            service.preview_single_diagnostic(
+                ScanTarget(payload.account_id, payload.shop_id),
+                payload.review_batch_id,
+            )
+        )
+
+    @app.post("/api/submission-runs/single-diagnostic", status_code=202)
+    async def start_single_diagnostic(
+        payload: SubmissionDiagnosticStartRequest,
+        x_csrf_token: str = Header(default=""),
+    ):
+        service = require_real_contract_diagnostic()
+        reservation = service.reserve_single_diagnostic(
+            ScanTarget(payload.account_id, payload.shop_id),
+            payload.review_batch_id,
+            expected_task_id=payload.task_id,
+            expected_item_id=payload.item_id,
+            expected_selection_digest=payload.selection_digest,
+        )
+        run_id = reservation.run_id
+        try:
+            task = asyncio.create_task(reservation.execute())
+        except BaseException:
+            reservation.release()
+            raise
+        tasks: dict[int, asyncio.Task[SubmissionRunDetail]] = app.state.submission_tasks
+        tasks[run_id] = task
+
+        def finalize(done: asyncio.Task[SubmissionRunDetail]) -> None:
+            exc = _finalize_submission_task(tasks, run_id, done, reservation)
+            if exc is not None:
+                logger.error("submission run failed: %s", redactor.redact(str(exc)))
+
+        task.add_done_callback(finalize)
+        return {"run_id": run_id, "state": "scheduled"}
 
     @app.post("/api/submission-runs/batch-preview")
     async def preview_submission_batch(

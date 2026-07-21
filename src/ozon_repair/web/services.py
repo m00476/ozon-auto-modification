@@ -41,6 +41,7 @@ from ozon_repair.reviews.service import ApprovedReview, PreparedReview
 from ozon_repair.submissions.errors import SubmissionPageCleanupError
 from ozon_repair.submissions.models import (
     SubmissionBatchPreview,
+    SubmissionDiagnosticPreview,
     SubmissionRunDetail,
     SubmissionState,
 )
@@ -271,6 +272,20 @@ class SubmissionControlService(Protocol):
         expected_selection_digest: str,
     ) -> "SubmissionBatchReservation": ...
 
+    def preview_single_diagnostic(
+        self, target: ScanTarget, review_batch_id: int
+    ) -> SubmissionDiagnosticPreview: ...
+
+    def reserve_single_diagnostic(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        expected_task_id: int,
+        expected_item_id: str,
+        expected_selection_digest: str,
+    ) -> "SubmissionDiagnosticReservation": ...
+
     def request_stop(self, run_id: int) -> SubmissionRunDetail: ...
     def get(self, run_id: int) -> SubmissionRunDetail: ...
 
@@ -282,6 +297,14 @@ class SubmissionConfirmationReservation(Protocol):
 
 
 class SubmissionBatchReservation(Protocol):
+    run_id: int
+
+    async def execute(self) -> SubmissionRunDetail: ...
+
+    def release(self) -> None: ...
+
+
+class SubmissionDiagnosticReservation(Protocol):
     run_id: int
 
     async def execute(self) -> SubmissionRunDetail: ...
@@ -422,6 +445,44 @@ class LocalSubmissionService:
         self, target: ScanTarget, review_batch_id: int, *, limit: int
     ) -> SubmissionBatchPreview:
         return self.repository.preview_batch(target, review_batch_id, limit=limit)
+
+    def preview_single_diagnostic(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+    ) -> SubmissionDiagnosticPreview:
+        if not self.real_contract_diagnostic:
+            raise FormalModeDisabled(
+                "single-item submission requires real contract diagnostic mode"
+            )
+        return self.repository.preview_single_diagnostic(target, review_batch_id)
+
+    def reserve_single_diagnostic(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        expected_task_id: int,
+        expected_item_id: str,
+        expected_selection_digest: str,
+    ) -> "_LocalDiagnosticReservation":
+        if not self.real_contract_diagnostic:
+            raise FormalModeDisabled(
+                "single-item submission requires real contract diagnostic mode"
+            )
+        lease = self.coordinator.acquire(target.account_id)
+        try:
+            run = self.repository.create_single_diagnostic(
+                target,
+                review_batch_id,
+                expected_task_id=expected_task_id,
+                expected_item_id=expected_item_id,
+                expected_selection_digest=expected_selection_digest,
+            )
+        except BaseException:
+            lease.release()
+            raise
+        return _LocalDiagnosticReservation(self, run.id, target.account_id, lease)
 
     def reserve_batch(
         self,
@@ -570,6 +631,43 @@ class _LocalBatchReservation:
                 target = ScanTarget(detail.run.account_id, detail.run.shop_id)
                 core = await self.service._service_for(target)
                 return await core.run_batch(self.run_id)
+        except BaseException as error:
+            try:
+                self.service.repository.request_stop(self.run_id)
+            except BaseException as stop_error:
+                _add_secondary_error(error, stop_error)
+            raise
+        finally:
+            self.lease.release()
+
+    def release(self) -> None:
+        try:
+            if not self._started:
+                self.service.repository.request_stop(self.run_id)
+        finally:
+            self.lease.release()
+
+
+@dataclass
+class _LocalDiagnosticReservation:
+    service: LocalSubmissionService
+    run_id: int
+    account_id: int
+    lease: AccountOperationLease
+    _started: bool = field(default=False, init=False, repr=False)
+
+    async def execute(self) -> SubmissionRunDetail:
+        if self._started:
+            raise SubmissionConflict("diagnostic reservation is already used")
+        self._started = True
+        try:
+            async with self.service._account_lock(self.account_id):
+                detail = self.service.repository.get(self.run_id)
+                if detail.run.account_id != self.account_id:
+                    raise SubmissionConflict("diagnostic submission account changed")
+                target = ScanTarget(detail.run.account_id, detail.run.shop_id)
+                core = await self.service._service_for(target)
+                return await core.run_single_diagnostic(self.run_id)
         except BaseException as error:
             try:
                 self.service.repository.request_stop(self.run_id)

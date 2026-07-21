@@ -21,6 +21,7 @@ from ozon_repair.orchestration.account_operations import (
 from ozon_repair.submissions.models import (
     SubmissionBatchPreview,
     SubmissionCandidate,
+    SubmissionDiagnosticPreview,
     SubmissionItem,
     SubmissionItemState,
     SubmissionRun,
@@ -79,6 +80,7 @@ class SubmissionSpy:
         self.gets: list[int] = []
         self.reservations: list[int] = []
         self.batch_previews: list[tuple[ScanTarget, int, int]] = []
+        self.diagnostic_previews: list[tuple[ScanTarget, int]] = []
 
     async def submit_canary(
         self, target: ScanTarget, review_batch_id: int
@@ -134,6 +136,26 @@ class SubmissionSpy:
                     proposed_name=f"New {position}",
                 )
                 for position in range(1, 11)
+            ),
+        )
+
+    def preview_single_diagnostic(
+        self, target: ScanTarget, review_batch_id: int
+    ) -> SubmissionDiagnosticPreview:
+        self.diagnostic_previews.append((target, review_batch_id))
+        return SubmissionDiagnosticPreview(
+            account_id=target.account_id,
+            shop_id=target.shop_id,
+            review_batch_id=review_batch_id,
+            approved_digest="b" * 64,
+            selection_digest="a" * 64,
+            candidate=SubmissionCandidate(
+                position=1,
+                task_id=4,
+                item_id="5481489522",
+                offer_id="offer-4",
+                original_name="Old",
+                proposed_name="New",
             ),
         )
 
@@ -261,6 +283,55 @@ class BatchSubmissionSpy(SubmissionSpy):
         return self.reservation
 
 
+class GatedDiagnosticReservation:
+    run_id = 7
+
+    def __init__(self, coordinator: AccountOperationCoordinator) -> None:
+        self.lease = coordinator.acquire(1)
+        self.entered = asyncio.Event()
+        self.release_event = asyncio.Event()
+
+    async def execute(self) -> SubmissionRunDetail:
+        self.entered.set()
+        try:
+            await self.release_event.wait()
+            return _detail(SubmissionState.STOPPED)
+        finally:
+            self.lease.release()
+
+    def release(self) -> None:
+        self.lease.release()
+
+
+class DiagnosticSubmissionSpy(SubmissionSpy):
+    def __init__(self, coordinator: AccountOperationCoordinator) -> None:
+        super().__init__()
+        self.coordinator = coordinator
+        self.reservation: GatedDiagnosticReservation | None = None
+        self.starts: list[tuple[ScanTarget, int, int, str, str]] = []
+
+    def reserve_single_diagnostic(
+        self,
+        target: ScanTarget,
+        review_batch_id: int,
+        *,
+        expected_task_id: int,
+        expected_item_id: str,
+        expected_selection_digest: str,
+    ) -> GatedDiagnosticReservation:
+        self.starts.append(
+            (
+                target,
+                review_batch_id,
+                expected_task_id,
+                expected_item_id,
+                expected_selection_digest,
+            )
+        )
+        self.reservation = GatedDiagnosticReservation(self.coordinator)
+        return self.reservation
+
+
 def _local_batch_app(tmp_path):  # type: ignore[no-untyped-def]
     coordinator = AccountOperationCoordinator()
     service = BatchSubmissionSpy(coordinator)
@@ -269,6 +340,163 @@ def _local_batch_app(tmp_path):  # type: ignore[no-untyped-def]
         AppDependencies(submissions=service),
     )
     return app, coordinator, service
+
+
+def _local_diagnostic_app(tmp_path):  # type: ignore[no-untyped-def]
+    coordinator = AccountOperationCoordinator()
+    service = DiagnosticSubmissionSpy(coordinator)
+    app = create_app(
+        AppSettings(
+            data_dir=tmp_path,
+            submission_enabled=True,
+            real_contract_diagnostic=True,
+        ),
+        AppDependencies(submissions=service),
+    )
+    return app, coordinator, service
+
+
+def _diagnostic_preview_payload() -> dict[str, object]:
+    return {
+        "account_id": 1,
+        "shop_id": 1,
+        "review_batch_id": 1,
+        "confirmed": True,
+    }
+
+
+def _diagnostic_start_payload() -> dict[str, object]:
+    return {
+        **_diagnostic_preview_payload(),
+        "task_id": 4,
+        "item_id": "5481489522",
+        "selection_digest": "a" * 64,
+    }
+
+
+def test_single_diagnostic_preview_is_fixed_to_839(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    app, _, spy = _local_diagnostic_app(tmp_path)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/api/submission-runs/single-diagnostic-preview",
+            headers={"X-CSRF-Token": app.state.csrf_token},
+            json=_diagnostic_preview_payload(),
+        )
+
+    assert response.status_code == 200
+    assert response.json()["candidate"]["task_id"] == 4
+    assert response.json()["candidate"]["item_id"] == "5481489522"
+    assert spy.diagnostic_previews == [(ScanTarget(1, 1), 1)]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("account_id", 2),
+        ("shop_id", 2),
+        ("review_batch_id", 2),
+        ("confirmed", False),
+        ("task_id", 0),
+        ("item_id", "not-numeric"),
+        ("selection_digest", "A" * 64),
+    ],
+)
+def test_single_diagnostic_start_rejects_scope_expansion(
+    tmp_path, field: str, value: object
+) -> None:  # type: ignore[no-untyped-def]
+    app, _, spy = _local_diagnostic_app(tmp_path)
+    payload = _diagnostic_start_payload()
+    payload[field] = value
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/api/submission-runs/single-diagnostic",
+            headers={"X-CSRF-Token": app.state.csrf_token},
+            json=payload,
+        )
+
+    assert response.status_code == 422
+    assert spy.starts == []
+
+
+@pytest.mark.asyncio
+async def test_single_diagnostic_start_schedules_only_one_reserved_run(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    app, coordinator, service = _local_diagnostic_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as web:
+            first = await web.post(
+                "/api/submission-runs/single-diagnostic",
+                headers={"X-CSRF-Token": app.state.csrf_token},
+                json=_diagnostic_start_payload(),
+            )
+            assert first.status_code == 202
+            assert first.json() == {"run_id": 7, "state": "scheduled"}
+            assert service.reservation is not None
+            await asyncio.wait_for(service.reservation.entered.wait(), timeout=0.5)
+            second = await web.post(
+                "/api/submission-runs/single-diagnostic",
+                headers={"X-CSRF-Token": app.state.csrf_token},
+                json=_diagnostic_start_payload(),
+            )
+            assert second.status_code == 409
+            with pytest.raises(AccountOperationConflict):
+                coordinator.acquire(1)
+            service.reservation.release_event.set()
+            await app.state.submission_tasks[7]
+
+    assert service.starts == [
+        (ScanTarget(1, 1), 1, 4, "5481489522", "a" * 64),
+        (ScanTarget(1, 1), 1, 4, "5481489522", "a" * 64),
+    ]
+
+
+def test_single_diagnostic_routes_require_diagnostic_mode(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    spy = SubmissionSpy()
+    app = create_app(
+        AppSettings(data_dir=tmp_path, submission_enabled=True),
+        AppDependencies(submissions=spy),
+    )
+    headers = {"X-CSRF-Token": app.state.csrf_token}
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        preview = client.post(
+            "/api/submission-runs/single-diagnostic-preview",
+            headers=headers,
+            json=_diagnostic_preview_payload(),
+        )
+        start = client.post(
+            "/api/submission-runs/single-diagnostic",
+            headers=headers,
+            json=_diagnostic_start_payload(),
+        )
+
+    assert preview.status_code == start.status_code == 409
+    assert spy.diagnostic_previews == []
+
+
+def test_single_diagnostic_routes_are_disabled_by_default(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    app = create_app(AppSettings(data_dir=tmp_path))
+    headers = {"X-CSRF-Token": app.state.csrf_token}
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        preview = client.post(
+            "/api/submission-runs/single-diagnostic-preview",
+            headers=headers,
+            json=_diagnostic_preview_payload(),
+        )
+        start = client.post(
+            "/api/submission-runs/single-diagnostic",
+            headers=headers,
+            json=_diagnostic_start_payload(),
+        )
+
+    assert preview.status_code == start.status_code == 403
+    assert preview.json() == start.json() == {
+        "error": "formal repair and submission are disabled"
+    }
 
 
 def test_batch_preview_is_fixed_to_839_and_ten_items(tmp_path) -> None:  # type: ignore[no-untyped-def]
