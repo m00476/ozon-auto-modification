@@ -83,12 +83,14 @@ class BlockingVerificationReader:
     def __init__(self, before: ProductSnapshot) -> None:
         self.before = before
         self.calls = 0
+        self.verification_started = asyncio.Event()
 
     async def read(self, page, *, item_id: str) -> ProductSnapshot:  # type: ignore[no-untyped-def]
         assert page is not None
         self.calls += 1
         if self.calls == 1:
             return self.before
+        self.verification_started.set()
         await asyncio.sleep(60)
         raise AssertionError("unreachable")
 
@@ -523,22 +525,60 @@ async def test_remote_readback_does_not_count_wait_failures_as_read_failures() -
     submitter = RealTitleSubmitter(
         page=page,
         verify_company=verify_company,
-        snapshot_reader=SequencedSnapshotReader(
-            snapshot(),
+        snapshot_reader=RepeatingSnapshotReader(
             snapshot(),
             snapshot(),
         ),
         observer_factory=Observer,
-        reconciliation_timeout_ms=2_000,
-        reconciliation_interval_ms=1_000,
+        reconciliation_timeout_ms=100,
+        reconciliation_interval_ms=30,
     )
 
     with pytest.raises(RealSubmissionOutcomeUnknown) as raised:
         await submitter.run(**TARGET)
 
     verification = raised.value.evidence["verification"]
-    assert verification["attempt_count"] == 2
+    assert verification["attempt_count"] >= 1
     assert verification["read_failure_count"] == 0
+    assert verification["terminal_reason"] == "remote_title_not_updated"
+    assert 70 <= verification["elapsed_ms"] < 250
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_wait_failure_falls_back_to_real_time_and_observes_delayed_ack() -> None:
+    page = Page()
+    observer = DelayedAcknowledgementObserver(page)
+    page.context.verification_wait_error = PlaywrightError("wait failed")
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=RepeatingSnapshotReader(
+            snapshot(),
+            snapshot(title=str(TARGET["new_name"]), moderation="under_review"),
+        ),
+        observer_factory=lambda _: observer,
+        on_diagnostic_observed=observed.append,
+        reconciliation_timeout_ms=80,
+        reconciliation_interval_ms=40,
+    )
+
+    async def add_acknowledgements_later() -> None:
+        await asyncio.sleep(0.02)
+        observer.add_acknowledgements()
+
+    ack_task = asyncio.create_task(add_acknowledgements_later())
+    try:
+        result = await submitter.run(**TARGET)
+    finally:
+        await ack_task
+
+    verification = observed[0]["verification"]
+    assert result.after.title == str(TARGET["new_name"])
+    assert verification["read_failure_count"] == 0
+    assert verification["terminal_reason"] == "verified"
+    assert 30 <= verification["elapsed_ms"] < 200
     assert page.submit_clicks == 1
 
 
@@ -615,6 +655,55 @@ async def test_final_ack_before_timeout_survives_an_unexpected_close_failure() -
     result = await submitter.run(**TARGET)
 
     assert result.after.title == str(TARGET["new_name"])
+    assert page.context.verification_pages[0].closed is True
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_external_cancellation_is_not_overridden_by_close_failure() -> None:
+    page = Page()
+    page.context.verification_close_error = RuntimeError("close bug")
+    reader = BlockingVerificationReader(snapshot())
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=reader,
+        observer_factory=Observer,
+        reconciliation_timeout_ms=1_000,
+        reconciliation_interval_ms=1_000,
+    )
+
+    task = asyncio.create_task(submitter.run(**TARGET))
+    await asyncio.wait_for(reader.verification_started.wait(), timeout=0.2)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert page.context.verification_pages[0].closed is True
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_uncertain_result_is_not_overridden_by_close_failure() -> None:
+    page = Page()
+    page.context.verification_close_error = RuntimeError("close bug")
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=RepeatingSnapshotReader(snapshot(), snapshot()),
+        observer_factory=Observer,
+        on_diagnostic_observed=observed.append,
+        reconciliation_timeout_ms=20,
+        reconciliation_interval_ms=20,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown, match="not updated"):
+        await submitter.run(**TARGET)
+
+    assert observed[0]["outcome"] == "uncertain"
+    assert observed[0]["verification"]["read_failure_count"] == 0
     assert page.context.verification_pages[0].closed is True
     assert page.submit_clicks == 1
 

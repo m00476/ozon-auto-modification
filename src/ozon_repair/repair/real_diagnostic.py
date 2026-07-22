@@ -439,7 +439,7 @@ class RealTitleSubmitter:
                                     wait_ms
                                 )
                             except (PageChanged, PlaywrightError):
-                                pass
+                                await asyncio.sleep(wait_ms / 1_000)
                             acknowledgements = contract_acknowledgements(
                                 contract.events,
                                 item_id=item_id,
@@ -458,25 +458,11 @@ class RealTitleSubmitter:
                 read_failure_count += 1
                 read_attempt_in_progress = False
         finally:
-            acknowledgements = contract_acknowledgements(
-                contract.events,
-                item_id=item_id,
-            )
-            verified_remote_state = terminal_reason == "verified" or (
-                not terminal_reason
-                and after is not None
-                and after.title == new_name
-                and not protected_changes
-                and acknowledgements.accepted
-            )
             if verification_page is not None:
                 try:
                     await verification_page.close()
-                except (PageChanged, PlaywrightError):
-                    pass
                 except Exception:
-                    if not verified_remote_state:
-                        raise
+                    pass
 
         acknowledgements = contract_acknowledgements(
             contract.events,
