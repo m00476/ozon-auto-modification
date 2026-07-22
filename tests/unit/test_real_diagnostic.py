@@ -1,7 +1,9 @@
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
 import pytest
+from playwright.async_api import Error as PlaywrightError
 
 from ozon_repair.repair.contract_observer import ContractEvent, ContractSample
 from ozon_repair.repair.input_evidence import InputStabilityFailed
@@ -63,6 +65,34 @@ class SequencedSnapshotReader:
         return result
 
 
+class RepeatingSnapshotReader:
+    def __init__(self, first: ProductSnapshot, repeated: ProductSnapshot) -> None:
+        self.first = first
+        self.repeated = repeated
+        self.calls = 0
+
+    async def read(self, page, *, item_id: str) -> ProductSnapshot:  # type: ignore[no-untyped-def]
+        assert page is not None
+        self.calls += 1
+        result = self.first if self.calls == 1 else self.repeated
+        assert result.item_id == item_id
+        return result
+
+
+class BlockingVerificationReader:
+    def __init__(self, before: ProductSnapshot) -> None:
+        self.before = before
+        self.calls = 0
+
+    async def read(self, page, *, item_id: str) -> ProductSnapshot:  # type: ignore[no-untyped-def]
+        assert page is not None
+        self.calls += 1
+        if self.calls == 1:
+            return self.before
+        await asyncio.sleep(60)
+        raise AssertionError("unreachable")
+
+
 class NameInput:
     def __init__(self, page: "Page") -> None:
         self.page = page
@@ -118,10 +148,19 @@ class Context:
     def __init__(self) -> None:
         self.verification_pages: list[Page] = []
         self.verification_wait_hook = None
+        self.verification_wait_error: Exception | None = None
+        self.verification_wait_blocks = False
+        self.verification_close_error: Exception | None = None
+        self.new_page_error: Exception | None = None
 
     async def new_page(self) -> "Page":
+        if self.new_page_error is not None:
+            raise self.new_page_error
         page = Page(context=self)
         page.wait_hook = self.verification_wait_hook
+        page.wait_error = self.verification_wait_error
+        page.wait_blocks = self.verification_wait_blocks
+        page.close_error = self.verification_close_error
         self.verification_pages.append(page)
         return page
 
@@ -144,6 +183,9 @@ class Page:
         self.waits: list[int] = []
         self.goto_count = 0
         self.wait_hook = None
+        self.wait_error: Exception | None = None
+        self.wait_blocks = False
+        self.close_error: Exception | None = None
 
     async def goto(self, url: str, *, wait_until: str) -> None:
         assert wait_until == "domcontentloaded"
@@ -166,9 +208,15 @@ class Page:
         self.waits.append(milliseconds)
         if self.wait_hook is not None:
             self.wait_hook()
+        if self.wait_blocks:
+            await asyncio.sleep(60)
+        if self.wait_error is not None:
+            raise self.wait_error
 
     async def close(self) -> None:
         self.closed = True
+        if self.close_error is not None:
+            raise self.close_error
 
 
 class Observer:
@@ -431,11 +479,210 @@ async def test_remote_readback_waits_for_delayed_acknowledgements_after_title_up
     await submitter.run(**TARGET)
 
     verification = observed[0]["verification"]
-    assert verification["attempt_count"] == 2
+    assert verification["attempt_count"] == 1
     assert verification["terminal_reason"] == "verified"
     assert page.submit_clicks == 1
     assert len(page.context.verification_pages) == 1
     assert page.context.verification_pages[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_remote_readback_rechecks_acknowledgements_after_the_final_wait() -> None:
+    page = Page()
+    observer = DelayedAcknowledgementObserver(page)
+    page.context.verification_wait_hook = observer.add_acknowledgements
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(
+            snapshot(),
+            snapshot(title=str(TARGET["new_name"]), moderation="under_review"),
+        ),
+        observer_factory=lambda _: observer,
+        on_diagnostic_observed=observed.append,
+        reconciliation_timeout_ms=1_000,
+        reconciliation_interval_ms=1_000,
+    )
+
+    result = await submitter.run(**TARGET)
+
+    verification = observed[0]["verification"]
+    assert result.after.title == str(TARGET["new_name"])
+    assert verification["attempt_count"] == 1
+    assert verification["read_failure_count"] == 0
+    assert verification["terminal_reason"] == "verified"
+    assert page.context.verification_pages[0].waits == [1_000]
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_readback_does_not_count_wait_failures_as_read_failures() -> None:
+    page = Page()
+    page.context.verification_wait_error = PlaywrightError("wait failed")
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SequencedSnapshotReader(
+            snapshot(),
+            snapshot(),
+            snapshot(),
+        ),
+        observer_factory=Observer,
+        reconciliation_timeout_ms=2_000,
+        reconciliation_interval_ms=1_000,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown) as raised:
+        await submitter.run(**TARGET)
+
+    verification = raised.value.evidence["verification"]
+    assert verification["attempt_count"] == 2
+    assert verification["read_failure_count"] == 0
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_readback_does_not_count_close_failures_as_read_failures() -> None:
+    page = Page()
+    page.context.verification_close_error = PlaywrightError("close failed")
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SequencedSnapshotReader(
+            snapshot(),
+            PageChanged("first read failed"),
+            PageChanged("second read failed"),
+        ),
+        observer_factory=Observer,
+        reconciliation_timeout_ms=2_000,
+        reconciliation_interval_ms=1_000,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown) as raised:
+        await submitter.run(**TARGET)
+
+    verification = raised.value.evidence["verification"]
+    assert verification["attempt_count"] == 2
+    assert verification["read_failure_count"] == 2
+    assert page.context.verification_pages[0].closed is True
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_readback_close_failure_does_not_override_verified_result() -> None:
+    page = Page()
+    page.context.verification_close_error = RuntimeError("close bug")
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(
+            snapshot(),
+            snapshot(title=str(TARGET["new_name"]), moderation="under_review"),
+        ),
+        observer_factory=Observer,
+        on_diagnostic_observed=observed.append,
+    )
+
+    result = await submitter.run(**TARGET)
+
+    assert result.after.title == str(TARGET["new_name"])
+    assert observed[0]["verification"]["read_failure_count"] == 0
+    assert page.context.verification_pages[0].closed is True
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_final_ack_before_timeout_survives_an_unexpected_close_failure() -> None:
+    page = Page()
+    observer = DelayedAcknowledgementObserver(page)
+    page.context.verification_wait_hook = observer.add_acknowledgements
+    page.context.verification_wait_blocks = True
+    page.context.verification_close_error = RuntimeError("close bug")
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(
+            snapshot(),
+            snapshot(title=str(TARGET["new_name"]), moderation="under_review"),
+        ),
+        observer_factory=lambda _: observer,
+        reconciliation_timeout_ms=10,
+        reconciliation_interval_ms=10,
+    )
+
+    result = await submitter.run(**TARGET)
+
+    assert result.after.title == str(TARGET["new_name"])
+    assert page.context.verification_pages[0].closed is True
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_readback_counts_a_read_cancelled_by_the_total_timeout() -> None:
+    page = Page()
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=BlockingVerificationReader(snapshot()),
+        observer_factory=Observer,
+        on_diagnostic_observed=observed.append,
+        reconciliation_timeout_ms=10,
+        reconciliation_interval_ms=10,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown, match="could not be read"):
+        await submitter.run(**TARGET)
+
+    verification = observed[0]["verification"]
+    assert verification["attempt_count"] == 1
+    assert verification["read_failure_count"] == 1
+    assert verification["terminal_reason"] == "remote_state_unreadable"
+    assert page.context.verification_pages[0].closed is True
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_readback_does_not_count_page_creation_as_a_read_failure() -> None:
+    page = Page()
+    page.context.new_page_error = PlaywrightError("new page failed")
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(snapshot()),
+        observer_factory=Observer,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown) as raised:
+        await submitter.run(**TARGET)
+
+    verification = raised.value.evidence["verification"]
+    assert verification["attempt_count"] == 0
+    assert verification["read_failure_count"] == 0
+    assert verification["terminal_reason"] == "remote_state_unreadable"
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_readback_propagates_unexpected_reader_errors() -> None:
+    page = Page()
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SequencedSnapshotReader(
+            snapshot(),
+            IndexError("reader bug"),
+        ),
+        observer_factory=Observer,
+    )
+
+    with pytest.raises(IndexError, match="reader bug"):
+        await submitter.run(**TARGET)
+
+    assert page.context.verification_pages[0].closed is True
+    assert page.submit_clicks == 1
 
 
 @pytest.mark.asyncio
@@ -490,6 +737,29 @@ async def test_remote_readback_reports_when_the_reconciliation_window_is_exhaust
     assert verification["terminal_reason"] == "remote_title_not_updated"
     assert len(page.context.verification_pages) == 1
     assert page.context.verification_pages[0].closed is True
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_readback_caps_non_integral_logical_wait_budget() -> None:
+    page = Page()
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SequencedSnapshotReader(
+            snapshot(),
+            snapshot(),
+            snapshot(),
+        ),
+        observer_factory=Observer,
+        reconciliation_timeout_ms=1_500,
+        reconciliation_interval_ms=1_000,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown):
+        await submitter.run(**TARGET)
+
+    assert page.context.verification_pages[0].waits == [1_000, 500]
     assert page.submit_clicks == 1
 
 
@@ -548,7 +818,7 @@ async def test_missing_contract_ack_is_uncertain_even_with_candidate_title() -> 
     submitter = RealTitleSubmitter(
         page=Page(),
         verify_company=verify_company,
-        snapshot_reader=SnapshotReader(
+        snapshot_reader=RepeatingSnapshotReader(
             snapshot(),
             snapshot(title="Пеналы", moderation="under_review"),
         ),
@@ -613,7 +883,7 @@ async def test_timeout_after_click_never_clicks_again() -> None:
     submitter = RealTitleSubmitter(
         page=page,
         verify_company=verify_company,
-        snapshot_reader=SnapshotReader(snapshot(), snapshot()),
+        snapshot_reader=RepeatingSnapshotReader(snapshot(), snapshot()),
         observer_factory=Observer,
         on_diagnostic_observed=observed.append,
     )

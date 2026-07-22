@@ -9,6 +9,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from playwright.async_api import Error as PlaywrightError
+
 from ozon_repair.repair.contract_observer import (
     ContractSample,
     RealContractObserver,
@@ -355,6 +357,7 @@ class RealTitleSubmitter:
         contract: ContractSample,
     ) -> _RemoteReconciliation:
         started_at = time.monotonic()
+        deadline = started_at + self._reconciliation_timeout_ms / 1_000
         max_attempts = max(
             1,
             math.ceil(
@@ -371,16 +374,20 @@ class RealTitleSubmitter:
         read_failure_count = 0
         terminal_reason = ""
         protected_changes: tuple[str, ...] = ()
+        read_attempt_in_progress = False
+        logical_wait_remaining_ms = self._reconciliation_timeout_ms
+        timeout = asyncio.timeout(self._reconciliation_timeout_ms / 1_000)
 
         try:
-            async with asyncio.timeout(self._reconciliation_timeout_ms / 1_000):
+            async with timeout:
                 try:
                     verification_page = await self._page.context.new_page()
-                except Exception:
-                    read_failure_count += 1
+                except (PageChanged, PlaywrightError):
+                    verification_page = None
                 if verification_page is not None:
-                    for attempt_index in range(max_attempts):
+                    for _ in range(max_attempts):
                         attempt_count += 1
+                        read_attempt_in_progress = True
                         try:
                             await verification_page.goto(
                                 edit_url,
@@ -390,9 +397,11 @@ class RealTitleSubmitter:
                                 verification_page,
                                 item_id=item_id,
                             )
-                        except Exception:
+                        except (PageChanged, PlaywrightError):
                             read_failure_count += 1
+                            read_attempt_in_progress = False
                         else:
+                            read_attempt_in_progress = False
                             after = current
                             protected_changes = tuple(
                                 field_name
@@ -417,22 +426,57 @@ class RealTitleSubmitter:
                         ):
                             terminal_reason = "verified"
                             break
-                        if attempt_index + 1 < max_attempts:
+                        wait_ms = 0
+                        if time.monotonic() < deadline:
+                            wait_ms = min(
+                                self._reconciliation_interval_ms,
+                                logical_wait_remaining_ms,
+                            )
+                        if wait_ms > 0:
+                            logical_wait_remaining_ms -= wait_ms
                             try:
                                 await verification_page.wait_for_timeout(
-                                    self._reconciliation_interval_ms
+                                    wait_ms
                                 )
-                            except Exception:
-                                read_failure_count += 1
+                            except (PageChanged, PlaywrightError):
+                                pass
+                            acknowledgements = contract_acknowledgements(
+                                contract.events,
+                                item_id=item_id,
+                            )
+                            if (
+                                after is not None
+                                and after.title == new_name
+                                and acknowledgements.accepted
+                            ):
+                                terminal_reason = "verified"
+                                break
         except TimeoutError:
-            pass
+            if not timeout.expired():
+                raise
+            if read_attempt_in_progress:
+                read_failure_count += 1
+                read_attempt_in_progress = False
         finally:
+            acknowledgements = contract_acknowledgements(
+                contract.events,
+                item_id=item_id,
+            )
+            verified_remote_state = terminal_reason == "verified" or (
+                not terminal_reason
+                and after is not None
+                and after.title == new_name
+                and not protected_changes
+                and acknowledgements.accepted
+            )
             if verification_page is not None:
                 try:
                     await verification_page.close()
+                except (PageChanged, PlaywrightError):
+                    pass
                 except Exception:
-                    if after is None:
-                        read_failure_count += 1
+                    if not verified_remote_state:
+                        raise
 
         acknowledgements = contract_acknowledgements(
             contract.events,
