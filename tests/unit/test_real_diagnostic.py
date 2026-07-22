@@ -154,6 +154,7 @@ class Context:
         self.verification_wait_hook = None
         self.verification_wait_error: Exception | None = None
         self.verification_wait_blocks = False
+        self.verification_wait_cancel_hook = None
         self.verification_close_error: Exception | None = None
         self.verification_close_hook = None
         self.verification_close_blocks = False
@@ -168,6 +169,7 @@ class Context:
         page.wait_hook = self.verification_wait_hook
         page.wait_error = self.verification_wait_error
         page.wait_blocks = self.verification_wait_blocks
+        page.wait_cancel_hook = self.verification_wait_cancel_hook
         page.close_error = self.verification_close_error
         page.close_hook = self.verification_close_hook
         page.close_blocks = self.verification_close_blocks
@@ -197,6 +199,7 @@ class Page:
         self.wait_hook = None
         self.wait_error: Exception | None = None
         self.wait_blocks = False
+        self.wait_cancel_hook = None
         self.close_error: Exception | None = None
         self.close_hook = None
         self.close_blocks = False
@@ -227,7 +230,12 @@ class Page:
         if self.wait_hook is not None:
             self.wait_hook()
         if self.wait_blocks:
-            await asyncio.sleep(60)
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                if self.wait_cancel_hook is not None:
+                    self.wait_cancel_hook()
+                raise
         if self.wait_error is not None:
             raise self.wait_error
 
@@ -309,7 +317,10 @@ class Observer:
 
     @asynccontextmanager
     async def observe(self):  # type: ignore[no-untyped-def]
-        yield self.sample
+        try:
+            yield self.sample
+        finally:
+            self.sample.freeze(observation_complete=True)
 
 
 class DelayedAcknowledgementObserver(Observer):
@@ -748,14 +759,46 @@ async def test_ack_added_during_cleanup_cannot_upgrade_an_expired_window() -> No
         reconciliation_interval_ms=20,
     )
 
-    with pytest.raises(RealSubmissionOutcomeUnknown, match="acknowledgements"):
+    with pytest.raises(RealSubmissionOutcomeUnknown, match="incomplete"):
         await submitter.run(**TARGET)
 
     verification = observed[0]["verification"]
-    assert verification["terminal_reason"] == "required_acknowledgements_missing"
+    assert verification["terminal_reason"] == "remote_state_incomplete"
     assert verification["acknowledgements"] == {
-        "update_ack": False,
-        "complete_ack": False,
+        "update_ack": True,
+        "complete_ack": True,
+    }
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_ack_added_by_timeout_cancellation_cannot_upgrade_result() -> None:
+    page = Page()
+    observer = DelayedAcknowledgementObserver(page)
+    page.context.verification_wait_blocks = True
+    page.context.verification_wait_cancel_hook = observer.add_acknowledgements
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(
+            snapshot(),
+            snapshot(title=str(TARGET["new_name"]), moderation="under_review"),
+        ),
+        observer_factory=lambda _: observer,
+        on_diagnostic_observed=observed.append,
+        reconciliation_timeout_ms=20,
+        reconciliation_interval_ms=20,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown):
+        await submitter.run(**TARGET)
+
+    verification = observed[0]["verification"]
+    assert verification["terminal_reason"] != "verified"
+    assert verification["acknowledgements"] == {
+        "update_ack": True,
+        "complete_ack": True,
     }
     assert page.submit_clicks == 1
 

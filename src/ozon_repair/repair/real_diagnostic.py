@@ -295,23 +295,28 @@ class RealTitleSubmitter:
                 contract=contract,
             )
 
+        final_acknowledgements = contract_acknowledgements(
+            contract.events,
+            item_id=item_id,
+        )
+        final_terminal_reason = reconciliation.terminal_reason
         if reconciliation.provisional_verified:
-            final_acknowledgements = contract_acknowledgements(
-                contract.events,
-                item_id=item_id,
-            )
             if not final_acknowledgements.accepted:
-                reconciliation = replace(
-                    reconciliation,
-                    acknowledgements=final_acknowledgements,
-                    terminal_reason="required_acknowledgements_missing",
-                )
-            elif reconciliation.cleanup_completed:
-                reconciliation = replace(
-                    reconciliation,
-                    acknowledgements=final_acknowledgements,
-                    terminal_reason="verified",
-                )
+                final_terminal_reason = "required_acknowledgements_missing"
+            elif not contract.observation_complete or not reconciliation.cleanup_completed:
+                final_terminal_reason = "remote_state_incomplete"
+            else:
+                final_terminal_reason = "verified"
+        elif (
+            final_terminal_reason == "required_acknowledgements_missing"
+            and final_acknowledgements.accepted
+        ):
+            final_terminal_reason = "remote_state_incomplete"
+        reconciliation = replace(
+            reconciliation,
+            acknowledgements=final_acknowledgements,
+            terminal_reason=final_terminal_reason,
+        )
 
         evidence = self._evidence(
             before=before,
@@ -378,6 +383,7 @@ class RealTitleSubmitter:
     ) -> _RemoteReconciliation:
         started_at = time.monotonic()
         deadline = started_at + self._reconciliation_timeout_ms / 1_000
+        contract.set_deadline(deadline)
         max_attempts = max(
             1,
             math.ceil(
@@ -399,6 +405,7 @@ class RealTitleSubmitter:
         timeout = asyncio.timeout(self._reconciliation_timeout_ms / 1_000)
         primary_error = False
         cleanup_completed = True
+        timed_out = False
 
         try:
             try:
@@ -477,14 +484,16 @@ class RealTitleSubmitter:
             except TimeoutError:
                 if not timeout.expired():
                     raise
+                timed_out = True
                 if read_attempt_in_progress:
                     read_failure_count += 1
                     read_attempt_in_progress = False
 
-            acknowledgements = contract_acknowledgements(
-                contract.events,
-                item_id=item_id,
-            )
+            if not timed_out:
+                acknowledgements = contract_acknowledgements(
+                    contract.events,
+                    item_id=item_id,
+                )
             if not terminal_reason:
                 if after is None:
                     terminal_reason = "remote_state_unreadable"

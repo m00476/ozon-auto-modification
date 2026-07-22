@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -47,6 +48,26 @@ class ContractEvent:
 @dataclass
 class ContractSample:
     events: list[ContractEvent] = field(default_factory=list)
+    observation_complete: bool = False
+    _observation_deadline: float | None = field(default=None, init=False, repr=False)
+    _frozen: bool = field(default=False, init=False, repr=False)
+
+    def set_deadline(self, deadline: float) -> None:
+        if not self._frozen:
+            self._observation_deadline = deadline
+
+    def append_event(self, event: ContractEvent) -> None:
+        if not self._frozen:
+            self.events.append(event)
+
+    def remaining_drain_seconds(self, *, default_seconds: float) -> float:
+        if self._observation_deadline is None:
+            return default_seconds
+        return max(0.0, self._observation_deadline - time.monotonic())
+
+    def freeze(self, *, observation_complete: bool) -> None:
+        self.observation_complete = observation_complete
+        self._frozen = True
 
     def to_evidence(self) -> dict[str, object]:
         return {"events": [event.to_evidence() for event in self.events]}
@@ -70,6 +91,7 @@ class RealContractObserver:
         "x-o3-app-name",
     }
     MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+    DEFAULT_DRAIN_SECONDS = 1.0
 
     def __init__(
         self,
@@ -110,14 +132,34 @@ class RealContractObserver:
         finally:
             for event, callback in listeners.items():
                 self._page.remove_listener(event, callback)
+            drain_complete = True
             if pending_responses:
+                remaining_seconds = sample.remaining_drain_seconds(
+                    default_seconds=self.DEFAULT_DRAIN_SECONDS
+                )
                 try:
-                    await asyncio.gather(*pending_responses)
-                except BaseException:
+                    done, pending = await asyncio.wait(
+                        pending_responses,
+                        timeout=remaining_seconds,
+                    )
+                except asyncio.CancelledError:
                     for task in pending_responses:
+                        if task.done():
+                            self._consume_task_result(task)
+                            continue
                         task.cancel()
-                    await asyncio.gather(*pending_responses, return_exceptions=True)
+                        task.add_done_callback(self._consume_task_result)
+                    sample.freeze(observation_complete=False)
                     raise
+                for task in done:
+                    if not self._task_succeeded(task):
+                        drain_complete = False
+                if pending:
+                    drain_complete = False
+                    for task in pending:
+                        task.cancel()
+                        task.add_done_callback(self._consume_task_result)
+            sample.freeze(observation_complete=drain_complete)
 
     def _append_request(self, sample: ContractSample, request: Any) -> None:
         method = str(request.method).upper()
@@ -129,7 +171,7 @@ class RealContractObserver:
         except Exception:
             payload = None
         summary = self._summarize(payload)
-        sample.events.append(
+        sample.append_event(
             self._event(
                 kind="request",
                 method=method,
@@ -150,7 +192,7 @@ class RealContractObserver:
             payload = await response.json()
         except Exception:
             payload = None
-        sample.events.append(
+        sample.append_event(
             self._event(
                 kind="response",
                 method=method,
@@ -166,7 +208,7 @@ class RealContractObserver:
         path = self._observed_path(str(request.url), method)
         if path is None:
             return
-        sample.events.append(
+        sample.append_event(
             self._event(
                 kind="request_failed",
                 method=method,
@@ -263,3 +305,21 @@ class RealContractObserver:
             for item in value:
                 if isinstance(item, (str, int)):
                     target.add(str(item))
+
+    @staticmethod
+    def _task_succeeded(task: asyncio.Task[None]) -> bool:
+        if task.cancelled():
+            return False
+        try:
+            return task.exception() is None
+        except BaseException:
+            return False
+
+    @staticmethod
+    def _consume_task_result(task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        try:
+            task.exception()
+        except BaseException:
+            return
