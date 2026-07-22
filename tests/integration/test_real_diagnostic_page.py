@@ -32,6 +32,7 @@ def diagnostic_page_server(
     *,
     persist_update: bool = True,
     rewrite_title_after_input: bool = False,
+    update_delay_seconds: float = 0.0,
 ) -> Iterator[tuple[str, dict]]:
     app = FastAPI()
     state: dict[str, object] = {
@@ -115,6 +116,8 @@ def diagnostic_page_server(
     async def update(request: Request) -> dict[str, object]:
         payload = await request.json()
         state["writes"].append(("/api/v1/item/update", payload))  # type: ignore[union-attr]
+        if update_delay_seconds:
+            await asyncio.sleep(update_delay_seconds)
         if persist_update:
             state["title"] = payload["name"]
             state["under_review"] = True
@@ -166,7 +169,8 @@ async def test_real_page_edits_title_once_and_observes_redacted_contract() -> No
                 ),
                 on_diagnostic_observed=evidence.append,
                 seller_base_url=base_url,
-                result_wait_ms=250,
+                reconciliation_timeout_ms=1000,
+                reconciliation_interval_ms=50,
             )
 
             result = await submitter.run(
@@ -217,7 +221,8 @@ async def test_unstable_real_input_never_clicks_or_posts() -> None:
                     observed_page, expected_origin=base_url
                 ),
                 seller_base_url=base_url,
-                result_wait_ms=0,
+                reconciliation_timeout_ms=1000,
+                reconciliation_interval_ms=50,
             )
 
             with pytest.raises(InputStabilityFailed) as raised:
@@ -250,7 +255,8 @@ async def test_remote_mismatch_is_uncertain_without_second_click() -> None:
                     observed_page, expected_origin=base_url
                 ),
                 seller_base_url=base_url,
-                result_wait_ms=250,
+                reconciliation_timeout_ms=1000,
+                reconciliation_interval_ms=50,
             )
 
             with pytest.raises(RealSubmissionOutcomeUnknown, match="not updated"):
@@ -267,4 +273,51 @@ async def test_remote_mismatch_is_uncertain_without_second_click() -> None:
             assert [path for path, _ in state["writes"]].count(
                 "/api/v1/item/update"
             ) == 1
+        await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_delayed_update_is_reconciled_while_contract_listener_stays_open() -> None:
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        context = await browser.new_context()
+        page = await context.new_page()
+        evidence: list[dict[str, object]] = []
+        with diagnostic_page_server(update_delay_seconds=0.25) as (base_url, state):
+            submitter = RealTitleSubmitter(
+                page=page,
+                verify_company=verify_company,
+                observer_factory=lambda observed_page: RealContractObserver(
+                    observed_page, expected_origin=base_url
+                ),
+                on_diagnostic_observed=evidence.append,
+                seller_base_url=base_url,
+                reconciliation_timeout_ms=1500,
+                reconciliation_interval_ms=50,
+            )
+
+            result = await submitter.run(
+                item_id=ITEM_ID,
+                offer_id=OFFER_ID,
+                expected_old_name=OLD_TITLE,
+                new_name=NEW_TITLE,
+                company_id="3510821",
+            )
+
+            assert result.after.title == NEW_TITLE
+            assert [path for path, _ in state["writes"]].count("/api/v1/item/update") == 1
+            assert [path for path, _ in state["writes"]].count(
+                "/api/draft_storage/complete"
+            ) == 1
+            verification = evidence[0]["verification"]
+            assert verification["attempt_count"] > 1
+            assert verification["terminal_reason"] == "verified"
+            assert verification["acknowledgements"] == {
+                "update_ack": True,
+                "complete_ack": True,
+            }
+            assert await page.evaluate("window.submitClicks") == 1
+            assert await page.evaluate("window.categoryInteractions") == 0
+            assert len(context.pages) == 1
+            SubmissionRepository._validate_evidence(evidence[0])
         await browser.close()
