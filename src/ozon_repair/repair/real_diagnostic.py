@@ -536,45 +536,75 @@ class RealTitleSubmitter:
             name="verification-page-close",
         )
         if cancel_immediately:
-            await asyncio.sleep(0)
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                cleanup_task.cancel()
+                cleanup_task.add_done_callback(
+                    RealTitleSubmitter._consume_task_result
+                )
+                raise
             if cleanup_task.done():
-                result = (await asyncio.gather(
-                    cleanup_task,
-                    return_exceptions=True,
-                ))[0]
-                return not isinstance(result, BaseException)
+                return RealTitleSubmitter._task_succeeded(cleanup_task)
             cleanup_task.cancel()
-            await asyncio.gather(cleanup_task, return_exceptions=True)
+            cleanup_task.add_done_callback(
+                RealTitleSubmitter._consume_task_result
+            )
             return False
 
         remaining_seconds = max(0.0, deadline - time.monotonic())
         if remaining_seconds <= 0:
-            await asyncio.sleep(0)
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                cleanup_task.cancel()
+                cleanup_task.add_done_callback(
+                    RealTitleSubmitter._consume_task_result
+                )
+                raise
             if cleanup_task.done():
-                result = (await asyncio.gather(
-                    cleanup_task,
-                    return_exceptions=True,
-                ))[0]
-                return not isinstance(result, BaseException)
+                return RealTitleSubmitter._task_succeeded(cleanup_task)
             cleanup_task.cancel()
-            await asyncio.gather(cleanup_task, return_exceptions=True)
+            cleanup_task.add_done_callback(
+                RealTitleSubmitter._consume_task_result
+            )
             return False
         try:
-            await asyncio.wait_for(
-                asyncio.shield(cleanup_task),
+            done, _ = await asyncio.wait(
+                {cleanup_task},
                 timeout=remaining_seconds,
             )
-        except TimeoutError:
-            cleanup_task.cancel()
-            await asyncio.gather(cleanup_task, return_exceptions=True)
-            return False
         except asyncio.CancelledError:
             cleanup_task.cancel()
-            await asyncio.gather(cleanup_task, return_exceptions=True)
+            cleanup_task.add_done_callback(
+                RealTitleSubmitter._consume_task_result
+            )
             raise
-        except Exception:
+        if cleanup_task in done:
+            return RealTitleSubmitter._task_succeeded(cleanup_task)
+        cleanup_task.cancel()
+        cleanup_task.add_done_callback(
+            RealTitleSubmitter._consume_task_result
+        )
+        return False
+
+    @staticmethod
+    def _task_succeeded(task: asyncio.Task[Any]) -> bool:
+        if task.cancelled():
             return False
-        return True
+        try:
+            return task.exception() is None
+        except BaseException:
+            return False
+
+    @staticmethod
+    def _consume_task_result(task: asyncio.Task[Any]) -> None:
+        if task.cancelled():
+            return
+        try:
+            task.exception()
+        except BaseException:
+            return
 
     @staticmethod
     def _validate_preflight(

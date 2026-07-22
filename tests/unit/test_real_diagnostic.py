@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -156,6 +157,8 @@ class Context:
         self.verification_close_error: Exception | None = None
         self.verification_close_hook = None
         self.verification_close_blocks = False
+        self.verification_close_cancel_delay = 0.0
+        self.verification_close_cancel_error: Exception | None = None
         self.new_page_error: Exception | None = None
 
     async def new_page(self) -> "Page":
@@ -168,6 +171,8 @@ class Context:
         page.close_error = self.verification_close_error
         page.close_hook = self.verification_close_hook
         page.close_blocks = self.verification_close_blocks
+        page.close_cancel_delay = self.verification_close_cancel_delay
+        page.close_cancel_error = self.verification_close_cancel_error
         self.verification_pages.append(page)
         return page
 
@@ -196,6 +201,9 @@ class Page:
         self.close_hook = None
         self.close_blocks = False
         self.close_cancelled = False
+        self.close_cancel_delay = 0.0
+        self.close_cancel_error: Exception | None = None
+        self.close_finished = False
 
     async def goto(self, url: str, *, wait_until: str) -> None:
         assert wait_until == "domcontentloaded"
@@ -224,17 +232,25 @@ class Page:
             raise self.wait_error
 
     async def close(self) -> None:
-        self.closed = True
-        if self.close_hook is not None:
-            self.close_hook()
-        if self.close_blocks:
-            try:
-                await asyncio.sleep(60)
-            except asyncio.CancelledError:
-                self.close_cancelled = True
-                raise
-        if self.close_error is not None:
-            raise self.close_error
+        try:
+            self.closed = True
+            if self.close_hook is not None:
+                self.close_hook()
+            if self.close_blocks:
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    self.close_cancelled = True
+                    if self.close_cancel_delay > 0:
+                        await asyncio.sleep(self.close_cancel_delay)
+                        if self.close_cancel_error is not None:
+                            raise self.close_cancel_error
+                        return
+                    raise
+            if self.close_error is not None:
+                raise self.close_error
+        finally:
+            self.close_finished = True
 
 
 class Observer:
@@ -748,6 +764,8 @@ async def test_ack_added_during_cleanup_cannot_upgrade_an_expired_window() -> No
 async def test_blocking_close_is_bounded_and_cannot_preserve_success() -> None:
     page = Page()
     page.context.verification_close_blocks = True
+    page.context.verification_close_cancel_delay = 0.15
+    page.context.verification_close_cancel_error = RuntimeError("late close failure")
     observed: list[dict[str, object]] = []
     submitter = RealTitleSubmitter(
         page=page,
@@ -758,29 +776,40 @@ async def test_blocking_close_is_bounded_and_cannot_preserve_success() -> None:
         ),
         observer_factory=Observer,
         on_diagnostic_observed=observed.append,
-        reconciliation_timeout_ms=50,
-        reconciliation_interval_ms=50,
+        reconciliation_timeout_ms=10,
+        reconciliation_interval_ms=10,
     )
 
-    with pytest.raises(RealSubmissionOutcomeUnknown, match="incomplete"):
-        await asyncio.wait_for(submitter.run(**TARGET), timeout=0.2)
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    unhandled: list[dict[str, object]] = []
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    try:
+        started_at = time.monotonic()
+        with pytest.raises(RealSubmissionOutcomeUnknown, match="incomplete"):
+            await submitter.run(**TARGET)
+        elapsed = time.monotonic() - started_at
 
-    verification_page = page.context.verification_pages[0]
-    verification = observed[0]["verification"]
-    assert verification["terminal_reason"] == "remote_state_incomplete"
-    assert verification["elapsed_ms"] < 200
-    assert verification_page.close_cancelled is True
-    assert not any(
-        task.get_name() == "verification-page-close"
-        for task in asyncio.all_tasks()
-    )
-    assert page.submit_clicks == 1
+        verification_page = page.context.verification_pages[0]
+        verification = observed[0]["verification"]
+        assert elapsed < 0.08
+        assert verification["terminal_reason"] == "remote_state_incomplete"
+        assert verification["elapsed_ms"] < 80
+        await asyncio.sleep(0.2)
+        assert verification_page.close_cancelled is True
+        assert verification_page.close_finished is True
+        assert unhandled == []
+        assert page.submit_clicks == 1
+    finally:
+        loop.set_exception_handler(previous_handler)
 
 
 @pytest.mark.asyncio
 async def test_external_cancellation_is_not_overridden_by_close_failure() -> None:
     page = Page()
     page.context.verification_close_blocks = True
+    page.context.verification_close_cancel_delay = 0.15
+    page.context.verification_close_cancel_error = RuntimeError("late close failure")
     reader = BlockingVerificationReader(snapshot())
     submitter = RealTitleSubmitter(
         page=page,
@@ -791,20 +820,59 @@ async def test_external_cancellation_is_not_overridden_by_close_failure() -> Non
         reconciliation_interval_ms=1_000,
     )
 
-    task = asyncio.create_task(submitter.run(**TARGET))
-    await asyncio.wait_for(reader.verification_started.wait(), timeout=0.2)
-    cancelled_at = time.monotonic()
-    task.cancel()
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    unhandled: list[dict[str, object]] = []
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    try:
+        task = asyncio.create_task(submitter.run(**TARGET))
+        await asyncio.wait_for(reader.verification_started.wait(), timeout=0.2)
+        cancelled_at = time.monotonic()
+        task.cancel()
 
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=0.2)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=0.2)
 
-    assert (time.monotonic() - cancelled_at) < 0.1
-    assert not any(
-        pending.get_name() == "verification-page-close"
-        for pending in asyncio.all_tasks()
-    )
-    assert page.submit_clicks == 1
+        assert (time.monotonic() - cancelled_at) < 0.08
+        verification_page = page.context.verification_pages[0]
+        assert verification_page.close_cancelled is True
+        await asyncio.sleep(0.2)
+        assert verification_page.close_finished is True
+        assert unhandled == []
+        assert page.submit_clicks == 1
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_cleanup_start_still_consumes_close_error() -> None:
+    page = Page()
+    page.close_error = RuntimeError("late close failure")
+
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    unhandled: list[dict[str, object]] = []
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    try:
+        async def close_with_scheduled_cancellation() -> bool:
+            owner = asyncio.current_task()
+            assert owner is not None
+            loop.call_soon(owner.cancel)
+            return await RealTitleSubmitter._close_verification_page(
+                page,
+                deadline=time.monotonic() - 1,
+                cancel_immediately=False,
+            )
+
+        with pytest.raises(asyncio.CancelledError):
+            await close_with_scheduled_cancellation()
+
+        gc.collect()
+        await asyncio.sleep(0.02)
+        assert page.close_finished is True
+        assert unhandled == []
+    finally:
+        loop.set_exception_handler(previous_handler)
 
 
 @pytest.mark.asyncio
