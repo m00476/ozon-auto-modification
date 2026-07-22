@@ -1,7 +1,10 @@
 """One-shot live UI diagnostic for discovering the current Ozon write contract."""
 
+import asyncio
 import inspect
+import math
 import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -10,7 +13,10 @@ from ozon_repair.repair.contract_observer import (
     ContractSample,
     RealContractObserver,
 )
-from ozon_repair.repair.diagnostic_acceptance import contract_acknowledgements
+from ozon_repair.repair.diagnostic_acceptance import (
+    ContractAcknowledgements,
+    contract_acknowledgements,
+)
 from ozon_repair.repair.input_evidence import InputStabilityFailed, InputTrace
 from ozon_repair.repair.worker import (
     ConcurrentEdit,
@@ -50,6 +56,17 @@ class RealDiagnosticResult:
     contract: ContractSample
     changed_fields: tuple[str, ...]
     input_evidence: dict[str, object]
+
+
+@dataclass(frozen=True)
+class _RemoteReconciliation:
+    after: ProductSnapshot | None
+    acknowledgements: ContractAcknowledgements
+    attempt_count: int
+    read_failure_count: int
+    elapsed_ms: int
+    terminal_reason: str
+    protected_changes: tuple[str, ...] = ()
 
 
 class ProductSnapshotReader:
@@ -156,10 +173,17 @@ class RealTitleSubmitter:
         on_submission_started: EvidenceCallback | None = None,
         on_diagnostic_observed: EvidenceCallback | None = None,
         seller_base_url: str = "https://seller.ozon.ru",
-        result_wait_ms: int = 2_000,
+        reconciliation_timeout_ms: int = 15_000,
+        reconciliation_interval_ms: int = 1_000,
     ) -> None:
-        if result_wait_ms < 0:
-            raise ValueError("result_wait_ms cannot be negative")
+        if reconciliation_timeout_ms <= 0:
+            raise ValueError("reconciliation_timeout_ms must be positive")
+        if reconciliation_interval_ms <= 0:
+            raise ValueError("reconciliation_interval_ms must be positive")
+        if reconciliation_interval_ms > reconciliation_timeout_ms:
+            raise ValueError(
+                "reconciliation_interval_ms cannot exceed reconciliation_timeout_ms"
+            )
         self._page = page
         self._verify_company = verify_company
         self._snapshot_reader = snapshot_reader or ProductSnapshotReader()
@@ -167,7 +191,8 @@ class RealTitleSubmitter:
         self._on_submission_started = on_submission_started
         self._on_diagnostic_observed = on_diagnostic_observed
         self._seller_base_url = seller_base_url.rstrip("/")
-        self._result_wait_ms = result_wait_ms
+        self._reconciliation_timeout_ms = reconciliation_timeout_ms
+        self._reconciliation_interval_ms = reconciliation_interval_ms
 
     async def submit(
         self,
@@ -256,30 +281,19 @@ class RealTitleSubmitter:
             input_evidence["submit_clicked"] = True
             try:
                 await submit_button.click()
-            except BaseException as error:
+            except Exception as error:
                 click_error = error
-            await self._page.wait_for_timeout(self._result_wait_ms)
-
-        after: ProductSnapshot | None = None
-        verification_error: BaseException | None = None
-        verification_page = None
-        try:
-            verification_page = await self._page.context.new_page()
-            await verification_page.goto(edit_url, wait_until="domcontentloaded")
-            after = await self._snapshot_reader.read(verification_page, item_id=item_id)
-        except BaseException as error:
-            verification_error = error
-        finally:
-            if verification_page is not None:
-                try:
-                    await verification_page.close()
-                except BaseException as error:
-                    if verification_error is None:
-                        verification_error = error
+            reconciliation = await self._reconcile_remote(
+                edit_url=edit_url,
+                before=before,
+                new_name=new_name,
+                item_id=item_id,
+                contract=contract,
+            )
 
         evidence = self._evidence(
             before=before,
-            after=after,
+            after=reconciliation.after,
             contract=contract,
             item_id=item_id,
             offer_id=offer_id,
@@ -287,54 +301,163 @@ class RealTitleSubmitter:
             outcome="accepted",
             input_evidence=input_evidence,
         )
-        if verification_error is not None or after is None:
-            await self._raise_uncertain(
-                "remote product state could not be read",
-                evidence=evidence,
-                cause=verification_error or click_error,
-            )
-        assert after is not None
-        changed_fields = self._changed_fields(before, after)
-        evidence["verification"] = {
-            "before": asdict(before),
-            "after": asdict(after),
-            "changed_fields": list(changed_fields),
-        }
-        protected_changes = tuple(
-            field_name
-            for field_name in self._PROTECTED_FIELDS
-            if getattr(before, field_name) != getattr(after, field_name)
+        changed_fields: tuple[str, ...] = ()
+        verification = evidence["verification"]
+        assert isinstance(verification, dict)
+        verification.update(
+            {
+                "attempt_count": reconciliation.attempt_count,
+                "read_failure_count": reconciliation.read_failure_count,
+                "elapsed_ms": reconciliation.elapsed_ms,
+                "terminal_reason": reconciliation.terminal_reason,
+                "acknowledgements": asdict(reconciliation.acknowledgements),
+            }
         )
-        if after.title != new_name:
+        if reconciliation.after is not None:
+            changed_fields = self._changed_fields(before, reconciliation.after)
+            verification["changed_fields"] = list(changed_fields)
+
+        terminal_messages = {
+            "remote_state_unreadable": "remote product state could not be read",
+            "remote_title_not_updated": "remote title was not updated",
+            "required_acknowledgements_missing": (
+                "required submission acknowledgements were not observed"
+            ),
+            "protected_fields_changed": (
+                "protected fields changed after title submission"
+            ),
+            "unexpected_remote_title": "unexpected remote title after submission",
+            "remote_state_incomplete": "remote submission state remained incomplete",
+        }
+        if reconciliation.terminal_reason != "verified":
             await self._raise_uncertain(
-                "remote title was not updated",
+                terminal_messages[reconciliation.terminal_reason],
                 evidence=evidence,
                 cause=click_error,
             )
-        if protected_changes:
-            await self._raise_uncertain(
-                "protected fields changed after title submission",
-                evidence=evidence,
-                cause=click_error,
-            )
+        assert reconciliation.after is not None
+        await self._notify(self._on_diagnostic_observed, evidence)
+        return RealDiagnosticResult(
+            before,
+            reconciliation.after,
+            contract,
+            changed_fields,
+            input_evidence,
+        )
+
+    async def _reconcile_remote(
+        self,
+        *,
+        edit_url: str,
+        before: ProductSnapshot,
+        new_name: str,
+        item_id: str,
+        contract: ContractSample,
+    ) -> _RemoteReconciliation:
+        started_at = time.monotonic()
+        max_attempts = max(
+            1,
+            math.ceil(
+                self._reconciliation_timeout_ms / self._reconciliation_interval_ms
+            ),
+        )
+        verification_page = None
+        after: ProductSnapshot | None = None
         acknowledgements = contract_acknowledgements(
             contract.events,
             item_id=item_id,
         )
-        evidence["verification"]["acknowledgements"] = asdict(acknowledgements)
-        if not acknowledgements.accepted:
-            await self._raise_uncertain(
-                "required submission acknowledgements were not observed",
-                evidence=evidence,
-                cause=click_error,
-            )
-        await self._notify(self._on_diagnostic_observed, evidence)
-        return RealDiagnosticResult(
-            before,
-            after,
-            contract,
-            changed_fields,
-            input_evidence,
+        attempt_count = 0
+        read_failure_count = 0
+        terminal_reason = ""
+        protected_changes: tuple[str, ...] = ()
+
+        try:
+            async with asyncio.timeout(self._reconciliation_timeout_ms / 1_000):
+                try:
+                    verification_page = await self._page.context.new_page()
+                except Exception:
+                    read_failure_count += 1
+                if verification_page is not None:
+                    for attempt_index in range(max_attempts):
+                        attempt_count += 1
+                        try:
+                            await verification_page.goto(
+                                edit_url,
+                                wait_until="domcontentloaded",
+                            )
+                            current = await self._snapshot_reader.read(
+                                verification_page,
+                                item_id=item_id,
+                            )
+                        except Exception:
+                            read_failure_count += 1
+                        else:
+                            after = current
+                            protected_changes = tuple(
+                                field_name
+                                for field_name in self._PROTECTED_FIELDS
+                                if getattr(before, field_name)
+                                != getattr(current, field_name)
+                            )
+                            if protected_changes:
+                                terminal_reason = "protected_fields_changed"
+                                break
+                            if current.title not in {before.title, new_name}:
+                                terminal_reason = "unexpected_remote_title"
+                                break
+                        acknowledgements = contract_acknowledgements(
+                            contract.events,
+                            item_id=item_id,
+                        )
+                        if (
+                            after is not None
+                            and after.title == new_name
+                            and acknowledgements.accepted
+                        ):
+                            terminal_reason = "verified"
+                            break
+                        if attempt_index + 1 < max_attempts:
+                            try:
+                                await verification_page.wait_for_timeout(
+                                    self._reconciliation_interval_ms
+                                )
+                            except Exception:
+                                read_failure_count += 1
+        except TimeoutError:
+            pass
+        finally:
+            if verification_page is not None:
+                try:
+                    await verification_page.close()
+                except Exception:
+                    if after is None:
+                        read_failure_count += 1
+
+        acknowledgements = contract_acknowledgements(
+            contract.events,
+            item_id=item_id,
+        )
+        if not terminal_reason:
+            if after is None:
+                terminal_reason = "remote_state_unreadable"
+            elif after.title == new_name and acknowledgements.accepted:
+                terminal_reason = "verified"
+            elif after.title == new_name:
+                terminal_reason = "required_acknowledgements_missing"
+            elif after.title == before.title:
+                terminal_reason = "remote_title_not_updated"
+            else:
+                terminal_reason = "remote_state_incomplete"
+
+        return _RemoteReconciliation(
+            after=after,
+            acknowledgements=acknowledgements,
+            attempt_count=attempt_count,
+            read_failure_count=read_failure_count,
+            elapsed_ms=max(0, int((time.monotonic() - started_at) * 1_000)),
+            terminal_reason=terminal_reason,
+            protected_changes=protected_changes,
         )
 
     @staticmethod
