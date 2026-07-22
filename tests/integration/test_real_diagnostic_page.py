@@ -38,12 +38,16 @@ def diagnostic_page_server(
     state: dict[str, object] = {
         "title": OLD_TITLE,
         "under_review": False,
+        "update_started": False,
+        "readback_titles": [],
         "writes": [],
     }
 
     @app.get("/app/products/{item_id}/edit/general-info", response_class=HTMLResponse)
     async def edit_page(item_id: str) -> str:
         assert item_id == ITEM_ID
+        if state["update_started"]:
+            state["readback_titles"].append(state["title"])  # type: ignore[union-attr]
         moderation = "<p id='moderation'>审核中</p>" if state["under_review"] else ""
         return f"""<!doctype html>
         <html><body>
@@ -116,6 +120,7 @@ def diagnostic_page_server(
     async def update(request: Request) -> dict[str, object]:
         payload = await request.json()
         state["writes"].append(("/api/v1/item/update", payload))  # type: ignore[union-attr]
+        state["update_started"] = True
         if update_delay_seconds:
             await asyncio.sleep(update_delay_seconds)
         if persist_update:
@@ -309,6 +314,10 @@ async def test_delayed_update_is_reconciled_while_contract_listener_stays_open()
             assert [path for path, _ in state["writes"]].count(
                 "/api/draft_storage/complete"
             ) == 1
+            readback_titles = state["readback_titles"]
+            assert OLD_TITLE in readback_titles
+            assert NEW_TITLE in readback_titles
+            assert readback_titles.index(OLD_TITLE) < readback_titles.index(NEW_TITLE)
             verification = evidence[0]["verification"]
             assert verification["attempt_count"] > 1
             assert verification["terminal_reason"] == "verified"
