@@ -409,6 +409,13 @@ function renderSubmissionItems(items){
   submissionItems.replaceChildren(wrapper);
 }
 
+function submissionStateText(state){
+  const labels={
+    completed_with_failures:'处理完成，部分失败',
+  };
+  return labels[state]??String(state||'未知');
+}
+
 function renderSubmission(detail){
   const run=detail?.run||{};
   const items=Array.isArray(detail?.items)?detail.items:[];
@@ -417,7 +424,7 @@ function renderSubmission(detail){
   const failed=items.filter(item=>item.state==='failed').length;
   const uncertain=items.filter(item=>item.state==='uncertain').length;
   const pending=items.filter(item=>item.state==='pending').length;
-  submissionStatus.textContent='提交运行 '+String(run.id||'—')+'：'+String(run.state||'未知');
+  submissionStatus.textContent='提交运行 '+String(run.id||'—')+'：'+submissionStateText(run.state);
   submissionProgress.textContent='总数 '+String(items.length)
     +'，已提交 '+String(submitted)+'，失败 '+String(failed)
     +'，不确定 '+String(uncertain)+'，待处理 '+String(pending);

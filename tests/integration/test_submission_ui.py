@@ -46,6 +46,14 @@ def test_submission_script_has_pause_polling_and_xss_guards() -> None:
     assert "item.state==='pending'" in script
 
 
+def test_submission_script_displays_partial_completion_with_stable_chinese_label() -> None:
+    script = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+
+    assert "function submissionStateText(state)" in script
+    assert "completed_with_failures:'处理完成，部分失败'" in script
+    assert "submissionStateText(run.state)" in script
+
+
 def test_dashboard_exposes_dedicated_three_item_pilot_actions() -> None:
     html = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
 
