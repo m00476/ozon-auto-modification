@@ -12,6 +12,7 @@ class SubmissionState(StrEnum):
     RUNNING = "running"
     STOP_REQUESTED = "stop_requested"
     COMPLETED = "completed"
+    COMPLETED_WITH_FAILURES = "completed_with_failures"
     STOPPED = "stopped"
     STOPPED_UNCERTAIN = "stopped_uncertain"
 

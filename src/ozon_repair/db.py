@@ -23,6 +23,8 @@ def create_connection_factory(
 def migrate(connection: sqlite3.Connection) -> None:
     connection.execute("PRAGMA foreign_keys=ON")
     version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if version < 10 and connection.in_transaction:
+        raise RuntimeError("cannot migrate while connection has an active transaction")
     if version < 1:
         connection.executescript(
             """
@@ -512,3 +514,67 @@ def migrate(connection: sqlite3.Connection) -> None:
         except Exception:
             connection.rollback()
             raise
+        version = 9
+    if version < 10:
+        connection.execute("PRAGMA foreign_keys=OFF")
+        try:
+            connection.executescript(
+                """
+                BEGIN;
+                CREATE TABLE submission_runs_v10 (
+                    id INTEGER PRIMARY KEY,
+                    review_batch_id INTEGER NOT NULL
+                        REFERENCES candidate_review_batches(id),
+                    account_id INTEGER NOT NULL REFERENCES accounts(id),
+                    shop_id INTEGER NOT NULL REFERENCES shops(id),
+                    candidate_digest TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN (
+                        'canary_running', 'awaiting_canary_confirmation',
+                        'running', 'stop_requested', 'completed',
+                        'completed_with_failures', 'stopped', 'stopped_uncertain'
+                    )),
+                    canary_task_id INTEGER REFERENCES repair_tasks(id),
+                    stop_requested INTEGER NOT NULL DEFAULT 0
+                        CHECK(stop_requested IN (0, 1)),
+                    confirmed_by TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    canary_confirmed_at TEXT,
+                    completed_at TEXT,
+                    last_error_type TEXT,
+                    last_error_message TEXT
+                );
+                INSERT INTO submission_runs_v10
+                    (id, review_batch_id, account_id, shop_id, candidate_digest,
+                     state, canary_task_id, stop_requested, confirmed_by,
+                     created_at, updated_at, canary_confirmed_at, completed_at,
+                     last_error_type, last_error_message)
+                SELECT id, review_batch_id, account_id, shop_id, candidate_digest,
+                       state, canary_task_id, stop_requested, confirmed_by,
+                       created_at, updated_at, canary_confirmed_at, completed_at,
+                       last_error_type, last_error_message
+                FROM submission_runs;
+                DROP TABLE submission_runs;
+                ALTER TABLE submission_runs_v10 RENAME TO submission_runs;
+                CREATE UNIQUE INDEX submission_runs_active_shop_idx
+                    ON submission_runs(shop_id)
+                    WHERE state IN (
+                        'canary_running', 'awaiting_canary_confirmation',
+                        'running', 'stop_requested'
+                    );
+                CREATE INDEX submission_runs_review_batch_idx
+                    ON submission_runs(review_batch_id, id);
+                """
+            )
+            violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise sqlite3.IntegrityError(
+                    f"submission migration has foreign-key violations: {violations!r}"
+                )
+            connection.execute("PRAGMA user_version=10")
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.execute("PRAGMA foreign_keys=ON")

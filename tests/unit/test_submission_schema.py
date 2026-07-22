@@ -116,11 +116,56 @@ def _replace_with_v3_submission_schema(connection: sqlite3.Connection) -> None:
     connection.execute("PRAGMA foreign_keys=ON")
 
 
+def _replace_with_v9_submission_runs_schema(connection: sqlite3.Connection) -> None:
+    connection.commit()
+    connection.execute("PRAGMA foreign_keys=OFF")
+    connection.executescript(
+        """
+        BEGIN;
+        DROP TABLE submission_runs;
+        CREATE TABLE submission_runs (
+            id INTEGER PRIMARY KEY,
+            review_batch_id INTEGER NOT NULL
+                REFERENCES candidate_review_batches(id),
+            account_id INTEGER NOT NULL REFERENCES accounts(id),
+            shop_id INTEGER NOT NULL REFERENCES shops(id),
+            candidate_digest TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state IN (
+                'canary_running', 'awaiting_canary_confirmation',
+                'running', 'stop_requested', 'completed', 'stopped',
+                'stopped_uncertain'
+            )),
+            canary_task_id INTEGER REFERENCES repair_tasks(id),
+            stop_requested INTEGER NOT NULL DEFAULT 0
+                CHECK(stop_requested IN (0, 1)),
+            confirmed_by TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            canary_confirmed_at TEXT,
+            completed_at TEXT,
+            last_error_type TEXT,
+            last_error_message TEXT
+        );
+        CREATE UNIQUE INDEX submission_runs_active_shop_idx
+            ON submission_runs(shop_id)
+            WHERE state IN (
+                'canary_running', 'awaiting_canary_confirmation',
+                'running', 'stop_requested'
+            );
+        CREATE INDEX submission_runs_review_batch_idx
+            ON submission_runs(review_batch_id, id);
+        PRAGMA user_version=9;
+        COMMIT;
+        """
+    )
+    connection.execute("PRAGMA foreign_keys=ON")
+
+
 def test_migration_adds_submission_tables_and_active_shop_guard(tmp_path) -> None:  # type: ignore[no-untyped-def]
     factory = create_connection_factory(tmp_path / "repair.sqlite3")
     with closing(factory()) as connection, connection:
         migrate(connection)
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
         names = {
             row[0]
             for row in connection.execute(
@@ -204,7 +249,7 @@ def test_v4_preserves_history_and_allows_same_batch_retry(tmp_path) -> None:  # 
 
         migrate(connection)
 
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
         assert tuple(
             connection.execute(
                 """SELECT state, stop_requested, completed_at, last_error_type,
@@ -267,3 +312,98 @@ def test_submission_migration_is_idempotent() -> None:
         "WHERE name LIKE 'submission_%' ORDER BY type, name"
     ).fetchall()
     assert after == before
+
+
+def test_v10_preserves_valid_submission_run_and_allows_partial_completion(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    factory = create_connection_factory(tmp_path / "repair.sqlite3")
+    with closing(factory()) as connection, connection:
+        migrate(connection)
+        _seed_review_batches(connection)
+        _replace_with_v9_submission_runs_schema(connection)
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_run(
+                connection,
+                batch_id=1,
+                digest="digest-1",
+                state="completed_with_failures",
+            )
+        _insert_run(
+            connection,
+            batch_id=1,
+            digest="digest-1",
+            state="completed",
+        )
+        connection.commit()
+
+        migrate(connection)
+
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert tuple(
+            connection.execute(
+                """SELECT review_batch_id, account_id, shop_id, candidate_digest, state
+                   FROM submission_runs WHERE id=1"""
+            ).fetchone()
+        ) == (1, 1, 1, "digest-1", "completed")
+        connection.execute(
+            "UPDATE submission_runs SET state='completed_with_failures' WHERE id=1"
+        )
+        _insert_run(
+            connection,
+            batch_id=2,
+            digest="digest-2",
+            state="running",
+        )
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_v10_migration_rolls_back_when_foreign_key_check_fails(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    factory = create_connection_factory(tmp_path / "repair.sqlite3")
+    with closing(factory()) as connection, connection:
+        migrate(connection)
+        _seed_review_batches(connection)
+        _replace_with_v9_submission_runs_schema(connection)
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute(
+            """INSERT INTO submission_runs
+               (review_batch_id, account_id, shop_id, candidate_digest, state,
+                created_at, updated_at)
+               VALUES (1, 999, 1, 'digest-1', 'completed',
+                       '2026-07-15T00:00:00+00:00',
+                       '2026-07-15T00:00:00+00:00')"""
+        )
+        connection.commit()
+        connection.execute("PRAGMA foreign_keys=ON")
+
+        with pytest.raises(sqlite3.IntegrityError):
+            migrate(connection)
+
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "UPDATE submission_runs SET state='completed_with_failures' WHERE id=1"
+            )
+
+
+def test_migrate_rejects_active_transaction_before_schema_changes(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    factory = create_connection_factory(tmp_path / "repair.sqlite3")
+    with closing(factory()) as connection, connection:
+        migrate(connection)
+        _seed_review_batches(connection)
+        _replace_with_v9_submission_runs_schema(connection)
+        connection.execute("BEGIN")
+
+        with pytest.raises(RuntimeError, match="active transaction"):
+            migrate(connection)
+
+        assert connection.in_transaction
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
+        connection.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_run(
+                connection,
+                batch_id=1,
+                digest="digest-1",
+                state="completed_with_failures",
+            )
