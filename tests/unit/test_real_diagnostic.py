@@ -341,7 +341,7 @@ async def test_remote_readback_retries_until_the_new_title_is_visible() -> None:
             snapshot(),
             snapshot(),
             snapshot(),
-            snapshot(title="袩械薪邪谢褘", moderation="under_review"),
+            snapshot(title=str(TARGET["new_name"]), moderation="under_review"),
         ),
         observer_factory=Observer,
         on_diagnostic_observed=observed.append,
@@ -352,7 +352,7 @@ async def test_remote_readback_retries_until_the_new_title_is_visible() -> None:
     result = await submitter.run(**TARGET)
 
     verification = observed[0]["verification"]
-    assert result.after.title == "袩械薪邪谢褘"
+    assert result.after.title == str(TARGET["new_name"])
     assert verification["attempt_count"] == 3
     assert verification["read_failure_count"] == 0
     assert verification["terminal_reason"] == "verified"
@@ -374,7 +374,7 @@ async def test_remote_readback_retries_after_a_transient_snapshot_failure() -> N
         snapshot_reader=SequencedSnapshotReader(
             snapshot(),
             PageChanged("verification page changed"),
-            snapshot(title="袩械薪邪谢褘", moderation="under_review"),
+            snapshot(title=str(TARGET["new_name"]), moderation="under_review"),
         ),
         observer_factory=Observer,
         on_diagnostic_observed=observed.append,
