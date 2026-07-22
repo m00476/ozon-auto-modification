@@ -30,9 +30,8 @@ from ozon_repair.ozon.transport import (
     RateLimited,
     ServerUnavailable,
 )
-from ozon_repair.repair.browser_requests import BrowserRequestTransport
 from ozon_repair.repair.real_diagnostic import RealTitleSubmitter
-from ozon_repair.repair.worker import RepairWorker, SubmissionResult
+from ozon_repair.repair.worker import SubmissionResult
 from ozon_repair.repositories.accounts import AccountRepository
 from ozon_repair.repositories.errors import ProductErrorRepository
 from ozon_repair.repositories.submissions import SubmissionConflict, SubmissionRepository
@@ -139,22 +138,12 @@ class _ManagedSubmissionWorker:
         inner_error: BaseException | None = None
         if first_cancel is None:
             try:
-                if self.real_contract_diagnostic:
-                    worker = RealTitleSubmitter(
-                        page=page,
-                        verify_company=self.verify_company,
-                        on_submission_started=self.hooks.submission_started,
-                        on_diagnostic_observed=self.hooks.diagnostic_observed,
-                    )
-                else:
-                    transport = BrowserRequestTransport(page)
-                    worker = RepairWorker(
-                        page=page,
-                        verify_company=self.verify_company,
-                        request_transport=transport,
-                        on_draft_saved=self.hooks.draft_saved,
-                        on_submission_started=self.hooks.submission_started,
-                    )
+                worker = RealTitleSubmitter(
+                    page=page,
+                    verify_company=self.verify_company,
+                    on_submission_started=self.hooks.submission_started,
+                    on_diagnostic_observed=self.hooks.diagnostic_observed,
+                )
                 result = await worker.submit(
                     item_id=item_id,
                     expected_old_name=expected_old_name,

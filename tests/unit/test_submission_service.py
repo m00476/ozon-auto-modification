@@ -7,7 +7,10 @@ from ozon_repair.browser.shop_context import CompanyMismatch
 from ozon_repair.domain.models import ScanTarget, TaskStatus
 from ozon_repair.repair.browser_requests import ResponseContractMismatch
 from ozon_repair.repair.input_evidence import InputStabilityFailed
-from ozon_repair.repair.real_diagnostic import RealSubmissionOutcomeUnknown
+from ozon_repair.repair.real_diagnostic import (
+    RealSubmissionOutcomeUnknown,
+    RealTitleSubmitter,
+)
 from ozon_repair.repair.worker import (
     ConcurrentEdit,
     InvalidTitle,
@@ -502,6 +505,50 @@ async def test_batch_continues_after_business_failure() -> None:
 
     assert [call[0] for call in worker.calls] == [1, 2, 3]
     assert repository.failure_decisions[0] == (1, "InvalidTitle", True)
+    assert result.run.state is SubmissionState.COMPLETED_WITH_FAILURES
+
+
+@pytest.mark.asyncio
+async def test_direct_submitter_preclick_timeout_allows_bounded_batch_to_continue() -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=3)
+
+    class TimeoutBeforeClickPage:
+        def __init__(self) -> None:
+            self.submit_clicks = 0
+
+        async def goto(self, url: str, *, wait_until: str) -> None:
+            assert "item-1" in url
+            assert wait_until == "domcontentloaded"
+            raise TimeoutError("edit page navigation timed out")
+
+    page = TimeoutBeforeClickPage()
+    succeeding_worker = FakeWorker({})
+    factory_calls = 0
+
+    def worker_factory(target: ScanTarget, hooks: SubmissionHooks):
+        nonlocal factory_calls
+        assert target == ScanTarget(1, 1)
+        factory_calls += 1
+        if factory_calls == 1:
+            return RealTitleSubmitter(
+                page=page,
+                verify_company=lambda company_id: None,
+            )
+        succeeding_worker.hooks = hooks
+        return succeeding_worker
+
+    service = SubmissionService(
+        repository=repository,  # type: ignore[arg-type]
+        worker_factory=worker_factory,
+        company_id_for_target=lambda target: "company-1",
+        redact=lambda value: value,
+    )
+
+    result = await service.run_batch(1)
+
+    assert page.submit_clicks == 0
+    assert succeeding_worker.calls == [(2, "company-1"), (3, "company-1")]
+    assert repository.failure_decisions == [(1, "PreclickPageChanged", True)]
     assert result.run.state is SubmissionState.COMPLETED_WITH_FAILURES
 
 

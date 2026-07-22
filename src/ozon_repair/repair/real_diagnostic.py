@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from ozon_repair.repair.contract_observer import (
     ContractSample,
@@ -24,6 +25,7 @@ from ozon_repair.repair.worker import (
     ConcurrentEdit,
     InvalidTitle,
     PageChanged,
+    PreclickPageChanged,
     SubmissionResult,
 )
 
@@ -227,24 +229,27 @@ class RealTitleSubmitter:
     ) -> RealDiagnosticResult:
         await self._verify_target_company(company_id)
         edit_url = f"{self._seller_base_url}/app/products/{item_id}/edit/general-info"
-        await self._page.goto(edit_url, wait_until="domcontentloaded")
-        before = await self._snapshot_reader.read(self._page, item_id=item_id)
-        self._validate_preflight(
-            before,
-            offer_id=offer_id,
-            expected_old_name=expected_old_name,
-            new_name=new_name,
-        )
-        name_input = self._page.get_by_label("名称", exact=True)
-        await name_input.wait_for(state="visible")
-        submit_button = self._page.get_by_role(
-            "button",
-            name=re.compile("发送进行审核"),
-            exact=True,
-        )
-        await submit_button.wait_for(state="visible")
-        if await submit_button.count() != 1:
-            raise PageChanged("expected exactly one review submission action")
+        try:
+            await self._page.goto(edit_url, wait_until="domcontentloaded")
+            before = await self._snapshot_reader.read(self._page, item_id=item_id)
+            self._validate_preflight(
+                before,
+                offer_id=offer_id,
+                expected_old_name=expected_old_name,
+                new_name=new_name,
+            )
+            name_input = self._page.get_by_label("名称", exact=True)
+            await name_input.wait_for(state="visible")
+            submit_button = self._page.get_by_role(
+                "button",
+                name=re.compile("发送进行审核"),
+                exact=True,
+            )
+            await submit_button.wait_for(state="visible")
+            if await submit_button.count() != 1:
+                raise PageChanged("expected exactly one review submission action")
+        except (TimeoutError, PlaywrightTimeoutError, PageChanged) as error:
+            raise PreclickPageChanged(str(error)) from error
 
         observer = self._observer_factory(self._page)
         click_error: BaseException | None = None

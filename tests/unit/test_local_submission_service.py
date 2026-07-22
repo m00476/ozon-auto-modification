@@ -115,10 +115,12 @@ class FakeSubmissionSessions:
     ) -> None:
         self.context = context
         self.close_error = close_error
+        self.activation_calls: list[int] = []
         self.close_calls: list[int] = []
 
     async def get_or_activate(self, *, account_id: int) -> FakeSubmissionContext:
         assert account_id == 1
+        self.activation_calls.append(account_id)
         return self.context
 
     async def close(self, *, account_id: int) -> None:
@@ -240,7 +242,7 @@ async def _production_submission_service(
     observer = FakeCompanyObserver()
     workers = InnerWorkerFactory()
     transports = TransportFactory()
-    monkeypatch.setattr(services_module, "RepairWorker", workers)
+    monkeypatch.setattr(services_module, "RepairWorker", workers, raising=False)
     monkeypatch.setattr(services_module, "RealTitleSubmitter", workers)
     monkeypatch.setattr(
         services_module,
@@ -298,6 +300,60 @@ async def test_diagnostic_mode_uses_direct_submitter_without_request_transport(
     assert len(workers.instances) == 1
     assert workers.instances[0].offer_ids == ["offer-1"]
     assert transports.instances == []
+
+
+@pytest.mark.asyncio
+async def test_formal_mode_uses_direct_submitter_from_managed_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    control_page = FakeControlPage()
+    context = FakeSubmissionContext(control_page)
+    sessions = FakeSubmissionSessions(context)
+    observer = FakeCompanyObserver()
+    submitters = InnerWorkerFactory()
+
+    def forbidden_constructor(*args: object, **kwargs: object) -> object:
+        raise AssertionError("legacy submission construction is forbidden in formal mode")
+
+    monkeypatch.setattr(
+        services_module,
+        "RepairWorker",
+        forbidden_constructor,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        services_module,
+        "BrowserRequestTransport",
+        forbidden_constructor,
+        raising=False,
+    )
+    monkeypatch.setattr(services_module, "RealTitleSubmitter", submitters)
+    local = LocalSubmissionService(
+        repository=object(),  # type: ignore[arg-type]
+        accounts=FakeSubmissionAccounts(),  # type: ignore[arg-type]
+        sessions=sessions,  # type: ignore[arg-type]
+        observer=observer,
+    )
+    core = await local._service_for(ScanTarget(1, 9))
+    hooks = _hooks()
+    worker = core._worker_factory(ScanTarget(1, 9), hooks)  # type: ignore[attr-defined]
+
+    result = await worker.submit(
+        item_id="item-1",
+        offer_id="offer-1",
+        expected_old_name="Old",
+        new_name="New",
+        company_id="company-1",
+    )
+
+    assert result is SubmissionResult.ACCEPTED
+    assert sessions.activation_calls == [1]
+    assert len(submitters.instances) == 1
+    submitter = submitters.instances[0]
+    assert submitter.page is context.new_pages[0]
+    assert submitter.on_submission_started is hooks.submission_started
+    assert submitter.on_diagnostic_observed is hooks.diagnostic_observed
+    assert submitter.offer_ids == ["offer-1"]
 
 
 @pytest.mark.asyncio
@@ -1171,7 +1227,7 @@ async def test_active_canary_rejects_confirmation_before_browser_access() -> Non
 
 
 @pytest.mark.asyncio
-async def test_each_item_owns_a_distinct_page_and_transport(
+async def test_each_item_owns_a_distinct_page_and_direct_submitter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (
@@ -1201,10 +1257,9 @@ async def test_each_item_owns_a_distinct_page_and_transport(
 
     assert len(context.new_pages) == 2
     assert context.new_pages[0] is not context.new_pages[1]
-    assert transports.pages == context.new_pages
-    assert transports.instances[0] is not transports.instances[1]
+    assert transports.instances == []
     assert [worker.page for worker in workers.instances] == context.new_pages
-    assert [worker.transport for worker in workers.instances] == transports.instances
+    assert [worker.transport for worker in workers.instances] == [None, None]
     assert [page.close_calls for page in context.new_pages] == [1, 1]
     assert control_page.route_calls == 0
     assert control_page.unroute_calls == 0
@@ -1214,7 +1269,7 @@ async def test_each_item_owns_a_distinct_page_and_transport(
 
 
 @pytest.mark.asyncio
-async def test_confirmed_batch_public_path_owns_distinct_pages_and_transports(
+async def test_confirmed_batch_public_path_owns_distinct_pages_and_direct_submitters(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repository = SuccessfulBatchRepository()
@@ -1239,10 +1294,9 @@ async def test_confirmed_batch_public_path_owns_distinct_pages_and_transports(
     assert repository.submitted == [2, 3]
     assert len(context.new_pages) == 2
     assert context.new_pages[0] is not context.new_pages[1]
-    assert transports.pages == context.new_pages
-    assert transports.instances[0] is not transports.instances[1]
+    assert transports.instances == []
     assert [worker.page for worker in workers.instances] == context.new_pages
-    assert [worker.transport for worker in workers.instances] == transports.instances
+    assert [worker.transport for worker in workers.instances] == [None, None]
     assert [page.close_calls for page in context.new_pages] == [1, 1]
     assert control_page.route_calls == 0
     assert control_page.unroute_calls == 0

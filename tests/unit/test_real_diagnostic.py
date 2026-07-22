@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import pytest
 from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from ozon_repair.repair.contract_observer import ContractEvent, ContractSample
 from ozon_repair.repair.input_evidence import InputStabilityFailed
@@ -15,7 +16,7 @@ from ozon_repair.repair.real_diagnostic import (
     RealSubmissionOutcomeUnknown,
     RealTitleSubmitter,
 )
-from ozon_repair.repair.worker import PageChanged, SubmissionResult
+from ozon_repair.repair.worker import PageChanged, PreclickPageChanged, SubmissionResult
 
 OLD_TITLE = "Милый бант Котенок Карандаш Сумка Портативная"
 TARGET = {
@@ -196,6 +197,7 @@ class Page:
         self.closed = False
         self.waits: list[int] = []
         self.goto_count = 0
+        self.goto_error: Exception | None = None
         self.wait_hook = None
         self.wait_error: Exception | None = None
         self.wait_blocks = False
@@ -211,6 +213,8 @@ class Page:
     async def goto(self, url: str, *, wait_until: str) -> None:
         assert wait_until == "domcontentloaded"
         self.goto_count += 1
+        if self.goto_error is not None:
+            raise self.goto_error
         self.url = url
 
     def get_by_label(self, label: str, *, exact: bool) -> NameInput:
@@ -1256,6 +1260,40 @@ async def test_preflight_identity_mismatch_fails_before_edit_or_click() -> None:
 
 
 @pytest.mark.asyncio
+async def test_preclick_navigation_timeout_is_normalized_before_submit_click() -> None:
+    page = Page()
+    page.goto_error = TimeoutError("edit page navigation timed out")
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(snapshot()),
+        observer_factory=Observer,
+    )
+
+    with pytest.raises(PreclickPageChanged, match="navigation timed out"):
+        await submitter.run(**TARGET)
+
+    assert page.submit_clicks == 0
+
+
+@pytest.mark.asyncio
+async def test_preclick_navigation_playwright_timeout_is_normalized_before_submit_click() -> None:
+    page = Page()
+    page.goto_error = PlaywrightTimeoutError("playwright navigation timed out")
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(snapshot()),
+        observer_factory=Observer,
+    )
+
+    with pytest.raises(PreclickPageChanged, match="playwright navigation timed out"):
+        await submitter.run(**TARGET)
+
+    assert page.submit_clicks == 0
+
+
+@pytest.mark.asyncio
 async def test_duplicate_submit_actions_fail_before_edit() -> None:
     page = Page()
     page.submit_button_count = 2
@@ -1266,7 +1304,7 @@ async def test_duplicate_submit_actions_fail_before_edit() -> None:
         observer_factory=Observer,
     )
 
-    with pytest.raises(PageChanged, match="exactly one review submission action"):
+    with pytest.raises(PreclickPageChanged, match="exactly one review submission action"):
         await submitter.run(**TARGET)
 
     assert page.name_clicks == 0
