@@ -38,7 +38,7 @@ def diagnostic_page_server(
     state: dict[str, object] = {
         "title": OLD_TITLE,
         "under_review": False,
-        "update_started": False,
+        "edit_get_count": 0,
         "readback_titles": [],
         "writes": [],
     }
@@ -46,7 +46,8 @@ def diagnostic_page_server(
     @app.get("/app/products/{item_id}/edit/general-info", response_class=HTMLResponse)
     async def edit_page(item_id: str) -> str:
         assert item_id == ITEM_ID
-        if state["update_started"]:
+        state["edit_get_count"] += 1
+        if state["edit_get_count"] > 1:
             state["readback_titles"].append(state["title"])  # type: ignore[union-attr]
         moderation = "<p id='moderation'>审核中</p>" if state["under_review"] else ""
         return f"""<!doctype html>
@@ -120,7 +121,6 @@ def diagnostic_page_server(
     async def update(request: Request) -> dict[str, object]:
         payload = await request.json()
         state["writes"].append(("/api/v1/item/update", payload))  # type: ignore[union-attr]
-        state["update_started"] = True
         if update_delay_seconds:
             await asyncio.sleep(update_delay_seconds)
         if persist_update:
@@ -136,9 +136,7 @@ def diagnostic_page_server(
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
-    )
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     for _ in range(100):
@@ -275,9 +273,7 @@ async def test_remote_mismatch_is_uncertain_without_second_click() -> None:
 
             await asyncio.sleep(0.1)
             assert await page.evaluate("window.submitClicks") == 1
-            assert [path for path, _ in state["writes"]].count(
-                "/api/v1/item/update"
-            ) == 1
+            assert [path for path, _ in state["writes"]].count("/api/v1/item/update") == 1
         await browser.close()
 
 
@@ -311,9 +307,7 @@ async def test_delayed_update_is_reconciled_while_contract_listener_stays_open()
 
             assert result.after.title == NEW_TITLE
             assert [path for path, _ in state["writes"]].count("/api/v1/item/update") == 1
-            assert [path for path, _ in state["writes"]].count(
-                "/api/draft_storage/complete"
-            ) == 1
+            assert [path for path, _ in state["writes"]].count("/api/draft_storage/complete") == 1
             readback_titles = state["readback_titles"]
             assert OLD_TITLE in readback_titles
             assert NEW_TITLE in readback_titles
