@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import json
 from dataclasses import dataclass
@@ -22,8 +23,14 @@ class EventResponse:
     url: str
     status: int
     body: object
+    started: asyncio.Event | None = None
+    release: asyncio.Event | None = None
 
     async def json(self) -> object:
+        if self.started is not None:
+            self.started.set()
+        if self.release is not None:
+            await self.release.wait()
         return self.body
 
 
@@ -182,3 +189,51 @@ async def test_observer_marks_malformed_or_non_object_payload_without_leaking_it
     assert event["payload_kind"] == "unparsed"
     assert event["payload_keys"] == []
     assert "not-json-secret" not in json.dumps(event)
+
+
+@pytest.mark.asyncio
+async def test_observer_drains_pending_response_tasks_before_detaching() -> None:
+    page = EventPage()
+    observer = RealContractObserver(page)
+    request = EventRequest(
+        method="POST",
+        url="https://seller.ozon.ru/api/v1/item/update",
+        headers={},
+        post_data_json={"item_id": "5481494754", "name": "candidate"},
+    )
+    started = asyncio.Event()
+    release = asyncio.Event()
+    response = EventResponse(
+        request=request,
+        url=request.url,
+        status=200,
+        body={"item_id": "5481494754"},
+        started=started,
+        release=release,
+    )
+    externally_owned_task: asyncio.Task[object] | None = None
+
+    async def release_later() -> None:
+        await asyncio.sleep(0.02)
+        release.set()
+
+    release_task: asyncio.Task[None] | None = None
+    try:
+        async with observer.observe() as sample:
+            callback = page.listeners["response"][0]
+            result = callback(response)  # type: ignore[operator]
+            if inspect.isawaitable(result):
+                externally_owned_task = asyncio.create_task(result)
+            await asyncio.wait_for(started.wait(), timeout=0.2)
+            release_task = asyncio.create_task(release_later())
+
+        events = sample.to_evidence()["events"]
+        assert events[0]["kind"] == "response"
+        assert events[0]["status"] == 200
+        assert page.listener_count() == 0
+    finally:
+        release.set()
+        if release_task is not None:
+            await release_task
+        if externally_owned_task is not None:
+            await externally_owned_task

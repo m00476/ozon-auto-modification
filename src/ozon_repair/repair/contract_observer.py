@@ -1,5 +1,6 @@
 """Passive, redacted observation of live Ozon mutating browser traffic."""
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -83,13 +84,16 @@ class RealContractObserver:
     @asynccontextmanager
     async def observe(self) -> AsyncIterator[ContractSample]:
         sample = ContractSample()
+        pending_responses: set[asyncio.Task[None]] = set()
         self._sequence = 0
 
         def on_request(request: Any) -> None:
             self._append_request(sample, request)
 
-        async def on_response(response: Any) -> None:
-            await self._append_response(sample, response)
+        def on_response(response: Any) -> None:
+            pending_responses.add(
+                asyncio.create_task(self._append_response(sample, response))
+            )
 
         def on_request_failed(request: Any) -> None:
             self._append_request_failed(sample, request)
@@ -106,6 +110,14 @@ class RealContractObserver:
         finally:
             for event, callback in listeners.items():
                 self._page.remove_listener(event, callback)
+            if pending_responses:
+                try:
+                    await asyncio.gather(*pending_responses)
+                except BaseException:
+                    for task in pending_responses:
+                        task.cancel()
+                    await asyncio.gather(*pending_responses, return_exceptions=True)
+                    raise
 
     def _append_request(self, sample: ContractSample, request: Any) -> None:
         method = str(request.method).upper()

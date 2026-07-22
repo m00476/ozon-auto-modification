@@ -1,4 +1,5 @@
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
@@ -153,6 +154,8 @@ class Context:
         self.verification_wait_error: Exception | None = None
         self.verification_wait_blocks = False
         self.verification_close_error: Exception | None = None
+        self.verification_close_hook = None
+        self.verification_close_blocks = False
         self.new_page_error: Exception | None = None
 
     async def new_page(self) -> "Page":
@@ -163,6 +166,8 @@ class Context:
         page.wait_error = self.verification_wait_error
         page.wait_blocks = self.verification_wait_blocks
         page.close_error = self.verification_close_error
+        page.close_hook = self.verification_close_hook
+        page.close_blocks = self.verification_close_blocks
         self.verification_pages.append(page)
         return page
 
@@ -188,6 +193,9 @@ class Page:
         self.wait_error: Exception | None = None
         self.wait_blocks = False
         self.close_error: Exception | None = None
+        self.close_hook = None
+        self.close_blocks = False
+        self.close_cancelled = False
 
     async def goto(self, url: str, *, wait_until: str) -> None:
         assert wait_until == "domcontentloaded"
@@ -217,6 +225,14 @@ class Page:
 
     async def close(self) -> None:
         self.closed = True
+        if self.close_hook is not None:
+            self.close_hook()
+        if self.close_blocks:
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                self.close_cancelled = True
+                raise
         if self.close_error is not None:
             raise self.close_error
 
@@ -610,7 +626,7 @@ async def test_remote_readback_does_not_count_close_failures_as_read_failures() 
 
 
 @pytest.mark.asyncio
-async def test_remote_readback_close_failure_does_not_override_verified_result() -> None:
+async def test_remote_readback_close_failure_downgrades_verified_result() -> None:
     page = Page()
     page.context.verification_close_error = RuntimeError("close bug")
     observed: list[dict[str, object]] = []
@@ -625,9 +641,11 @@ async def test_remote_readback_close_failure_does_not_override_verified_result()
         on_diagnostic_observed=observed.append,
     )
 
-    result = await submitter.run(**TARGET)
+    with pytest.raises(RealSubmissionOutcomeUnknown, match="incomplete"):
+        await submitter.run(**TARGET)
 
-    assert result.after.title == str(TARGET["new_name"])
+    assert observed[0]["outcome"] == "uncertain"
+    assert observed[0]["verification"]["terminal_reason"] == "remote_state_incomplete"
     assert observed[0]["verification"]["read_failure_count"] == 0
     assert page.context.verification_pages[0].closed is True
     assert page.submit_clicks == 1
@@ -640,6 +658,7 @@ async def test_final_ack_before_timeout_survives_an_unexpected_close_failure() -
     page.context.verification_wait_hook = observer.add_acknowledgements
     page.context.verification_wait_blocks = True
     page.context.verification_close_error = RuntimeError("close bug")
+    observed: list[dict[str, object]] = []
     submitter = RealTitleSubmitter(
         page=page,
         verify_company=verify_company,
@@ -648,21 +667,120 @@ async def test_final_ack_before_timeout_survives_an_unexpected_close_failure() -
             snapshot(title=str(TARGET["new_name"]), moderation="under_review"),
         ),
         observer_factory=lambda _: observer,
+        on_diagnostic_observed=observed.append,
         reconciliation_timeout_ms=10,
         reconciliation_interval_ms=10,
     )
 
-    result = await submitter.run(**TARGET)
+    with pytest.raises(RealSubmissionOutcomeUnknown, match="incomplete"):
+        await submitter.run(**TARGET)
 
-    assert result.after.title == str(TARGET["new_name"])
+    assert observed[0]["outcome"] == "uncertain"
+    assert observed[0]["verification"]["terminal_reason"] == "remote_state_incomplete"
     assert page.context.verification_pages[0].closed is True
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_provisional_verification_is_downgraded_by_final_invalid_ack() -> None:
+    page = Page()
+    observer = Observer(page)
+    page.context.verification_close_hook = lambda: observer.sample.events.append(
+        observer._accepted_events()[2]
+    )
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(
+            snapshot(),
+            snapshot(title=str(TARGET["new_name"]), moderation="under_review"),
+        ),
+        observer_factory=lambda _: observer,
+        on_diagnostic_observed=observed.append,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown, match="acknowledgements"):
+        await submitter.run(**TARGET)
+
+    verification = observed[0]["verification"]
+    assert verification["terminal_reason"] == "required_acknowledgements_missing"
+    assert verification["acknowledgements"] == {
+        "update_ack": False,
+        "complete_ack": True,
+    }
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_ack_added_during_cleanup_cannot_upgrade_an_expired_window() -> None:
+    page = Page()
+    observer = DelayedAcknowledgementObserver(page)
+    page.context.verification_wait_blocks = True
+    page.context.verification_close_hook = observer.add_acknowledgements
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(
+            snapshot(),
+            snapshot(title=str(TARGET["new_name"]), moderation="under_review"),
+        ),
+        observer_factory=lambda _: observer,
+        on_diagnostic_observed=observed.append,
+        reconciliation_timeout_ms=20,
+        reconciliation_interval_ms=20,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown, match="acknowledgements"):
+        await submitter.run(**TARGET)
+
+    verification = observed[0]["verification"]
+    assert verification["terminal_reason"] == "required_acknowledgements_missing"
+    assert verification["acknowledgements"] == {
+        "update_ack": False,
+        "complete_ack": False,
+    }
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_blocking_close_is_bounded_and_cannot_preserve_success() -> None:
+    page = Page()
+    page.context.verification_close_blocks = True
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SnapshotReader(
+            snapshot(),
+            snapshot(title=str(TARGET["new_name"]), moderation="under_review"),
+        ),
+        observer_factory=Observer,
+        on_diagnostic_observed=observed.append,
+        reconciliation_timeout_ms=50,
+        reconciliation_interval_ms=50,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown, match="incomplete"):
+        await asyncio.wait_for(submitter.run(**TARGET), timeout=0.2)
+
+    verification_page = page.context.verification_pages[0]
+    verification = observed[0]["verification"]
+    assert verification["terminal_reason"] == "remote_state_incomplete"
+    assert verification["elapsed_ms"] < 200
+    assert verification_page.close_cancelled is True
+    assert not any(
+        task.get_name() == "verification-page-close"
+        for task in asyncio.all_tasks()
+    )
     assert page.submit_clicks == 1
 
 
 @pytest.mark.asyncio
 async def test_external_cancellation_is_not_overridden_by_close_failure() -> None:
     page = Page()
-    page.context.verification_close_error = RuntimeError("close bug")
+    page.context.verification_close_blocks = True
     reader = BlockingVerificationReader(snapshot())
     submitter = RealTitleSubmitter(
         page=page,
@@ -675,12 +793,17 @@ async def test_external_cancellation_is_not_overridden_by_close_failure() -> Non
 
     task = asyncio.create_task(submitter.run(**TARGET))
     await asyncio.wait_for(reader.verification_started.wait(), timeout=0.2)
+    cancelled_at = time.monotonic()
     task.cancel()
 
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await asyncio.wait_for(task, timeout=0.2)
 
-    assert page.context.verification_pages[0].closed is True
+    assert (time.monotonic() - cancelled_at) < 0.1
+    assert not any(
+        pending.get_name() == "verification-page-close"
+        for pending in asyncio.all_tasks()
+    )
     assert page.submit_clicks == 1
 
 

@@ -6,7 +6,7 @@ import math
 import re
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from playwright.async_api import Error as PlaywrightError
@@ -69,6 +69,8 @@ class _RemoteReconciliation:
     elapsed_ms: int
     terminal_reason: str
     protected_changes: tuple[str, ...] = ()
+    provisional_verified: bool = False
+    cleanup_completed: bool = True
 
 
 class ProductSnapshotReader:
@@ -293,6 +295,24 @@ class RealTitleSubmitter:
                 contract=contract,
             )
 
+        if reconciliation.provisional_verified:
+            final_acknowledgements = contract_acknowledgements(
+                contract.events,
+                item_id=item_id,
+            )
+            if not final_acknowledgements.accepted:
+                reconciliation = replace(
+                    reconciliation,
+                    acknowledgements=final_acknowledgements,
+                    terminal_reason="required_acknowledgements_missing",
+                )
+            elif reconciliation.cleanup_completed:
+                reconciliation = replace(
+                    reconciliation,
+                    acknowledgements=final_acknowledgements,
+                    terminal_reason="verified",
+                )
+
         evidence = self._evidence(
             before=before,
             after=reconciliation.after,
@@ -377,69 +397,47 @@ class RealTitleSubmitter:
         read_attempt_in_progress = False
         logical_wait_remaining_ms = self._reconciliation_timeout_ms
         timeout = asyncio.timeout(self._reconciliation_timeout_ms / 1_000)
+        primary_error = False
+        cleanup_completed = True
 
         try:
-            async with timeout:
-                try:
-                    verification_page = await self._page.context.new_page()
-                except (PageChanged, PlaywrightError):
-                    verification_page = None
-                if verification_page is not None:
-                    for _ in range(max_attempts):
-                        attempt_count += 1
-                        read_attempt_in_progress = True
-                        try:
-                            await verification_page.goto(
-                                edit_url,
-                                wait_until="domcontentloaded",
-                            )
-                            current = await self._snapshot_reader.read(
-                                verification_page,
-                                item_id=item_id,
-                            )
-                        except (PageChanged, PlaywrightError):
-                            read_failure_count += 1
-                            read_attempt_in_progress = False
-                        else:
-                            read_attempt_in_progress = False
-                            after = current
-                            protected_changes = tuple(
-                                field_name
-                                for field_name in self._PROTECTED_FIELDS
-                                if getattr(before, field_name)
-                                != getattr(current, field_name)
-                            )
-                            if protected_changes:
-                                terminal_reason = "protected_fields_changed"
-                                break
-                            if current.title not in {before.title, new_name}:
-                                terminal_reason = "unexpected_remote_title"
-                                break
-                        acknowledgements = contract_acknowledgements(
-                            contract.events,
-                            item_id=item_id,
-                        )
-                        if (
-                            after is not None
-                            and after.title == new_name
-                            and acknowledgements.accepted
-                        ):
-                            terminal_reason = "verified"
-                            break
-                        wait_ms = 0
-                        if time.monotonic() < deadline:
-                            wait_ms = min(
-                                self._reconciliation_interval_ms,
-                                logical_wait_remaining_ms,
-                            )
-                        if wait_ms > 0:
-                            logical_wait_remaining_ms -= wait_ms
+            try:
+                async with timeout:
+                    try:
+                        verification_page = await self._page.context.new_page()
+                    except (PageChanged, PlaywrightError):
+                        verification_page = None
+                    if verification_page is not None:
+                        for _ in range(max_attempts):
+                            attempt_count += 1
+                            read_attempt_in_progress = True
                             try:
-                                await verification_page.wait_for_timeout(
-                                    wait_ms
+                                await verification_page.goto(
+                                    edit_url,
+                                    wait_until="domcontentloaded",
+                                )
+                                current = await self._snapshot_reader.read(
+                                    verification_page,
+                                    item_id=item_id,
                                 )
                             except (PageChanged, PlaywrightError):
-                                await asyncio.sleep(wait_ms / 1_000)
+                                read_failure_count += 1
+                                read_attempt_in_progress = False
+                            else:
+                                read_attempt_in_progress = False
+                                after = current
+                                protected_changes = tuple(
+                                    field_name
+                                    for field_name in self._PROTECTED_FIELDS
+                                    if getattr(before, field_name)
+                                    != getattr(current, field_name)
+                                )
+                                if protected_changes:
+                                    terminal_reason = "protected_fields_changed"
+                                    break
+                                if current.title not in {before.title, new_name}:
+                                    terminal_reason = "unexpected_remote_title"
+                                    break
                             acknowledgements = contract_acknowledgements(
                                 contract.events,
                                 item_id=item_id,
@@ -451,34 +449,68 @@ class RealTitleSubmitter:
                             ):
                                 terminal_reason = "verified"
                                 break
-        except TimeoutError:
-            if not timeout.expired():
-                raise
-            if read_attempt_in_progress:
-                read_failure_count += 1
-                read_attempt_in_progress = False
+                            wait_ms = 0
+                            if time.monotonic() < deadline:
+                                wait_ms = min(
+                                    self._reconciliation_interval_ms,
+                                    logical_wait_remaining_ms,
+                                )
+                            if wait_ms > 0:
+                                logical_wait_remaining_ms -= wait_ms
+                                try:
+                                    await verification_page.wait_for_timeout(
+                                        wait_ms
+                                    )
+                                except (PageChanged, PlaywrightError):
+                                    await asyncio.sleep(wait_ms / 1_000)
+                                acknowledgements = contract_acknowledgements(
+                                    contract.events,
+                                    item_id=item_id,
+                                )
+                                if (
+                                    after is not None
+                                    and after.title == new_name
+                                    and acknowledgements.accepted
+                                ):
+                                    terminal_reason = "verified"
+                                    break
+            except TimeoutError:
+                if not timeout.expired():
+                    raise
+                if read_attempt_in_progress:
+                    read_failure_count += 1
+                    read_attempt_in_progress = False
+
+            acknowledgements = contract_acknowledgements(
+                contract.events,
+                item_id=item_id,
+            )
+            if not terminal_reason:
+                if after is None:
+                    terminal_reason = "remote_state_unreadable"
+                elif after.title == new_name:
+                    if acknowledgements.accepted:
+                        terminal_reason = "verified"
+                    else:
+                        terminal_reason = "required_acknowledgements_missing"
+                elif after.title == before.title:
+                    terminal_reason = "remote_title_not_updated"
+                else:
+                    terminal_reason = "remote_state_incomplete"
+        except BaseException:
+            primary_error = True
+            raise
         finally:
             if verification_page is not None:
-                try:
-                    await verification_page.close()
-                except Exception:
-                    pass
+                cleanup_completed = await self._close_verification_page(
+                    verification_page,
+                    deadline=deadline,
+                    cancel_immediately=primary_error,
+                )
 
-        acknowledgements = contract_acknowledgements(
-            contract.events,
-            item_id=item_id,
-        )
-        if not terminal_reason:
-            if after is None:
-                terminal_reason = "remote_state_unreadable"
-            elif after.title == new_name and acknowledgements.accepted:
-                terminal_reason = "verified"
-            elif after.title == new_name:
-                terminal_reason = "required_acknowledgements_missing"
-            elif after.title == before.title:
-                terminal_reason = "remote_title_not_updated"
-            else:
-                terminal_reason = "remote_state_incomplete"
+        provisional_verified = terminal_reason == "verified"
+        if provisional_verified and not cleanup_completed:
+            terminal_reason = "remote_state_incomplete"
 
         return _RemoteReconciliation(
             after=after,
@@ -488,7 +520,61 @@ class RealTitleSubmitter:
             elapsed_ms=max(0, int((time.monotonic() - started_at) * 1_000)),
             terminal_reason=terminal_reason,
             protected_changes=protected_changes,
+            provisional_verified=provisional_verified,
+            cleanup_completed=cleanup_completed,
         )
+
+    @staticmethod
+    async def _close_verification_page(
+        verification_page: Any,
+        *,
+        deadline: float,
+        cancel_immediately: bool,
+    ) -> bool:
+        cleanup_task = asyncio.create_task(
+            verification_page.close(),
+            name="verification-page-close",
+        )
+        if cancel_immediately:
+            await asyncio.sleep(0)
+            if cleanup_task.done():
+                result = (await asyncio.gather(
+                    cleanup_task,
+                    return_exceptions=True,
+                ))[0]
+                return not isinstance(result, BaseException)
+            cleanup_task.cancel()
+            await asyncio.gather(cleanup_task, return_exceptions=True)
+            return False
+
+        remaining_seconds = max(0.0, deadline - time.monotonic())
+        if remaining_seconds <= 0:
+            await asyncio.sleep(0)
+            if cleanup_task.done():
+                result = (await asyncio.gather(
+                    cleanup_task,
+                    return_exceptions=True,
+                ))[0]
+                return not isinstance(result, BaseException)
+            cleanup_task.cancel()
+            await asyncio.gather(cleanup_task, return_exceptions=True)
+            return False
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(cleanup_task),
+                timeout=remaining_seconds,
+            )
+        except TimeoutError:
+            cleanup_task.cancel()
+            await asyncio.gather(cleanup_task, return_exceptions=True)
+            return False
+        except asyncio.CancelledError:
+            cleanup_task.cancel()
+            await asyncio.gather(cleanup_task, return_exceptions=True)
+            raise
+        except Exception:
+            return False
+        return True
 
     @staticmethod
     def _validate_preflight(
