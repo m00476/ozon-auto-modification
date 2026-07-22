@@ -503,8 +503,184 @@ def test_continuable_last_failure_completes_run(
         continue_run=True,
     )
 
-    assert completed.state is SubmissionState.COMPLETED
+    assert completed.state is SubmissionState.COMPLETED_WITH_FAILURES
     assert repository.get(run.id).items[-1].state is SubmissionItemState.FAILED
+
+
+def test_stop_request_preserves_completed_run_with_failures(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=10)
+    _canonical_submission_snapshot(database)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_batch(ScanTarget(1, 1), database.batch_id, limit=10)
+    run = repository.create_batch(
+        ScanTarget(1, 1),
+        database.batch_id,
+        limit=10,
+        reviewer_name="Reviewer",
+        expected_selection_digest=preview.selection_digest,
+    )
+    for _ in range(1, 10):
+        item = repository.claim_next(run.id)
+        assert item is not None
+        repository.record_submitted(run.id, item.task_id)
+    last = repository.claim_next(run.id)
+    assert last is not None
+    completed = repository.record_failure(
+        run.id,
+        last.task_id,
+        uncertain=False,
+        error_type="InvalidTitle",
+        error_message="rejected",
+        task_status=TaskStatus.PAGE_CHANGED,
+        continue_run=True,
+    )
+
+    stopped = repository.request_stop(run.id)
+
+    assert stopped.state is SubmissionState.COMPLETED_WITH_FAILURES
+    assert stopped.completed_at == completed.completed_at
+    assert stopped.stop_requested is False
+
+
+def test_last_submitted_item_preserves_earlier_failure_in_completion_state(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=10)
+    _canonical_submission_snapshot(database)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_batch(ScanTarget(1, 1), database.batch_id, limit=10)
+    run = repository.create_batch(
+        ScanTarget(1, 1),
+        database.batch_id,
+        limit=10,
+        reviewer_name="Reviewer",
+        expected_selection_digest=preview.selection_digest,
+    )
+    first = repository.claim_next(run.id)
+    assert first is not None
+    repository.record_failure(
+        run.id,
+        first.task_id,
+        uncertain=False,
+        error_type="InvalidTitle",
+        error_message="rejected",
+        task_status=TaskStatus.PAGE_CHANGED,
+        continue_run=True,
+    )
+    for expected_position in range(2, 11):
+        item = repository.claim_next(run.id)
+        assert item is not None and item.position == expected_position
+        completed = repository.record_submitted(run.id, item.task_id)
+
+    assert completed.state is SubmissionState.COMPLETED_WITH_FAILURES
+
+
+def test_claim_without_pending_items_preserves_failure_completion_state(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=10)
+    _canonical_submission_snapshot(database)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_batch(ScanTarget(1, 1), database.batch_id, limit=10)
+    run = repository.create_batch(
+        ScanTarget(1, 1),
+        database.batch_id,
+        limit=10,
+        reviewer_name="Reviewer",
+        expected_selection_digest=preview.selection_digest,
+    )
+    first = repository.claim_next(run.id)
+    assert first is not None
+    repository.record_failure(
+        run.id,
+        first.task_id,
+        uncertain=False,
+        error_type="InvalidTitle",
+        error_message="rejected",
+        task_status=TaskStatus.PAGE_CHANGED,
+        continue_run=True,
+    )
+    for _ in range(2, 11):
+        item = repository.claim_next(run.id)
+        assert item is not None
+        repository.record_submitted(run.id, item.task_id)
+    with closing(database.factory()) as connection, connection:  # type: ignore[operator]
+        connection.execute(
+            """UPDATE submission_runs
+               SET state=?, completed_at=NULL WHERE id=?""",
+            (SubmissionState.RUNNING, run.id),
+        )
+
+    assert repository.claim_next(run.id) is None
+    assert repository.get(run.id).run.state is SubmissionState.COMPLETED_WITH_FAILURES
+
+
+def test_completed_run_cannot_continue_after_safe_failure(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=10)
+    _canonical_submission_snapshot(database)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_batch(ScanTarget(1, 1), database.batch_id, limit=10)
+    run = repository.create_batch(
+        ScanTarget(1, 1),
+        database.batch_id,
+        limit=10,
+        reviewer_name="Reviewer",
+        expected_selection_digest=preview.selection_digest,
+    )
+    item = repository.claim_next(run.id)
+    assert item is not None
+    with closing(database.factory()) as connection, connection:  # type: ignore[operator]
+        connection.execute(
+            """UPDATE submission_runs
+               SET completed_at='2026-07-22T00:00:00+00:00' WHERE id=?""",
+            (run.id,),
+        )
+
+    stopped = repository.record_failure(
+        run.id,
+        item.task_id,
+        uncertain=False,
+        error_type="InvalidTitle",
+        error_message="rejected",
+        task_status=TaskStatus.PAGE_CHANGED,
+        continue_run=True,
+    )
+
+    assert stopped.state is SubmissionState.STOPPED
+    assert stopped.stop_requested is True
+
+
+def test_submitting_failure_cannot_continue_run(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = _approved_review_database(tmp_path, task_count=10)
+    _canonical_submission_snapshot(database)
+    repository = SubmissionRepository(database.factory)  # type: ignore[arg-type]
+    preview = repository.preview_batch(ScanTarget(1, 1), database.batch_id, limit=10)
+    run = repository.create_batch(
+        ScanTarget(1, 1),
+        database.batch_id,
+        limit=10,
+        reviewer_name="Reviewer",
+        expected_selection_digest=preview.selection_digest,
+    )
+    item = repository.claim_next(run.id)
+    assert item is not None
+    repository.record_submission_started(
+        run.id,
+        item.task_id,
+        {"item_id": item.item_id, "changed_paths": ["title"]},
+    )
+
+    stopped = repository.record_failure(
+        run.id,
+        item.task_id,
+        uncertain=False,
+        error_type="TimeoutError",
+        error_message="outcome unknown",
+        continue_run=True,
+    )
+
+    assert stopped.state is SubmissionState.STOPPED_UNCERTAIN
+    assert stopped.stop_requested is True
 
 
 def test_claim_canary_is_atomic_and_increments_attempts(tmp_path) -> None:  # type: ignore[no-untyped-def]
@@ -1076,8 +1252,17 @@ def _uncertain_verified_pilot(tmp_path):  # type: ignore[no-untyped-def]
             uncertain=True,
             error_type="RealSubmissionOutcomeUnknown",
             error_message="required submission acknowledgements were not observed",
-            continue_run=index < 2,
         )
+        if index < 2:
+            # Reconciliation also supports pilots persisted before SUBMITTING
+            # failures became a hard stop boundary.
+            with closing(database.factory()) as connection, connection:  # type: ignore[operator]
+                connection.execute(
+                    """UPDATE submission_runs
+                       SET state=?, stop_requested=0, completed_at=NULL
+                       WHERE id=?""",
+                    (SubmissionState.RUNNING, run.id),
+                )
     return database, repository, run, tuple(items)
 
 
