@@ -50,6 +50,19 @@ class SnapshotReader:
         return result
 
 
+class SequencedSnapshotReader:
+    def __init__(self, *results: ProductSnapshot | Exception) -> None:
+        self.results = list(results)
+
+    async def read(self, page, *, item_id: str) -> ProductSnapshot:  # type: ignore[no-untyped-def]
+        assert page is not None
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        assert result.item_id == item_id
+        return result
+
+
 class NameInput:
     def __init__(self, page: "Page") -> None:
         self.page = page
@@ -126,9 +139,12 @@ class Page:
         self.submit_button_count = 1
         self.submit_error: Exception | None = None
         self.closed = False
+        self.waits: list[int] = []
+        self.goto_count = 0
 
     async def goto(self, url: str, *, wait_until: str) -> None:
         assert wait_until == "domcontentloaded"
+        self.goto_count += 1
         self.url = url
 
     def get_by_label(self, label: str, *, exact: bool) -> NameInput:
@@ -144,6 +160,7 @@ class Page:
 
     async def wait_for_timeout(self, milliseconds: int) -> None:
         assert milliseconds >= 0
+        self.waits.append(milliseconds)
 
     async def close(self) -> None:
         self.closed = True
@@ -311,6 +328,135 @@ async def test_real_submitter_edits_then_clicks_exactly_once_without_tab() -> No
     assert observed[0]["outcome"] == "accepted"
     assert result.input_evidence["submit_clicked"] is True
     assert result.input_evidence["samples"][-1]["consecutive_matches"] == 5
+
+
+@pytest.mark.asyncio
+async def test_remote_readback_retries_until_the_new_title_is_visible() -> None:
+    page = Page()
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SequencedSnapshotReader(
+            snapshot(),
+            snapshot(),
+            snapshot(),
+            snapshot(title="袩械薪邪谢褘", moderation="under_review"),
+        ),
+        observer_factory=Observer,
+        on_diagnostic_observed=observed.append,
+        reconciliation_timeout_ms=3_000,
+        reconciliation_interval_ms=1_000,
+    )
+
+    result = await submitter.run(**TARGET)
+
+    verification = observed[0]["verification"]
+    assert result.after.title == "袩械薪邪谢褘"
+    assert verification["attempt_count"] == 3
+    assert verification["read_failure_count"] == 0
+    assert verification["terminal_reason"] == "verified"
+    assert isinstance(verification["elapsed_ms"], int)
+    assert verification["elapsed_ms"] >= 0
+    assert page.context.verification_pages[0].goto_count == 3
+    assert page.context.verification_pages[0].waits == [1_000, 1_000]
+    assert page.context.verification_pages[0].closed is True
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_readback_retries_after_a_transient_snapshot_failure() -> None:
+    page = Page()
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SequencedSnapshotReader(
+            snapshot(),
+            PageChanged("verification page changed"),
+            snapshot(title="袩械薪邪谢褘", moderation="under_review"),
+        ),
+        observer_factory=Observer,
+        on_diagnostic_observed=observed.append,
+        reconciliation_timeout_ms=3_000,
+        reconciliation_interval_ms=1_000,
+    )
+
+    await submitter.run(**TARGET)
+
+    verification = observed[0]["verification"]
+    assert verification["attempt_count"] == 2
+    assert verification["read_failure_count"] == 1
+    assert verification["terminal_reason"] == "verified"
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_readback_stops_on_an_unexpected_remote_title() -> None:
+    page = Page()
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SequencedSnapshotReader(
+            snapshot(),
+            snapshot(title="a third remote title", moderation="under_review"),
+        ),
+        observer_factory=Observer,
+        reconciliation_timeout_ms=3_000,
+        reconciliation_interval_ms=1_000,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown, match="unexpected remote title") as raised:
+        await submitter.run(**TARGET)
+
+    verification = raised.value.evidence["verification"]
+    assert verification["attempt_count"] == 1
+    assert verification["terminal_reason"] == "unexpected_remote_title"
+    assert page.context.verification_pages[0].waits == []
+    assert page.context.verification_pages[0].closed is True
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_readback_reports_when_the_reconciliation_window_is_exhausted() -> None:
+    page = Page()
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SequencedSnapshotReader(
+            snapshot(),
+            snapshot(),
+            snapshot(),
+            snapshot(),
+        ),
+        observer_factory=Observer,
+        reconciliation_timeout_ms=3_000,
+        reconciliation_interval_ms=1_000,
+    )
+
+    with pytest.raises(RealSubmissionOutcomeUnknown, match="not updated") as raised:
+        await submitter.run(**TARGET)
+
+    verification = raised.value.evidence["verification"]
+    assert verification["attempt_count"] == 3
+    assert verification["terminal_reason"] == "remote_title_not_updated"
+    assert page.submit_clicks == 1
+
+
+@pytest.mark.parametrize(
+    ("reconciliation_timeout_ms", "reconciliation_interval_ms"),
+    [(0, 1_000), (-1, 1_000), (15_000, 0), (15_000, -1), (500, 1_000)],
+)
+def test_remote_readback_rejects_invalid_reconciliation_settings(
+    reconciliation_timeout_ms: int, reconciliation_interval_ms: int
+) -> None:
+    with pytest.raises(ValueError):
+        RealTitleSubmitter(
+            page=Page(),
+            verify_company=verify_company,
+            reconciliation_timeout_ms=reconciliation_timeout_ms,
+            reconciliation_interval_ms=reconciliation_interval_ms,
+        )
 
 
 @pytest.mark.asyncio
