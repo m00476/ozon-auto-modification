@@ -113,9 +113,7 @@ class RealContractObserver:
             self._append_request(sample, request)
 
         def on_response(response: Any) -> None:
-            pending_responses.add(
-                asyncio.create_task(self._append_response(sample, response))
-            )
+            pending_responses.add(asyncio.create_task(self._append_response(sample, response)))
 
         def on_request_failed(request: Any) -> None:
             self._append_request_failed(sample, request)
