@@ -117,9 +117,11 @@ class SubmitButton:
 class Context:
     def __init__(self) -> None:
         self.verification_pages: list[Page] = []
+        self.verification_wait_hook = None
 
     async def new_page(self) -> "Page":
         page = Page(context=self)
+        page.wait_hook = self.verification_wait_hook
         self.verification_pages.append(page)
         return page
 
@@ -141,6 +143,7 @@ class Page:
         self.closed = False
         self.waits: list[int] = []
         self.goto_count = 0
+        self.wait_hook = None
 
     async def goto(self, url: str, *, wait_until: str) -> None:
         assert wait_until == "domcontentloaded"
@@ -161,6 +164,8 @@ class Page:
     async def wait_for_timeout(self, milliseconds: int) -> None:
         assert milliseconds >= 0
         self.waits.append(milliseconds)
+        if self.wait_hook is not None:
+            self.wait_hook()
 
     async def close(self) -> None:
         self.closed = True
@@ -223,6 +228,15 @@ class Observer:
     @asynccontextmanager
     async def observe(self):  # type: ignore[no-untyped-def]
         yield self.sample
+
+
+class DelayedAcknowledgementObserver(Observer):
+    def __init__(self, page: Page) -> None:
+        self.page = page
+        self.sample = ContractSample(events=self._accepted_events()[:2])
+
+    def add_acknowledgements(self) -> None:
+        self.sample.events.extend(self._accepted_events()[2:])
 
 
 async def verify_company(company_id: str) -> None:
@@ -361,6 +375,7 @@ async def test_remote_readback_retries_until_the_new_title_is_visible() -> None:
     assert page.context.verification_pages[0].goto_count == 3
     assert page.context.verification_pages[0].waits == [1_000, 1_000]
     assert page.context.verification_pages[0].closed is True
+    assert len(page.context.verification_pages) == 1
     assert page.submit_clicks == 1
 
 
@@ -388,7 +403,39 @@ async def test_remote_readback_retries_after_a_transient_snapshot_failure() -> N
     assert verification["attempt_count"] == 2
     assert verification["read_failure_count"] == 1
     assert verification["terminal_reason"] == "verified"
+    assert len(page.context.verification_pages) == 1
+    assert page.context.verification_pages[0].closed is True
     assert page.submit_clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_readback_waits_for_delayed_acknowledgements_after_title_update() -> None:
+    page = Page()
+    observer = DelayedAcknowledgementObserver(page)
+    page.context.verification_wait_hook = observer.add_acknowledgements
+    observed: list[dict[str, object]] = []
+    submitter = RealTitleSubmitter(
+        page=page,
+        verify_company=verify_company,
+        snapshot_reader=SequencedSnapshotReader(
+            snapshot(),
+            snapshot(title=str(TARGET["new_name"]), moderation="under_review"),
+            snapshot(title=str(TARGET["new_name"]), moderation="under_review"),
+        ),
+        observer_factory=lambda _: observer,
+        on_diagnostic_observed=observed.append,
+        reconciliation_timeout_ms=3_000,
+        reconciliation_interval_ms=1_000,
+    )
+
+    await submitter.run(**TARGET)
+
+    verification = observed[0]["verification"]
+    assert verification["attempt_count"] == 2
+    assert verification["terminal_reason"] == "verified"
+    assert page.submit_clicks == 1
+    assert len(page.context.verification_pages) == 1
+    assert page.context.verification_pages[0].closed is True
 
 
 @pytest.mark.asyncio
@@ -414,6 +461,7 @@ async def test_remote_readback_stops_on_an_unexpected_remote_title() -> None:
     assert verification["terminal_reason"] == "unexpected_remote_title"
     assert page.context.verification_pages[0].waits == []
     assert page.context.verification_pages[0].closed is True
+    assert len(page.context.verification_pages) == 1
     assert page.submit_clicks == 1
 
 
@@ -440,6 +488,8 @@ async def test_remote_readback_reports_when_the_reconciliation_window_is_exhaust
     verification = raised.value.evidence["verification"]
     assert verification["attempt_count"] == 3
     assert verification["terminal_reason"] == "remote_title_not_updated"
+    assert len(page.context.verification_pages) == 1
+    assert page.context.verification_pages[0].closed is True
     assert page.submit_clicks == 1
 
 
@@ -457,6 +507,15 @@ def test_remote_readback_rejects_invalid_reconciliation_settings(
             reconciliation_timeout_ms=reconciliation_timeout_ms,
             reconciliation_interval_ms=reconciliation_interval_ms,
         )
+
+
+def test_remote_readback_accepts_equal_timeout_and_interval() -> None:
+    RealTitleSubmitter(
+        page=Page(),
+        verify_company=verify_company,
+        reconciliation_timeout_ms=1_000,
+        reconciliation_interval_ms=1_000,
+    )
 
 
 @pytest.mark.asyncio
