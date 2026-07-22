@@ -2,23 +2,23 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import StrEnum
 from typing import Protocol
 
 from ozon_repair.browser.shop_context import CompanyMismatch
 from ozon_repair.domain.models import ScanTarget, TaskStatus
 from ozon_repair.repair.browser_requests import ResponseContractMismatch
 from ozon_repair.repair.input_evidence import InputStabilityFailed
+from ozon_repair.repair.real_diagnostic import RealSubmissionOutcomeUnknown
 from ozon_repair.repair.worker import (
     ConcurrentEdit,
     InvalidTitle,
     PageChanged,
+    PreclickPageChanged,
     SubmissionResult,
 )
 from ozon_repair.repositories.submissions import SubmissionConflict, SubmissionRepository
 from ozon_repair.submissions.errors import (
     FatalSubmissionError,
-    SafePreflightTemporaryError,
     SubmissionContractChanged,
     SubmissionRejected,
 )
@@ -34,13 +34,6 @@ class SubmissionHooks:
     draft_saved: Callable[[dict[str, object]], None]
     submission_started: Callable[[dict[str, object]], None]
     diagnostic_observed: Callable[[dict[str, object]], None] = lambda evidence: None
-
-
-class AttemptKind(StrEnum):
-    SUCCESS = "success"
-    BUSINESS_FAILURE = "business_failure"
-    SYSTEM_FAILURE = "system_failure"
-    FATAL_FAILURE = "fatal_failure"
 
 
 class SubmissionWorker(Protocol):
@@ -122,21 +115,22 @@ class SubmissionService:
         ):
             raise SubmissionConflict("Bounded submission run is not running")
         target = ScanTarget(detail.run.account_id, detail.run.shop_id)
-        consecutive_system_errors = 0
+        previous_safe_error_type: type[Exception] | None = None
+        consecutive_safe_errors = 0
         while True:
             item = self._repository.claim_next(run_id)
             if item is None:
                 return self._repository.get(run_id)
-            detail, kind = await self._submit_bounded_item(
+            detail, safe_error_type, consecutive_safe_errors = (
+                await self._submit_bounded_item(
                 target,
                 run_id,
                 item,
-                consecutive_system_errors=consecutive_system_errors,
+                previous_safe_error_type=previous_safe_error_type,
+                consecutive_safe_errors=consecutive_safe_errors,
+                )
             )
-            if kind is AttemptKind.SYSTEM_FAILURE:
-                consecutive_system_errors += 1
-            else:
-                consecutive_system_errors = 0
+            previous_safe_error_type = safe_error_type
             if detail.run.state is not SubmissionState.RUNNING:
                 return detail
 
@@ -255,8 +249,9 @@ class SubmissionService:
         run_id: int,
         item: SubmissionItem,
         *,
-        consecutive_system_errors: int,
-    ) -> tuple[SubmissionRunDetail, AttemptKind]:
+        previous_safe_error_type: type[Exception] | None,
+        consecutive_safe_errors: int,
+    ) -> tuple[SubmissionRunDetail, type[Exception] | None, int]:
         hooks = SubmissionHooks(
             draft_saved=lambda evidence: self._repository.record_draft_saved(
                 run_id, item.task_id, evidence
@@ -273,122 +268,131 @@ class SubmissionService:
             ),
         )
         company_id = self._company_id_for_target(target)
-        for attempt in range(2):
-            worker = self._worker_factory(target, hooks)
-            try:
-                result = await worker.submit(
-                    item_id=item.item_id,
-                    expected_old_name=item.original_name,
-                    new_name=item.proposed_name,
-                    company_id=company_id,
-                    offer_id=item.offer_id,
-                )
-            except SafePreflightTemporaryError as error:
-                if attempt == 0:
-                    continue
-                next_count = consecutive_system_errors + 1
-                self._repository.record_failure(
-                    run_id,
-                    item.task_id,
-                    uncertain=False,
-                    error_type=type(error).__name__,
-                    error_message=self._bounded_error_message(error),
-                    task_status=TaskStatus.PAGE_CHANGED,
-                    continue_run=next_count < 3,
-                )
-                return self._repository.get(run_id), AttemptKind.SYSTEM_FAILURE
-            except InputStabilityFailed as error:
-                self._repository.record_failure(
-                    run_id,
-                    item.task_id,
-                    uncertain=False,
-                    error_type=type(error).__name__,
-                    error_message=self._bounded_error_message(error),
-                    task_status=TaskStatus.PAGE_CHANGED,
-                    evidence={"preclick_input": error.evidence},
-                    continue_run=True,
-                )
-                return self._repository.get(run_id), AttemptKind.BUSINESS_FAILURE
-            except (ConcurrentEdit, InvalidTitle, PageChanged, SubmissionRejected) as error:
-                self._repository.record_failure(
-                    run_id,
-                    item.task_id,
-                    uncertain=False,
-                    error_type=type(error).__name__,
-                    error_message=self._bounded_error_message(error),
-                    task_status=TaskStatus.PAGE_CHANGED,
-                    continue_run=True,
-                )
-                return self._repository.get(run_id), AttemptKind.BUSINESS_FAILURE
-            except CompanyMismatch as error:
-                self._repository.record_failure(
-                    run_id,
-                    item.task_id,
-                    uncertain=False,
-                    error_type=type(error).__name__,
-                    error_message=self._bounded_error_message(error),
-                    task_status=TaskStatus.PAGE_CHANGED,
-                    continue_run=False,
-                )
-                return self._repository.get(run_id), AttemptKind.FATAL_FAILURE
-            except SubmissionContractChanged as error:
-                self._repository.record_failure(
-                    run_id,
-                    item.task_id,
-                    uncertain=False,
-                    error_type=type(error).__name__,
-                    error_message=self._bounded_error_message(error),
-                    task_status=TaskStatus.PAGE_CHANGED,
-                    evidence={"contract_failure": error.evidence},
-                    continue_run=False,
-                )
-                return self._repository.get(run_id), AttemptKind.FATAL_FAILURE
-            except (ResponseContractMismatch, FatalSubmissionError) as error:
-                self._repository.record_failure(
-                    run_id,
-                    item.task_id,
-                    uncertain=True,
-                    error_type=type(error).__name__,
-                    error_message=self._bounded_error_message(error),
-                    continue_run=False,
-                )
-                return self._repository.get(run_id), AttemptKind.FATAL_FAILURE
-            except Exception as error:
-                next_count = consecutive_system_errors + 1
-                self._repository.record_failure(
-                    run_id,
-                    item.task_id,
-                    uncertain=True,
-                    error_type=type(error).__name__,
-                    error_message=self._bounded_error_message(error),
-                    continue_run=next_count < 3,
-                )
-                return self._repository.get(run_id), AttemptKind.SYSTEM_FAILURE
-            else:
-                if result is SubmissionResult.ACCEPTED:
-                    self._repository.record_submitted(run_id, item.task_id)
-                    return self._repository.get(run_id), AttemptKind.SUCCESS
-                next_count = consecutive_system_errors + 1
-                self._repository.record_failure(
-                    run_id,
-                    item.task_id,
-                    uncertain=True,
-                    error_type="IncompleteAcknowledgement",
-                    error_message=result.value,
-                    update_ack=(
-                        False
-                        if result is SubmissionResult.FAILED_UPDATE_ACK
-                        else True
-                    ),
-                    draft_ack=(
-                        False
-                        if result is SubmissionResult.FAILED_DRAFT_ACK
-                        else None
-                    ),
-                    continue_run=next_count < 3,
-                )
-                return self._repository.get(run_id), AttemptKind.SYSTEM_FAILURE
-        raise AssertionError("unreachable bounded retry state")
+        worker = self._worker_factory(target, hooks)
+        try:
+            result = await worker.submit(
+                item_id=item.item_id,
+                expected_old_name=item.original_name,
+                new_name=item.proposed_name,
+                company_id=company_id,
+                offer_id=item.offer_id,
+            )
+        except InputStabilityFailed as error:
+            return self._record_safe_batch_failure(
+                run_id,
+                item,
+                error,
+                previous_safe_error_type=previous_safe_error_type,
+                consecutive_safe_errors=consecutive_safe_errors,
+                evidence={"preclick_input": error.evidence},
+            )
+        except (ConcurrentEdit, InvalidTitle, PreclickPageChanged) as error:
+            return self._record_safe_batch_failure(
+                run_id,
+                item,
+                error,
+                previous_safe_error_type=previous_safe_error_type,
+                consecutive_safe_errors=consecutive_safe_errors,
+            )
+        except CompanyMismatch as error:
+            self._repository.record_failure(
+                run_id,
+                item.task_id,
+                uncertain=False,
+                error_type=type(error).__name__,
+                error_message=self._bounded_error_message(error),
+                task_status=TaskStatus.PAGE_CHANGED,
+                continue_run=False,
+            )
+        except SubmissionRejected as error:
+            self._repository.record_failure(
+                run_id,
+                item.task_id,
+                uncertain=True,
+                error_type=type(error).__name__,
+                error_message=self._bounded_error_message(error),
+                continue_run=False,
+            )
+        except SubmissionContractChanged as error:
+            self._repository.record_failure(
+                run_id,
+                item.task_id,
+                uncertain=False,
+                error_type=type(error).__name__,
+                error_message=self._bounded_error_message(error),
+                task_status=TaskStatus.PAGE_CHANGED,
+                evidence={"contract_failure": error.evidence},
+                continue_run=False,
+            )
+        except (
+            RealSubmissionOutcomeUnknown,
+            ResponseContractMismatch,
+            FatalSubmissionError,
+        ) as error:
+            self._repository.record_failure(
+                run_id,
+                item.task_id,
+                uncertain=True,
+                error_type=type(error).__name__,
+                error_message=self._bounded_error_message(error),
+                continue_run=False,
+            )
+        except Exception as error:
+            self._repository.record_failure(
+                run_id,
+                item.task_id,
+                uncertain=True,
+                error_type=type(error).__name__,
+                error_message=self._bounded_error_message(error),
+                continue_run=False,
+            )
+        else:
+            if result is SubmissionResult.ACCEPTED:
+                self._repository.record_submitted(run_id, item.task_id)
+                return self._repository.get(run_id), None, 0
+            self._repository.record_failure(
+                run_id,
+                item.task_id,
+                uncertain=True,
+                error_type="IncompleteAcknowledgement",
+                error_message=result.value,
+                update_ack=(
+                    False if result is SubmissionResult.FAILED_UPDATE_ACK else True
+                ),
+                draft_ack=(
+                    False if result is SubmissionResult.FAILED_DRAFT_ACK else None
+                ),
+                continue_run=False,
+            )
+        return self._repository.get(run_id), None, 0
+
+    def _record_safe_batch_failure(
+        self,
+        run_id: int,
+        item: SubmissionItem,
+        error: Exception,
+        *,
+        previous_safe_error_type: type[Exception] | None,
+        consecutive_safe_errors: int,
+        evidence: dict[str, object] | None = None,
+    ) -> tuple[SubmissionRunDetail, type[Exception], int]:
+        error_type = type(error)
+        next_count = (
+            consecutive_safe_errors + 1
+            if error_type is previous_safe_error_type
+            else 1
+        )
+        self._repository.record_failure(
+            run_id,
+            item.task_id,
+            uncertain=False,
+            error_type=error_type.__name__,
+            error_message=self._bounded_error_message(error),
+            task_status=TaskStatus.PAGE_CHANGED,
+            evidence=evidence,
+            continue_run=next_count < 2,
+        )
+        return self._repository.get(run_id), error_type, next_count
 
     def _bounded_error_message(self, error: Exception) -> str:
         message = self._redact(str(error)).strip()

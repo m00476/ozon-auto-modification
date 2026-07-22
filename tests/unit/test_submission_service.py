@@ -7,12 +7,20 @@ from ozon_repair.browser.shop_context import CompanyMismatch
 from ozon_repair.domain.models import ScanTarget, TaskStatus
 from ozon_repair.repair.browser_requests import ResponseContractMismatch
 from ozon_repair.repair.input_evidence import InputStabilityFailed
-from ozon_repair.repair.worker import InvalidTitle, PageChanged, SubmissionResult
+from ozon_repair.repair.real_diagnostic import RealSubmissionOutcomeUnknown
+from ozon_repair.repair.worker import (
+    ConcurrentEdit,
+    InvalidTitle,
+    PageChanged,
+    PreclickPageChanged,
+    SubmissionResult,
+)
 from ozon_repair.repositories.submissions import SubmissionConflict
 from ozon_repair.submissions.errors import (
     FatalSubmissionError,
     SafePreflightTemporaryError,
     SubmissionContractChanged,
+    SubmissionRejected,
 )
 from ozon_repair.submissions.models import (
     SubmissionItem,
@@ -76,6 +84,7 @@ class FakeSubmissionRepository:
         self.failures: list[tuple[int, bool, TaskStatus]] = []
         self.failure_decisions: list[tuple[int, str, bool]] = []
         self.failure_evidence: list[dict[str, object] | None] = []
+        self.has_continuable_failure = False
         self.events: list[tuple[str, int]] = []
         self.diagnostics: list[tuple[int, dict[str, object]]] = []
         self.stop_calls: list[int] = []
@@ -161,10 +170,11 @@ class FakeSubmissionRepository:
         self.failures.append((task_id, uncertain, task_status))
         self.failure_decisions.append((task_id, error_type, continue_run))
         self.failure_evidence.append(evidence)
+        self.has_continuable_failure |= continue_run
         self.run = replace(
             self.run,
             state=(
-                SubmissionState.COMPLETED
+                SubmissionState.COMPLETED_WITH_FAILURES
                 if continue_run and not self.next_items
                 else SubmissionState.RUNNING
                 if continue_run
@@ -189,7 +199,14 @@ class FakeSubmissionRepository:
         assert run_id == 1
         self.claim_next_calls += 1
         if not self.next_items:
-            self.run = replace(self.run, state=SubmissionState.COMPLETED)
+            self.run = replace(
+                self.run,
+                state=(
+                    SubmissionState.COMPLETED_WITH_FAILURES
+                    if self.has_continuable_failure
+                    else SubmissionState.COMPLETED
+                ),
+            )
             return None
         return replace(self.next_items.pop(0), state=SubmissionItemState.PROCESSING)
 
@@ -206,9 +223,14 @@ class FakeSubmissionRepository:
 
 class FakeWorker:
     def __init__(
-        self, outcomes: dict[int, object], *, emit_diagnostic: bool = False
+        self,
+        outcomes: dict[int, object],
+        *,
+        post_click_outcomes: dict[int, Exception] | None = None,
+        emit_diagnostic: bool = False,
     ) -> None:
         self.outcomes = outcomes
+        self.post_click_outcomes = post_click_outcomes or {}
         self.emit_diagnostic = emit_diagnostic
         self.calls: list[tuple[int, str]] = []
         self.offer_ids: list[str] = []
@@ -238,6 +260,9 @@ class FakeWorker:
         self.hooks.submission_started(
             {"item_id": item_id, "changed_paths": ["name"]}
         )
+        post_click_outcome = self.post_click_outcomes.get(task_id)
+        if post_click_outcome is not None:
+            raise post_click_outcome
         if self.emit_diagnostic:
             self.hooks.diagnostic_observed(
                 {
@@ -477,37 +502,94 @@ async def test_batch_continues_after_business_failure() -> None:
 
     assert [call[0] for call in worker.calls] == [1, 2, 3]
     assert repository.failure_decisions[0] == (1, "InvalidTitle", True)
-    assert result.run.state is SubmissionState.COMPLETED
+    assert result.run.state is SubmissionState.COMPLETED_WITH_FAILURES
 
 
 @pytest.mark.asyncio
-async def test_batch_stops_on_third_consecutive_system_error() -> None:
-    repository = FakeSubmissionRepository.for_bounded_batch(total=5)
-    worker = FakeWorker({1: TimeoutError(), 2: OSError(), 3: RuntimeError()})
+async def test_batch_continues_after_proven_preclick_page_change() -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=3)
+    worker = FakeWorker({1: PreclickPageChanged("name input unavailable")})
 
     result = await _service(repository, worker).run_batch(1)
 
     assert [call[0] for call in worker.calls] == [1, 2, 3]
-    assert [row[2] for row in repository.failure_decisions] == [True, True, False]
+    assert repository.failure_decisions == [(1, "PreclickPageChanged", True)]
+    assert result.run.state is SubmissionState.COMPLETED_WITH_FAILURES
+
+
+@pytest.mark.asyncio
+async def test_post_click_page_change_is_uncertain_and_stops() -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=3)
+    worker = FakeWorker(
+        {}, post_click_outcomes={1: PageChanged("acknowledgement changed")}
+    )
+
+    result = await _service(repository, worker).run_batch(1)
+
+    assert [call[0] for call in worker.calls] == [1]
+    assert repository.failures == [(1, True, TaskStatus.SUBMISSION_FAILED)]
+    assert repository.failure_decisions == [(1, "PageChanged", False)]
     assert result.run.state is SubmissionState.STOPPED_UNCERTAIN
 
 
 @pytest.mark.asyncio
-async def test_success_or_business_rejection_resets_system_counter() -> None:
-    repository = FakeSubmissionRepository.for_bounded_batch(total=6)
+async def test_submission_rejected_is_uncertain_and_stops() -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=3)
+    worker = FakeWorker({1: SubmissionRejected("Ozon rejected the title")})
+
+    result = await _service(repository, worker).run_batch(1)
+
+    assert [call[0] for call in worker.calls] == [1]
+    assert repository.failures == [(1, True, TaskStatus.SUBMISSION_FAILED)]
+    assert repository.failure_decisions == [(1, "SubmissionRejected", False)]
+    assert result.run.state is SubmissionState.STOPPED_UNCERTAIN
+
+
+@pytest.mark.asyncio
+async def test_batch_stops_on_second_adjacent_safe_failure_of_same_type() -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=5)
+    worker = FakeWorker({1: InvalidTitle("bad"), 2: InvalidTitle("bad")})
+
+    result = await _service(repository, worker).run_batch(1)
+
+    assert [call[0] for call in worker.calls] == [1, 2]
+    assert [row[2] for row in repository.failure_decisions] == [True, False]
+    assert result.run.state is SubmissionState.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_success_resets_adjacent_safe_failure_fuse() -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=3)
     worker = FakeWorker(
         {
-            1: TimeoutError(),
-            2: InvalidTitle("bad"),
-            4: TimeoutError(),
-            5: TimeoutError(),
+            1: InvalidTitle("bad"),
+            3: InvalidTitle("bad"),
         }
     )
 
     result = await _service(repository, worker).run_batch(1)
 
-    assert [call[0] for call in worker.calls] == [1, 2, 3, 4, 5, 6]
-    assert result.run.state is SubmissionState.COMPLETED
+    assert [call[0] for call in worker.calls] == [1, 2, 3]
+    assert [row[2] for row in repository.failure_decisions] == [True, True]
+    assert result.run.state is SubmissionState.COMPLETED_WITH_FAILURES
+
+
+@pytest.mark.asyncio
+async def test_different_safe_failure_type_resets_adjacent_failure_fuse() -> None:
+    repository = FakeSubmissionRepository.for_bounded_batch(total=3)
+    worker = FakeWorker(
+        {
+            1: InvalidTitle("bad"),
+            2: ConcurrentEdit("title changed before submit"),
+            3: InvalidTitle("bad"),
+        }
+    )
+
+    result = await _service(repository, worker).run_batch(1)
+
+    assert [call[0] for call in worker.calls] == [1, 2, 3]
+    assert [row[2] for row in repository.failure_decisions] == [True, True, True]
+    assert result.run.state is SubmissionState.COMPLETED_WITH_FAILURES
 
 
 @pytest.mark.asyncio
@@ -517,9 +599,11 @@ async def test_success_or_business_rejection_resets_system_counter() -> None:
         CompanyMismatch("wrong company"),
         SubmissionContractChanged("contract changed"),
         ResponseContractMismatch("bad acknowledgement"),
+        RealSubmissionOutcomeUnknown("remote state unknown", evidence={}),
         FatalSubmissionError("account retired"),
+        TimeoutError("unknown failure"),
     ],
-    ids=["company", "template", "response", "account"],
+    ids=["company", "template", "response", "outcome", "account", "unknown"],
 )
 async def test_batch_stops_immediately_on_fatal_error(error: Exception) -> None:
     repository = FakeSubmissionRepository.for_bounded_batch(total=4)
@@ -561,29 +645,14 @@ async def test_batch_persists_contract_failure_evidence_and_stops() -> None:
 
 
 @pytest.mark.asyncio
-async def test_safe_preflight_retries_once_with_a_new_worker() -> None:
+async def test_safe_preflight_error_stops_after_one_submit_attempt() -> None:
     repository = FakeSubmissionRepository.for_bounded_batch(total=1)
-    workers = [
-        FakeWorker({1: SafePreflightTemporaryError("temporary")}),
-        FakeWorker({1: SubmissionResult.ACCEPTED}),
+    worker = FakeWorker({1: SafePreflightTemporaryError("temporary")})
+
+    result = await _service(repository, worker).run_batch(1)
+
+    assert worker.calls == [(1, "company-1")]
+    assert repository.failure_decisions == [
+        (1, "SafePreflightTemporaryError", False)
     ]
-    created: list[FakeWorker] = []
-
-    def factory(target: ScanTarget, hooks: SubmissionHooks) -> FakeWorker:
-        worker = workers[len(created)]
-        worker.hooks = hooks
-        created.append(worker)
-        return worker
-
-    service = SubmissionService(
-        repository=repository,  # type: ignore[arg-type]
-        worker_factory=factory,
-        company_id_for_target=lambda target: "company-1",
-        redact=str,
-    )
-    result = await service.run_batch(1)
-
-    assert len(created) == 2
-    assert repository.submitted == [1]
-    assert repository.failures == []
-    assert result.run.state is SubmissionState.COMPLETED
+    assert result.run.state is SubmissionState.STOPPED_UNCERTAIN

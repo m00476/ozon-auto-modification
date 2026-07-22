@@ -4,7 +4,7 @@ import pytest
 
 from ozon_repair.db import create_connection_factory, migrate
 from ozon_repair.domain.models import ScanTarget
-from ozon_repair.repair.worker import SubmissionResult
+from ozon_repair.repair.worker import InvalidTitle, SubmissionResult
 from ozon_repair.repositories.reviews import CandidateReviewRepository
 from ozon_repair.repositories.submissions import SubmissionRepository
 from ozon_repair.submissions.models import SubmissionState
@@ -63,7 +63,7 @@ def _approved_database(tmp_path, *, task_count: int = 3):  # type: ignore[no-unt
 
 
 class RecordingWorker:
-    def __init__(self, failures: dict[str, SubmissionResult] | None = None) -> None:
+    def __init__(self, failures: dict[str, object] | None = None) -> None:
         self.failures = failures or {}
         self.item_ids: list[str] = []
         self.hooks: SubmissionHooks | None = None
@@ -82,6 +82,10 @@ class RecordingWorker:
         assert company_id == "company-1"
         assert offer_id == f"offer-{item_id.rsplit('-', 1)[1]}"
         self.item_ids.append(item_id)
+        outcome = self.failures.get(item_id, SubmissionResult.ACCEPTED)
+        if isinstance(outcome, Exception):
+            raise outcome
+        assert isinstance(outcome, SubmissionResult)
         assert self.hooks is not None
         self.hooks.draft_saved(
             {"endpoint": "/api/draft_storage/update", "item_id": item_id}
@@ -89,7 +93,7 @@ class RecordingWorker:
         self.hooks.submission_started(
             {"endpoint": "/api/v1/item/update", "item_id": item_id}
         )
-        return self.failures.get(item_id, SubmissionResult.ACCEPTED)
+        return outcome
 
 
 def _worker_factory(worker: RecordingWorker):  # type: ignore[no-untyped-def]
@@ -224,4 +228,33 @@ async def test_three_item_pilot_never_claims_a_fourth_ready_task(tmp_path) -> No
     assert _counts(factory) == (
         {"ready": 1, "submitted": 3},
         [(1, 1), (2, 1), (3, 1), (4, 0)],
+    )
+
+
+@pytest.mark.asyncio
+async def test_three_item_pilot_completes_with_safe_preclick_failure(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    factory, batch_id = _approved_database(tmp_path)
+    repository = SubmissionRepository(factory)
+    preview = repository.preview_three_item_pilot(ScanTarget(1, 1), batch_id)
+    run = repository.create_three_item_pilot(
+        ScanTarget(1, 1),
+        batch_id,
+        reviewer_name="马允杰",
+        expected_selection_digest=preview.selection_digest,
+    )
+    worker = RecordingWorker({"item-1": InvalidTitle("invalid candidate")})
+    service = SubmissionService(
+        repository=repository,
+        worker_factory=_worker_factory(worker),
+        company_id_for_target=lambda target: "company-1",
+        redact=str,
+    )
+
+    completed = await service.run_three_item_pilot(run.id)
+
+    assert completed.run.state is SubmissionState.COMPLETED_WITH_FAILURES
+    assert worker.item_ids == ["item-1", "item-2", "item-3"]
+    assert _counts(factory) == (
+        {"page_changed": 1, "submitted": 2},
+        [(1, 1), (2, 1), (3, 1)],
     )

@@ -32,6 +32,10 @@ class PageChanged(RuntimeError):
     """A required semantic edit control is not available on the page."""
 
 
+class PreclickPageChanged(PageChanged):
+    """A required edit control was unavailable before any submit click."""
+
+
 class SubmissionResult(StrEnum):
     """Submission acknowledgement, deliberately distinct from review success."""
 
@@ -244,7 +248,7 @@ class RepairWorker:
             return locator
         except Exception as error:
             await self._capture_page_diagnostic("name_input_missing")
-            raise PageChanged("product name input is unavailable") from error
+            raise PreclickPageChanged("product name input is unavailable") from error
 
     async def _submit_button(self) -> Any:
         try:
@@ -255,7 +259,9 @@ class RepairWorker:
             return locator
         except Exception as error:
             await self._capture_page_diagnostic("submit_action_missing")
-            raise PageChanged("review submission action is unavailable") from error
+            raise PreclickPageChanged(
+                "review submission action is unavailable"
+            ) from error
 
     async def _validate_static_candidate(self, name_input: Any, new_name: str) -> None:
         maxlength = await name_input.get_attribute("maxlength")
