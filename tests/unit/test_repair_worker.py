@@ -10,6 +10,7 @@ from ozon_repair.repair.worker import (
     ConcurrentEdit,
     InvalidTitle,
     PageChanged,
+    PreclickPageChanged,
     RepairWorker,
     SubmissionResult,
 )
@@ -71,7 +72,7 @@ async def test_worker_rejects_title_that_exceeds_live_maxlength(worker_deps) -> 
 async def test_missing_name_field_captures_screenshot_and_dom(worker_deps) -> None:  # type: ignore[no-untyped-def]
     worker_deps.page.missing_name = True
 
-    with pytest.raises(PageChanged):
+    with pytest.raises(PreclickPageChanged):
         await RepairWorker(**worker_deps).submit_validated_fixture()
 
     assert worker_deps.screenshots.captures == ["name_input_missing"]

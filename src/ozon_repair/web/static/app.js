@@ -409,6 +409,13 @@ function renderSubmissionItems(items){
   submissionItems.replaceChildren(wrapper);
 }
 
+function submissionStateText(state){
+  const labels={
+    completed_with_failures:'处理完成，部分失败',
+  };
+  return labels[state]??String(state||'未知');
+}
+
 function renderSubmission(detail){
   const run=detail?.run||{};
   const items=Array.isArray(detail?.items)?detail.items:[];
@@ -417,7 +424,7 @@ function renderSubmission(detail){
   const failed=items.filter(item=>item.state==='failed').length;
   const uncertain=items.filter(item=>item.state==='uncertain').length;
   const pending=items.filter(item=>item.state==='pending').length;
-  submissionStatus.textContent='提交运行 '+String(run.id||'—')+'：'+String(run.state||'未知');
+  submissionStatus.textContent='提交运行 '+String(run.id||'—')+'：'+submissionStateText(run.state);
   submissionProgress.textContent='总数 '+String(items.length)
     +'，已提交 '+String(submitted)+'，失败 '+String(failed)
     +'，不确定 '+String(uncertain)+'，待处理 '+String(pending);
@@ -840,8 +847,9 @@ submissionBatchStartButton.onclick=async()=>{
   const preview=submissionBatchPreview;
   const reviewer=reviewerName.value.trim();
   if(!target||!preview||!reviewer||submissionRun!==null)return;
+  const targetLabel='账号 '+String(target.accountId)+'，店铺 '+String(target.shopId);
   if(!window.confirm(
-    '开始 Ozon-839 十商品真实提交：将连续真实提交这 10 个标题；单品失败会按规则继续。确认开始？'
+    '开始 '+targetLabel+' 十商品真实提交：将连续真实提交这 10 个标题；单品失败会按规则继续。确认开始？'
   ))return;
   submissionBatchStartButton.disabled=true;
   try{

@@ -603,7 +603,12 @@ class SubmissionRepository:
                     connection.execute(
                         """UPDATE submission_runs
                            SET state=?, completed_at=?, updated_at=? WHERE id=?""",
-                        (SubmissionState.COMPLETED, now, now, run_id),
+                        (
+                            self._completion_state(connection, run_id),
+                            now,
+                            now,
+                            run_id,
+                        ),
                     )
                     connection.commit()
                     return None
@@ -1487,7 +1492,11 @@ class SubmissionRepository:
                            WHERE run_id=? AND state=?""",
                         (run_id, SubmissionItemState.PENDING),
                     ).fetchone()[0]
-                    state = SubmissionState.RUNNING if pending else SubmissionState.COMPLETED
+                    state = (
+                        SubmissionState.RUNNING
+                        if pending
+                        else self._completion_state(connection, run_id)
+                    )
                     completed_at = None if pending else now
                 connection.execute(
                     """UPDATE submission_runs
@@ -1588,7 +1597,7 @@ class SubmissionRepository:
                     (run_id, SubmissionItemState.PENDING),
                 ).fetchone()[0]
                 run_row = connection.execute(
-                    """SELECT state, stop_requested, canary_task_id
+                    """SELECT state, stop_requested, canary_task_id, completed_at
                        FROM submission_runs WHERE id=?""",
                     (run_id,),
                 ).fetchone()
@@ -1599,13 +1608,15 @@ class SubmissionRepository:
                     and run_row[0] == SubmissionState.RUNNING
                     and not run_row[1]
                     and run_row[2] is None
+                    and run_row[3] is None
+                    and current_phase is not SubmissionPhase.SUBMITTING
                 )
                 if may_continue and pending:
                     state = SubmissionState.RUNNING
                     stop_requested = 0
                     completed_at = None
                 elif may_continue:
-                    state = SubmissionState.COMPLETED
+                    state = self._completion_state(connection, run_id)
                     stop_requested = 0
                     completed_at = now
                 else:
@@ -1678,6 +1689,7 @@ class SubmissionRepository:
                 state = SubmissionState(row[0])
                 if state in {
                     SubmissionState.COMPLETED,
+                    SubmissionState.COMPLETED_WITH_FAILURES,
                     SubmissionState.STOPPED,
                     SubmissionState.STOPPED_UNCERTAIN,
                 }:
@@ -1935,6 +1947,21 @@ class SubmissionRepository:
         )
         if cursor.rowcount != 1:
             raise SubmissionConflict("Submission task changed before result")
+
+    @staticmethod
+    def _completion_state(
+        connection: sqlite3.Connection, run_id: int
+    ) -> SubmissionState:
+        failed = connection.execute(
+            """SELECT 1 FROM submission_run_items
+               WHERE run_id=? AND state=? LIMIT 1""",
+            (run_id, SubmissionItemState.FAILED),
+        ).fetchone()
+        return (
+            SubmissionState.COMPLETED_WITH_FAILURES
+            if failed is not None
+            else SubmissionState.COMPLETED
+        )
 
     def _load_run(self, connection: sqlite3.Connection, run_id: int) -> SubmissionRun:
         row = connection.execute(
