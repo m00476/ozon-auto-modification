@@ -847,8 +847,9 @@ submissionBatchStartButton.onclick=async()=>{
   const preview=submissionBatchPreview;
   const reviewer=reviewerName.value.trim();
   if(!target||!preview||!reviewer||submissionRun!==null)return;
+  const targetLabel='账号 '+String(target.accountId)+'，店铺 '+String(target.shopId);
   if(!window.confirm(
-    '开始 Ozon-839 十商品真实提交：将连续真实提交这 10 个标题；单品失败会按规则继续。确认开始？'
+    '开始 '+targetLabel+' 十商品真实提交：将连续真实提交这 10 个标题；单品失败会按规则继续。确认开始？'
   ))return;
   submissionBatchStartButton.disabled=true;
   try{
